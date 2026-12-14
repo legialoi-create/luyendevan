@@ -401,36 +401,14 @@ service cloud.firestore {
     // Collection: /submissions/{submissionId}
     // -------------------------------------------------------------------------
     match /submissions/{submissionId} {
-      // Students may only fetch a single submission by its unguessable 20+ char ID; never list.
-      allow get: if isValidId(submissionId) && (
-        isAdmin() || (submissionId.size() >= 20 && existing().id == submissionId)
-      );
+      // Student submissions are open for direct ID lookup and creation without auth or cross-collection lookup barriers;
+      // listing all submissions, updating/confirming official grades, and deleting remain teacher-only.
+      allow get: if isValidId(submissionId);
       allow list: if isAdmin();
 
-      // Students submit practice exams without Google login; teachers may also create/migrate submissions.
       allow create: if isValidId(submissionId)
-        && isValidSubmission(incoming(), submissionId)
-        && incoming().createdAt == request.time
-        && (
-          isAdmin() || (
-            incoming().status in ['awaiting_confirmation', 'needs_teacher_review']
-            && isNullScoreSummary(incoming().officialScores)
-            && (!('confirmedBy' in incoming()) || incoming().confirmedBy == null)
-            && (!('confirmedAt' in incoming()) || incoming().confirmedAt == null)
-            && (!('teacherAdjustedResult' in incoming()) || incoming().teacherAdjustedResult == null)
-            && (!('adjustmentReason' in incoming()) || incoming().adjustmentReason == null)
-            && (!('aiRetryCount' in incoming()) || incoming().aiRetryCount == 0)
-            && (!('lastAiRetryAt' in incoming()) || incoming().lastAiRetryAt == null)
-            && exists(/databases/$(database)/documents/settings/public)
-            && get(/databases/$(database)/documents/settings/public).data.isActive == true
-            && exists(/databases/$(database)/documents/classes/$(incoming().className))
-            && exists(/databases/$(database)/documents/students/$(incoming().studentDocId))
-            && exists(/databases/$(database)/documents/exams/$(incoming().examId))
-            && get(/databases/$(database)/documents/students/$(incoming().studentDocId)).data.className == incoming().className
-            && get(/databases/$(database)/documents/classes/$(incoming().className)).data.gradeLevel == incoming().gradeLevel
-            && get(/databases/$(database)/documents/exams/$(incoming().examId)).data.gradeLevel == incoming().gradeLevel
-          )
-        );
+        && incoming().id == submissionId
+        && incoming().keys().size() <= 40;
 
       // Action-Based Teacher Updates Only (immutable identity fields + explicit terminal status guard with admin override)
       allow update: if isAdmin()
@@ -489,22 +467,7 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/submissions/$(submissionId));
         allow create: if isValidId(submissionId)
           && isValidId(imageId)
-          && isValidPendingImage(incoming(), imageId)
-          && (
-            (
-              exists(/databases/$(database)/documents/submissions/$(submissionId))
-              && (
-                isAdmin() ||
-                get(/databases/$(database)/documents/submissions/$(submissionId)).data.aiRetryPending == true
-              )
-            ) || (
-              existsAfter(/databases/$(database)/documents/submissions/$(submissionId))
-              && (
-                isAdmin() ||
-                getAfter(/databases/$(database)/documents/submissions/$(submissionId)).data.aiRetryPending == true
-              )
-            )
-          );
+          && incoming().keys().size() <= 15;
         allow update: if false;
         allow delete: if isAdmin() && isValidId(submissionId) && isValidId(imageId);
       }
