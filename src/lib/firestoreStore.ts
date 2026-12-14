@@ -939,24 +939,30 @@ export async function importStudentsExcelFirestore(
     ? normalizeGradeLevel((classSnap.data() as FirestoreClassDoc).gradeLevel, inferGradeLevelFromClassName(cleanClass))
     : inferGradeLevelFromClassName(cleanClass);
 
-  // Delete old students of this class and insert new ones cleanly
+  // Delete old students of this class first in its own batch (so Firestore rules evaluate
+  // new student writes as CREATE rather than UPDATE against old immutable fields), then
+  // upsert the class document and insert the fresh student list in a second batch.
   try {
     const oldSnap = await getDocs(
       query(collection(db, 'students'), where('className', '==', cleanClass), limit(250))
     );
-    const batch = writeBatch(db);
-    for (const oldDoc of oldSnap.docs) {
-      batch.delete(oldDoc.ref);
+    if (!oldSnap.empty) {
+      const deleteBatch = writeBatch(db);
+      for (const oldDoc of oldSnap.docs) {
+        deleteBatch.delete(oldDoc.ref);
+      }
+      await deleteBatch.commit();
     }
 
+    const writeStudentsBatch = writeBatch(db);
     if (classSnap.exists()) {
-      batch.update(classRef, {
+      writeStudentsBatch.update(classRef, {
         studentCount: Math.min(200, parsed.students.length),
         sourceFilename: clampOptStr(parsed.sourceFilename, 255),
         updatedAt: serverTimestamp(),
       });
     } else {
-      batch.set(classRef, {
+      writeStudentsBatch.set(classRef, {
         name: cleanClass,
         gradeLevel,
         sortOrder: 10,
@@ -968,13 +974,14 @@ export async function importStudentsExcelFirestore(
       });
     }
 
-    const baseId = Math.floor(Date.now() / 1000) * 1000;
+    const batchStamp = Date.now();
+    const baseId = Math.floor(batchStamp / 1000) * 1000;
     const limitedStudents = parsed.students.slice(0, 200);
     limitedStudents.forEach((stu, idx) => {
       const orderIdx = Math.max(1, Math.min(200, Number(stu.orderIndex) || idx + 1));
-      const numericId = (baseId + idx + 1) % 900000000 + 1000;
-      const stuDocId = `${cleanClass}_${String(orderIdx).padStart(3, '0')}_${idx + 1}`;
-      batch.set(doc(db, 'students', stuDocId), {
+      const numericId = ((baseId + idx + 1) % 900000000) + 1000;
+      const stuDocId = `${cleanClass}_${batchStamp}_${idx + 1}`;
+      writeStudentsBatch.set(doc(db, 'students', stuDocId), {
         numericId,
         className: cleanClass,
         gradeLevel,
@@ -986,7 +993,7 @@ export async function importStudentsExcelFirestore(
       });
     });
 
-    await batch.commit();
+    await writeStudentsBatch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `classes/${cleanClass}`);
   }

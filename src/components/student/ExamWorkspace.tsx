@@ -615,15 +615,15 @@ export function ExamWorkspace({
     return (
       <div
         key={q.id}
-        className={`bg-white rounded-2xl border p-5 sm:p-6 space-y-4 transition-colors ${
+        className={`bg-white rounded-xl border p-3.5 sm:p-4 space-y-2.5 transition-colors ${
           stats.isDone ? 'border-blue-300 bg-blue-50/15' : 'border-slate-200'
         }`}
       >
         {/* Question Header */}
-        <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2.5 border-b border-slate-100">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 pb-1.5 border-b border-slate-100">
           <div className="flex items-baseline gap-2">
-            <h3 className="text-lg font-bold text-blue-950">{q.displayLabel}</h3>
-            <span className="text-[15px] italic text-slate-600 tabular-nums">
+            <h3 className="text-base sm:text-[17px] font-bold text-blue-950">{q.displayLabel}</h3>
+            <span className="text-sm italic text-slate-600 tabular-nums">
               ({q.scoreLabel})
             </span>
           </div>
@@ -643,7 +643,7 @@ export function ExamWorkspace({
         {/* Verbatim Question Prompt */}
         <div
           className="literary-text text-slate-900 whitespace-pre-wrap break-words"
-          style={{ fontSize: `${fontSize}px`, lineHeight: 1.8 }}
+          style={{ fontSize: `${fontSize}px`, lineHeight: 1.5 }}
         >
           {q.bodyText}
         </div>
@@ -695,7 +695,7 @@ export function ExamWorkspace({
         )}
 
         {/* Per-Question Submit Button */}
-        <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+        <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5">
           <button
             type="button"
             onClick={() => {
@@ -703,7 +703,7 @@ export function ExamWorkspace({
               setSubmitError(null);
               setActiveSheetScope(q.id);
             }}
-            className={`w-full sm:w-auto min-h-[46px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-[15px] font-bold transition-all duration-150 active:scale-[0.99] whitespace-nowrap cursor-pointer ${
+            className={`w-full sm:w-auto min-h-[40px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-sm font-bold transition-all duration-150 active:scale-[0.99] whitespace-nowrap cursor-pointer ${
               stats.isDone
                 ? 'bg-white border border-blue-700 text-blue-800 hover:bg-blue-50'
                 : 'bg-blue-800 hover:bg-blue-900 text-white shadow-xs'
@@ -722,7 +722,7 @@ export function ExamWorkspace({
             )}
           </button>
 
-          <span className="text-sm italic text-slate-500">
+          <span className="text-xs sm:text-sm italic text-slate-500">
             Chụp ảnh · Đính kèm Word, PDF hoặc gõ chữ
           </span>
         </div>
@@ -732,10 +732,10 @@ export function ExamWorkspace({
 
   return (
     <div className="min-h-[calc(100vh-56px)] flex flex-col bg-slate-50">
-      {/* Slim Sticky Workspace Toolbar (~56px = ~7% of phone screen) */}
-      <div className="sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 sm:px-6 h-14 flex items-center">
-        <div className="max-w-4xl w-full mx-auto flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 min-w-0">
+      {/* Slim Sticky Workspace Toolbar */}
+      <div className="sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 sm:px-5 h-12 flex items-center">
+        <div className="max-w-4xl w-full mx-auto flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
             <button
               type="button"
               aria-label="Quay lại chọn đề"
@@ -743,15 +743,15 @@ export function ExamWorkspace({
                 void persistDraft(false);
                 onExit();
               }}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100 shrink-0 cursor-pointer"
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 shrink-0 cursor-pointer"
             >
-              <ArrowLeft className="w-5 h-5" />
+              <ArrowLeft className="w-4 h-4" />
             </button>
             <div className="min-w-0">
-              <p className="text-sm sm:text-base font-bold text-slate-900 truncate leading-tight">
+              <p className="text-sm font-bold text-slate-900 truncate leading-tight">
                 {student.fullName} · {className}
               </p>
-              <p className="text-xs sm:text-sm text-slate-500 truncate leading-tight">
+              <p className="text-xs text-slate-500 truncate leading-tight">
                 Đề {String(exam.examNumber).padStart(2, '0')} · Đã làm{' '}
                 <span className="tabular-nums font-bold text-blue-800">
                   {completedQuestionsCount}/6
@@ -763,13 +763,13 @@ export function ExamWorkspace({
 
           <div className="flex items-center gap-2 shrink-0">
             <div
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border tabular-nums text-sm sm:text-[15px] font-bold ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border tabular-nums text-sm font-bold ${
                 remainingSeconds < 600
                   ? 'bg-red-50 border-red-200 text-red-700'
                   : 'bg-amber-50 border-amber-200 text-amber-900'
               }`}
             >
-              <Clock className="w-4 h-4 shrink-0" />
+              <Clock className="w-3.5 h-3.5 shrink-0" />
               <span>{formatCountdown(remainingSeconds)}</span>
             </div>
 
@@ -779,9 +779,9 @@ export function ExamWorkspace({
                 setSubmitError(null);
                 setShowConfirmModal(true);
               }}
-              className="min-h-[42px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-sm sm:text-[15px] font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-sm font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
             >
-              <Send className="w-4 h-4" />
+              <Send className="w-3.5 h-3.5" />
               <span>Gửi bài</span>
             </button>
           </div>
@@ -789,19 +789,19 @@ export function ExamWorkspace({
       </div>
 
       {/* Main Structured Exam Document */}
-      <div className="max-w-4xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-8 flex-1 space-y-7">
+      <div className="max-w-4xl w-full mx-auto px-3 sm:px-5 pt-2.5 pb-6 flex-1 space-y-3.5">
         {/* Authentic Vietnamese Exam Paper Masthead */}
-        <header className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-8 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-sm sm:text-[15px] font-bold tracking-wide text-blue-900">
+        <header className="bg-white border border-slate-200 rounded-xl px-4 py-3 sm:px-6 sm:py-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs sm:text-sm font-bold tracking-wide text-blue-900">
               {structuredExam.schoolLine}
             </span>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 aria-label="Giảm cỡ chữ"
                 onClick={() => setFontSize((f) => Math.max(15, f - 1))}
-                className="min-h-[38px] min-w-[38px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="min-h-[30px] min-w-[30px] rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 A-
               </button>
@@ -812,52 +812,51 @@ export function ExamWorkspace({
                 type="button"
                 aria-label="Tăng cỡ chữ"
                 onClick={() => setFontSize((f) => Math.min(26, f + 1))}
-                className="min-h-[38px] min-w-[38px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="min-h-[30px] min-w-[30px] rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 A+
               </button>
             </div>
           </div>
 
-          <div className="pt-2 border-t border-slate-100 text-center space-y-2">
-            <h1 className="text-xl sm:text-2xl font-bold text-slate-950 leading-snug">
+          <div className="pt-1.5 border-t border-slate-100 text-center space-y-1">
+            <h1 className="text-lg sm:text-xl font-bold text-slate-950 leading-tight">
               {structuredExam.examHeading}
             </h1>
-            <p className="text-[15px] sm:text-base italic text-slate-600">
+            <p className="text-sm sm:text-[15px] italic text-slate-600 leading-snug">
               {structuredExam.subjectMeta}
             </p>
-            <div className="w-28 h-px bg-slate-300 mx-auto pt-0.5" />
           </div>
         </header>
 
         {/* PART I: READING COMPREHENSION */}
-        <section className="space-y-4">
-          <div className="flex items-baseline justify-between gap-3 pb-2 border-b border-slate-200 px-1">
-            <h2 className="text-lg sm:text-xl font-bold text-blue-950">
+        <section className="space-y-2.5">
+          <div className="flex items-baseline justify-between gap-3 pb-1 border-b border-slate-200 px-1">
+            <h2 className="text-base sm:text-lg font-bold text-blue-950">
               {structuredExam.readingSectionTitle}
             </h2>
-            <span className="text-sm italic text-slate-500">4 câu hỏi</span>
+            <span className="text-xs sm:text-sm italic text-slate-500">4 câu hỏi</span>
           </div>
 
           {/* Reading Passage / Poem Box */}
           {structuredExam.parsedCleanly && structuredExam.passageBlocks.length > 0 ? (
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 space-y-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4 space-y-2.5">
               {structuredExam.readingIntro && (
-                <p className="text-base sm:text-[17px] italic text-slate-700 leading-relaxed">
+                <p className="text-sm sm:text-[15px] italic text-slate-700 leading-snug">
                   {structuredExam.readingIntro}
                 </p>
               )}
 
               <div
-                className={`rounded-xl bg-[#FCFBF7] border border-amber-200/80 px-5 py-6 sm:px-9 sm:py-7 literary-text text-slate-950 ${
-                  structuredExam.isPoem ? 'text-center' : 'space-y-3.5 text-justify'
+                className={`rounded-lg bg-[#FCFBF7] border border-amber-200/80 px-4 py-3.5 sm:px-6 sm:py-4 literary-text text-slate-950 ${
+                  structuredExam.isPoem ? 'text-center' : 'space-y-2 text-justify'
                 }`}
-                style={{ fontSize: `${fontSize}px`, lineHeight: 1.85 }}
+                style={{ fontSize: `${fontSize}px`, lineHeight: 1.5 }}
               >
                 {structuredExam.isPoem ? (
-                  <div className="inline-block text-left space-y-5 mx-auto">
+                  <div className="inline-block text-left space-y-3 mx-auto">
                     {structuredExam.passageBlocks.map((stanza, sIdx) => (
-                      <div key={sIdx} className="space-y-1">
+                      <div key={sIdx} className="space-y-0.5">
                         {stanza.map((verse, vIdx) => (
                           <p key={vIdx}>{verse}</p>
                         ))}
@@ -866,21 +865,21 @@ export function ExamWorkspace({
                   </div>
                 ) : (
                   structuredExam.passageBlocks.map((para, pIdx) => (
-                    <p key={pIdx} className="indent-8 leading-[1.85]">
+                    <p key={pIdx} className="indent-7 leading-[1.5]">
                       {para.join(' ')}
                     </p>
                   ))
                 )}
 
                 {structuredExam.citationLine && (
-                  <p className="text-right italic text-slate-700 text-[15px] sm:text-base pt-3">
+                  <p className="text-right italic text-slate-700 text-sm sm:text-[15px] pt-1.5">
                     {structuredExam.citationLine}
                   </p>
                 )}
               </div>
 
               {structuredExam.footnoteLines.length > 0 && (
-                <div className="pt-3 border-t border-slate-100 space-y-1 text-[15px] text-slate-600 leading-relaxed">
+                <div className="pt-2 border-t border-slate-100 space-y-0.5 text-sm text-slate-600 leading-snug">
                   {structuredExam.footnoteLines.map((note, idx) => (
                     <p key={idx}>{note}</p>
                   ))}
@@ -888,10 +887,10 @@ export function ExamWorkspace({
               )}
             </div>
           ) : (
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7">
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
               <div
                 className="literary-text whitespace-pre-wrap text-slate-900 break-words"
-                style={{ fontSize: `${fontSize}px`, lineHeight: 1.85 }}
+                style={{ fontSize: `${fontSize}px`, lineHeight: 1.5 }}
               >
                 {exam.fullText}
               </div>
@@ -899,31 +898,31 @@ export function ExamWorkspace({
           )}
 
           {/* Individual Part I Question Cards */}
-          <div className="space-y-4">
+          <div className="space-y-2.5">
             {structuredExam.readingQuestions.map((q) => renderQuestionCard(q))}
           </div>
         </section>
 
         {/* PART II: WRITING */}
-        <section className="space-y-4 pt-2">
-          <div className="flex items-baseline justify-between gap-3 pb-2 border-b border-slate-200 px-1">
-            <h2 className="text-lg sm:text-xl font-bold text-blue-950">
+        <section className="space-y-2.5 pt-1">
+          <div className="flex items-baseline justify-between gap-3 pb-1 border-b border-slate-200 px-1">
+            <h2 className="text-base sm:text-lg font-bold text-blue-950">
               {structuredExam.writingSectionTitle}
             </h2>
-            <span className="text-sm italic text-slate-500">2 câu hỏi</span>
+            <span className="text-xs sm:text-sm italic text-slate-500">2 câu hỏi</span>
           </div>
 
-          <div className="space-y-4">
+          <div className="space-y-2.5">
             {structuredExam.writingQuestions.map((q) => renderQuestionCard(q))}
           </div>
 
-          <p className="text-center text-sm italic text-slate-400 tracking-widest pt-2">
+          <p className="text-center text-xs italic text-slate-400 tracking-widest pt-1">
             — HẾT —
           </p>
         </section>
 
         {/* Bottom Whole-Exam Submission Summary & Final AI Grading Trigger */}
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 space-y-4">
+        <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
               <h3 className="text-lg font-bold text-slate-950">

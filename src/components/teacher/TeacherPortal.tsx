@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   BookOpenCheck,
+  CheckCircle2,
   CloudUpload,
   Database,
   Eye,
@@ -280,6 +281,28 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     }
   }
 
+  const [activatingSystem, setActivatingSystem] = useState(false);
+
+  async function handleQuickActivateSystem() {
+    setActivatingSystem(true);
+    setSyncErr(null);
+    try {
+      await apiJson(
+        '/api/teacher/integrity/confirm',
+        { method: 'POST', body: JSON.stringify({ active: true }) },
+        token
+      );
+      setPortalNotice(
+        'Đã kích hoạt vận hành chính thức! Học sinh đã có thể chọn khối, lớp, họ tên và làm bài ngay.'
+      );
+      await refreshCore();
+    } catch (err) {
+      setSyncErr(err instanceof Error ? err.message : 'Không thể kích hoạt hệ thống.');
+    } finally {
+      setActivatingSystem(false);
+    }
+  }
+
   const classes = dashboard?.integrity.classes || [];
 
   return (
@@ -398,17 +421,35 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   Hệ thống chưa kích hoạt vận hành chính thức cho học sinh
                 </p>
                 <p className="text-sm text-amber-900 mt-0.5">
-                  Hãy vào mục "Đề & Danh sách lớp" để tải tệp Word đề thi, tệp Excel lớp 7A5/7A6
-                  (hoặc thêm lớp mới) và xác nhận dữ liệu hợp lệ.
+                  {dashboard.integrity.isReadyForActivation
+                    ? 'Bộ đề và danh sách học sinh đã sẵn sàng. Hãy bấm nút kích hoạt bên phải để mở phần chọn khối, lớp, tên và đề cho học sinh.'
+                    : 'Hãy vào mục "Đề & Danh sách lớp" để tải tệp Word đề thi và tệp Excel danh sách học sinh trước khi kích hoạt.'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('data')}
-                className="px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Cập nhật đề & lớp ngay
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {dashboard.integrity.isReadyForActivation && (
+                  <button
+                    type="button"
+                    disabled={activatingSystem}
+                    onClick={() => void handleQuickActivateSystem()}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    {activatingSystem ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
+                    <span>Xác nhận & Kích hoạt ngay</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('data')}
+                  className="px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold whitespace-nowrap cursor-pointer"
+                >
+                  Đề & Danh sách lớp
+                </button>
+              </div>
             </div>
           )}
 

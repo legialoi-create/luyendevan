@@ -321,7 +321,7 @@ service cloud.firestore {
         && isValidId(studentId)
         && isValidStudent(incoming())
         && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/classes/$(incoming().className));
+        && existsAfter(/databases/$(database)/documents/classes/$(incoming().className));
       allow update: if isAdmin()
         && isValidId(studentId)
         && isValidStudent(incoming())
