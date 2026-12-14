@@ -169,14 +169,80 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
     };
   }
 
-  // Verify dimensions via Image decoding
-  const dims = await new Promise<{ width: number; height: number } | null>((resolve) => {
+  // Verify dimensions and automatically compress large phone camera photos so they stay
+  // crisp for handwriting OCR while staying well under Vercel's 4.5MB upload payload limit.
+  const prepared = await new Promise<{
+    blob: Blob;
+    mimeType: string;
+    width: number;
+    height: number;
+  } | null>((resolve) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
-      const result = { width: img.naturalWidth, height: img.naturalHeight };
+      const origW = img.naturalWidth;
+      const origH = img.naturalHeight;
+      if (origW < 120 || origH < 120) {
+        URL.revokeObjectURL(url);
+        resolve(null);
+        return;
+      }
+
+      const maxDim = 1800;
+      const needsResize = origW > maxDim || origH > maxDim;
+      const needsCompress = file.size > 450 * 1024;
+      if (!needsResize && !needsCompress) {
+        URL.revokeObjectURL(url);
+        resolve({ blob: file, mimeType: mime, width: origW, height: origH });
+        return;
+      }
+
+      let targetW = origW;
+      let targetH = origH;
+      if (needsResize) {
+        const ratio = Math.min(maxDim / origW, maxDim / origH);
+        targetW = Math.max(120, Math.round(origW * ratio));
+        targetH = Math.max(120, Math.round(origH * ratio));
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        URL.revokeObjectURL(url);
+        resolve({ blob: file, mimeType: mime, width: origW, height: origH });
+        return;
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
       URL.revokeObjectURL(url);
-      resolve(result);
+
+      const tryQuality = (qList: number[], idx: number) => {
+        const q = qList[idx];
+        canvas.toBlob(
+          (compressedBlob) => {
+            if (!compressedBlob) {
+              resolve({ blob: file, mimeType: mime, width: origW, height: origH });
+              return;
+            }
+            if (compressedBlob.size <= 450 * 1024 || idx >= qList.length - 1) {
+              resolve({
+                blob: compressedBlob,
+                mimeType: 'image/jpeg',
+                width: targetW,
+                height: targetH,
+              });
+            } else {
+              tryQuality(qList, idx + 1);
+            }
+          },
+          'image/jpeg',
+          q
+        );
+      };
+      tryQuality([0.82, 0.72, 0.62], 0);
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
@@ -185,14 +251,18 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
     img.src = url;
   });
 
-  if (!dims || dims.width < 120 || dims.height < 120) {
+  if (!prepared) {
     return {
       ok: false,
       error: 'Ảnh quá nhỏ hoặc không đọc được (tối thiểu 120×120px). Vui lòng chụp lại rõ nét.',
     };
   }
 
-  const name = 'name' in file && file.name ? file.name : fallbackName;
+  const rawName = 'name' in file && file.name ? file.name : fallbackName;
+  const name =
+    prepared.mimeType === 'image/jpeg' && !/\.jpe?g$/i.test(rawName)
+      ? rawName.replace(/\.[^.]+$/, '') + '.jpg'
+      : rawName;
   const id =
     typeof crypto !== 'undefined' && 'randomUUID' in crypto
       ? crypto.randomUUID()
@@ -202,12 +272,12 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
     ok: true,
     item: {
       id,
-      blob: file,
+      blob: prepared.blob,
       name,
-      mimeType: mime,
-      sizeBytes: file.size,
-      width: dims.width,
-      height: dims.height,
+      mimeType: prepared.mimeType,
+      sizeBytes: prepared.blob.size,
+      width: prepared.width,
+      height: prepared.height,
     },
   };
 }

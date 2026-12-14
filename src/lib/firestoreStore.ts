@@ -45,14 +45,33 @@ const SCHOOL_YEAR = '2026–2027';
 // Helpers & Blueprint Constraint Sanitizers
 // ============================================================================
 
-function clampStr(val: unknown, maxLen: number): string {
-  return String(val ?? '').slice(0, maxLen);
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (!input || maxBytes <= 0) return '';
+  if (!utf8Encoder) return input.slice(0, Math.floor(maxBytes / 3) || maxBytes);
+  if (utf8Encoder.encode(input).length <= maxBytes) return input;
+  let lo = 0;
+  let hi = input.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (utf8Encoder.encode(input.slice(0, mid)).length <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return input.slice(0, lo);
 }
 
-function clampOptStr(val: unknown, maxLen: number): string | null {
+function clampStr(val: unknown, maxBytes: number): string {
+  return truncateUtf8Bytes(String(val ?? ''), maxBytes);
+}
+
+function clampOptStr(val: unknown, maxBytes: number): string | null {
   if (val === null || val === undefined) return null;
   const s = String(val).trim();
-  return s ? s.slice(0, maxLen) : null;
+  return s ? truncateUtf8Bytes(s, maxBytes) : null;
 }
 
 function normalizeGradeLevel(raw: unknown, fallback = 7): number {
@@ -326,6 +345,57 @@ const VALID_ATTACHMENT_SCOPES = new Set<SubmissionAttachmentScope>([
   'writing_essay',
   'full_submission',
 ]);
+
+async function compressImageBlobToJpeg(
+  blob: Blob,
+  maxDim = 1600,
+  maxBytes = 420 * 1024
+): Promise<Blob> {
+  if (!blob.type || !blob.type.startsWith('image/')) return blob;
+  if (blob.size <= maxBytes) return blob;
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return blob;
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('image_load_failed'));
+      el.src = objectUrl;
+    });
+
+    let width = img.naturalWidth || img.width || 1000;
+    let height = img.naturalHeight || img.height || 1000;
+    if (width > maxDim || height > maxDim) {
+      const ratio = Math.min(maxDim / width, maxDim / height);
+      width = Math.max(1, Math.round(width * ratio));
+      height = Math.max(1, Math.round(height * ratio));
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return blob;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    for (const quality of [0.8, 0.68, 0.55, 0.45]) {
+      const outBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', quality)
+      );
+      if (outBlob && (outBlob.size <= maxBytes || quality <= 0.45)) {
+        return outBlob;
+      }
+    }
+    return blob;
+  } catch {
+    return blob;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 async function compressImageBlobForPendingQueue(
   blob: Blob
@@ -612,7 +682,10 @@ export async function submitStudentExamFirestore(
   const className = normalizeClassCode(String(formData.get('className') || ''));
   const studentNumericId = Number(formData.get('studentId') || 0);
   const examId = String(formData.get('examId') || '').trim();
-  const durationUsedSec = Math.max(0, Math.min(86400, Number(formData.get('durationUsedSec') || 0)));
+  const rawDuration = Number(formData.get('durationUsedSec') || 0);
+  const durationUsedSec = Number.isFinite(rawDuration)
+    ? Math.max(0, Math.min(86400, Math.round(rawDuration)))
+    : 0;
   const typedAnswersRaw = String(formData.get('typedAnswers') || '{}');
   const manifestRaw = String(formData.get('imageManifest') || '[]');
 
@@ -670,14 +743,21 @@ export async function submitStudentExamFirestore(
   }
   const studentData = matchedStudentDoc.data() as FirestoreStudentDoc;
 
-  // 2. Send uploaded files + exam + encryptedRubric to stateless single-pass AI grading server
+  // 2. Compress large mobile photos to stay well under Vercel's 4.5MB payload limit,
+  //    then send to the stateless single-pass AI grading server.
   const aiForm = new FormData();
   const uploadedFiles = formData.getAll('images');
   const uploadedFileBlobs: Array<{ blob: Blob; name: string; scope: SubmissionAttachmentScope; pageOrder: number }> = [];
+  const imageCountEstimate = Math.max(
+    1,
+    uploadedFiles.filter((f) => f instanceof Blob && (f.type || '').startsWith('image/')).length
+  );
+  // Keep combined multipart payload safely under 3.6 MB even with multiple phone photos
+  const perImageMaxBytes = Math.max(180 * 1024, Math.min(420 * 1024, Math.floor((3.4 * 1024 * 1024) / imageCountEstimate)));
   let fileIndex = 0;
   for (const fileEntry of uploadedFiles) {
     if (fileEntry instanceof Blob) {
-      const name =
+      const rawName =
         'name' in fileEntry && typeof fileEntry.name === 'string' && fileEntry.name.trim()
           ? fileEntry.name.trim()
           : `bai_lam_${fileIndex + 1}.jpg`;
@@ -688,13 +768,21 @@ export async function submitStudentExamFirestore(
       const safeScope: SubmissionAttachmentScope = VALID_ATTACHMENT_SCOPES.has(meta.questionId)
         ? meta.questionId
         : 'full_submission';
+      const uploadBlob =
+        (fileEntry.type || '').startsWith('image/')
+          ? await compressImageBlobToJpeg(fileEntry, 1600, perImageMaxBytes)
+          : fileEntry;
+      const safeName =
+        uploadBlob.type === 'image/jpeg' && !/\.jpe?g$/i.test(rawName)
+          ? rawName.replace(/\.[^.]+$/, '') + '.jpg'
+          : rawName;
       uploadedFileBlobs.push({
-        blob: fileEntry,
-        name,
+        blob: uploadBlob,
+        name: safeName,
         scope: safeScope,
         pageOrder: Math.max(1, Math.min(30, Number(meta.pageOrder) || fileIndex + 1)),
       });
-      aiForm.append('images', fileEntry, name);
+      aiForm.append('images', uploadBlob, safeName);
       fileIndex++;
     }
   }
@@ -808,23 +896,27 @@ export async function submitStudentExamFirestore(
     }
   }
 
+  const safeStudentNumericId = Number.isFinite(Number(studentData.numericId))
+    ? Math.max(1, Math.round(Number(studentData.numericId)))
+    : 1;
+
   const docPayload = {
     id: submissionId,
     studentDocId: matchedStudentDoc.id,
-    studentId: Number(studentData.numericId),
+    studentId: safeStudentNumericId,
     gradeLevel: normalizeGradeLevel(classData.gradeLevel, 7),
     className,
-    studentName: clampStr(studentData.fullName, 120),
-    examId: examData.id,
-    examTitle: clampStr(examData.title, 300),
+    studentName: clampStr(studentData.fullName, 170),
+    examId: examSnap.id,
+    examTitle: clampStr(examData.title, 380),
     status: safeStatus,
     progressStep: isQueuedForRetry ? 2 : 5,
     progressMessage: clampStr(
       aiOutcome.progressMessage || (isQueuedForRetry ? 'Bài đã lưu an toàn, chờ AI chấm lại sau 60 phút.' : 'BƯỚC 5: Hoàn thành.'),
-      300
+      480
     ),
     submittedAt: nowIso,
-    durationUsedSec: Math.round(durationUsedSec),
+    durationUsedSec,
     typedAnswers,
     images: (aiOutcome.images || []).slice(0, 20),
     ocrResult: aiOutcome.ocrResult ?? null,
@@ -835,7 +927,7 @@ export async function submitStudentExamFirestore(
     confirmedBy: null,
     confirmedAt: null,
     adjustmentReason: null,
-    errorMessage: clampOptStr(aiOutcome.retryReason || aiOutcome.errorMessage, 1000),
+    errorMessage: clampOptStr(aiOutcome.retryReason || aiOutcome.errorMessage, 1400),
     aiRetryPending: isQueuedForRetry,
     aiRetryCount: 0,
     nextAiRetryAt: nextRetryIso,
@@ -845,27 +937,31 @@ export async function submitStudentExamFirestore(
     updatedAt: serverTimestamp(),
   };
 
+  // Save the main submission document first so pendingImages writes can never hit batch limits
+  // or roll back a student's valid submission.
   try {
-    if (pendingImagesToSave.length > 0) {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'submissions', submissionId), docPayload);
-      for (const pImg of pendingImagesToSave) {
-        batch.set(doc(db, 'submissions', submissionId, 'pendingImages', pImg.id), {
+    await setDoc(doc(db, 'submissions', submissionId), docPayload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
+  }
+
+  // Save temporary compressed photos sequentially when AI was congested
+  if (pendingImagesToSave.length > 0) {
+    for (const pImg of pendingImagesToSave) {
+      try {
+        await setDoc(doc(db, 'submissions', submissionId, 'pendingImages', pImg.id), {
           id: pImg.id,
           questionId: pImg.questionId,
           pageOrder: pImg.pageOrder,
           mimeType: pImg.mimeType,
-          originalName: pImg.originalName,
+          originalName: clampStr(pImg.originalName || 'trang.jpg', 280),
           base64Data: pImg.base64Data,
           createdAt: serverTimestamp(),
         });
+      } catch (imgErr) {
+        console.warn('Could not save pending image for auto-retry:', pImg.id, imgErr);
       }
-      await batch.commit();
-    } else {
-      await setDoc(doc(db, 'submissions', submissionId), docPayload);
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
   }
 
   return { submissionId, accessToken: submissionId };

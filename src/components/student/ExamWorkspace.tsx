@@ -1370,8 +1370,19 @@ export function ExamWorkspace({
               )}
 
             {submitError && (
-              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700">
-                {submitError}
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 break-words overflow-hidden space-y-1">
+                {submitError.includes('Missing or insufficient permissions') ? (
+                  <>
+                    <p className="font-semibold">
+                      Không thể lưu bài lên hệ thống lúc này. Em hãy tải lại trang (F5 / vuốt tải lại) rồi bấm gửi lại nhé — bài làm đã được tự động lưu nháp trên máy.
+                    </p>
+                    <p className="text-[11px] text-red-600/80 break-all font-mono">
+                      {submitError}
+                    </p>
+                  </>
+                ) : (
+                  <p className="break-words">{submitError}</p>
+                )}
               </div>
             )}
 

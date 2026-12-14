@@ -196,15 +196,15 @@ service cloud.firestore {
         ])
         && isValidId(data.id) && data.id == submissionId && data.id.size() >= 20 && data.id.size() <= 64
         && isValidId(data.studentDocId) && data.studentDocId.size() <= 64
-        && data.studentId is int && data.studentId >= 1 && data.studentId <= 999999999
+        && data.studentId is int && data.studentId >= 1 && data.studentId <= 999999999999
         && isValidGradeLevel(data.gradeLevel)
         && isValidClassCode(data.className)
-        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 180
         && isValidId(data.examId) && data.examId.size() <= 64
-        && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 300
+        && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 400
         && data.status is string && data.status in ['awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'error']
         && data.progressStep is int && data.progressStep >= 0 && data.progressStep <= 5
-        && data.progressMessage is string && data.progressMessage.size() <= 300
+        && data.progressMessage is string && data.progressMessage.size() <= 500
         && data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 64
         && data.durationUsedSec is int && data.durationUsedSec >= 0 && data.durationUsedSec <= 86400
         && data.typedAnswers is map
@@ -215,10 +215,10 @@ service cloud.firestore {
         && (!('teacherAdjustedResult' in data) || data.teacherAdjustedResult == null || data.teacherAdjustedResult is map)
         && isValidScoreSummary(data.aiScores)
         && isValidScoreSummary(data.officialScores)
-        && (!('confirmedBy' in data) || isOptString(data.confirmedBy, 120))
+        && (!('confirmedBy' in data) || isOptString(data.confirmedBy, 180))
         && (!('confirmedAt' in data) || isOptString(data.confirmedAt, 64))
-        && (!('adjustmentReason' in data) || isOptString(data.adjustmentReason, 1000))
-        && (!('errorMessage' in data) || isOptString(data.errorMessage, 1000))
+        && (!('adjustmentReason' in data) || isOptString(data.adjustmentReason, 1500))
+        && (!('errorMessage' in data) || isOptString(data.errorMessage, 1500))
         && (!('aiRetryPending' in data) || data.aiRetryPending is bool)
         && (!('aiRetryCount' in data) || (data.aiRetryCount is int && data.aiRetryCount >= 0 && data.aiRetryCount <= 5))
         && (!('nextAiRetryAt' in data) || isOptString(data.nextAiRetryAt, 64))
@@ -242,8 +242,8 @@ service cloud.firestore {
         && data.questionId is string && data.questionId in ['reading_1', 'reading_2', 'reading_3', 'reading_4', 'writing_paragraph', 'writing_essay', 'full_submission']
         && data.pageOrder is int && data.pageOrder >= 1 && data.pageOrder <= 30
         && data.mimeType is string && data.mimeType in ['image/jpeg', 'image/png', 'image/webp']
-        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 180
-        && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 650000
+        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 300
+        && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 750000
         && data.createdAt == request.time;
     }
 
@@ -490,10 +490,20 @@ service cloud.firestore {
         allow create: if isValidId(submissionId)
           && isValidId(imageId)
           && isValidPendingImage(incoming(), imageId)
-          && existsAfter(/databases/$(database)/documents/submissions/$(submissionId))
           && (
-            isAdmin() ||
-            getAfter(/databases/$(database)/documents/submissions/$(submissionId)).data.aiRetryPending == true
+            (
+              exists(/databases/$(database)/documents/submissions/$(submissionId))
+              && (
+                isAdmin() ||
+                get(/databases/$(database)/documents/submissions/$(submissionId)).data.aiRetryPending == true
+              )
+            ) || (
+              existsAfter(/databases/$(database)/documents/submissions/$(submissionId))
+              && (
+                isAdmin() ||
+                getAfter(/databases/$(database)/documents/submissions/$(submissionId)).data.aiRetryPending == true
+              )
+            )
           );
         allow update: if false;
         allow delete: if isAdmin() && isValidId(submissionId) && isValidId(imageId);
