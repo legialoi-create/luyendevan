@@ -2,16 +2,17 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   BookOpenCheck,
+  CloudUpload,
   Database,
   Eye,
   FileCheck2,
   FileSpreadsheet,
-  KeyRound,
   LayoutDashboard,
   Loader2,
   LogOut,
   Plus,
   Search,
+  ShieldCheck,
   Table2,
   Trash2,
   X,
@@ -19,6 +20,11 @@ import {
 import type { AnalyticsSummary, ClassInfo, IntegrityReport, TeacherExam } from '../../types.ts';
 import { GRADE_LEVELS } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
+import {
+  checkLocalSeedAvailable,
+  syncLocalSqliteSeedToFirestore,
+  type LocalSeedCheckResult,
+} from '../../lib/firestoreStore.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
 import { TeacherDataImportTab } from './TeacherDataImportTab.tsx';
 import { TeacherGradebookTab } from './TeacherGradebookTab.tsx';
@@ -108,12 +114,10 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   // Review modal state
   const [reviewingSubmissionId, setReviewingSubmissionId] = useState<string | null>(null);
 
-  // Change password state
-  const [curPw, setCurPw] = useState('');
-  const [newPw, setNewPw] = useState('');
-  const [confirmPw, setConfirmPw] = useState('');
-  const [pwMsg, setPwMsg] = useState<string | null>(null);
-  const [pwErr, setPwErr] = useState<string | null>(null);
+  // Local SQLite -> Firestore one-click migration state
+  const [localSeedInfo, setLocalSeedInfo] = useState<LocalSeedCheckResult | null>(null);
+  const [syncingSeed, setSyncingSeed] = useState(false);
+  const [syncErr, setSyncErr] = useState<string | null>(null);
 
   // Quick Add Class modal state (accessible from any teacher tab)
   const [showAddClassModal, setShowAddClassModal] = useState(false);
@@ -164,6 +168,9 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
 
   useEffect(() => {
     void refreshCore();
+    checkLocalSeedAvailable()
+      .then((info) => setLocalSeedInfo(info))
+      .catch(() => setLocalSeedInfo(null));
   }, [refreshCore]);
 
   useEffect(() => {
@@ -174,29 +181,19 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     }
   }, [activeTab, loadSubmissions, loadAnalytics]);
 
-  async function handleChangePassword(e: React.FormEvent) {
-    e.preventDefault();
-    setPwErr(null);
-    setPwMsg(null);
-    if (newPw !== confirmPw) {
-      setPwErr('Mật khẩu xác nhận không khớp.');
-      return;
-    }
+  async function handleSyncLocalSeedToFirestore() {
+    setSyncErr(null);
+    setSyncingSeed(true);
     try {
-      await apiJson(
-        '/api/teacher/auth/change-password',
-        {
-          method: 'POST',
-          body: JSON.stringify({ currentPassword: curPw, newPassword: newPw }),
-        },
-        token
+      const res = await syncLocalSqliteSeedToFirestore();
+      setPortalNotice(
+        `Đã đồng bộ thành công lên Firebase Firestore: ${res.classesSynced} lớp, ${res.studentsSynced} học sinh và ${res.examsSynced} đề thi kèm hướng dẫn chấm.`
       );
-      setCurPw('');
-      setNewPw('');
-      setConfirmPw('');
-      setPwMsg('Đã đổi mật khẩu quản trị thành công.');
+      await refreshCore();
     } catch (err) {
-      setPwErr(err instanceof Error ? err.message : 'Lỗi đổi mật khẩu.');
+      setSyncErr(err instanceof Error ? err.message : 'Không thể đồng bộ dữ liệu lên Firestore.');
+    } finally {
+      setSyncingSeed(false);
     }
   }
 
@@ -306,7 +303,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               ['submissions', 'Bài nộp', FileCheck2],
               ['analytics', 'Thống kê', BarChart3],
               ['data', 'Đề & Danh sách lớp', Database],
-              ['security', 'Đổi mật khẩu', KeyRound],
+              ['security', 'Tài khoản & Lưu trữ', ShieldCheck],
             ] as const
           ).map(([key, label, Icon]) => (
             <button
@@ -359,6 +356,41 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       {/* TAB 1: DASHBOARD (Section L1) */}
       {activeTab === 'dashboard' && dashboard && (
         <div className="space-y-6">
+          {localSeedInfo?.available &&
+            (dashboard.integrity.examsExtracted === 0 || dashboard.kpis.totalStudents === 0) && (
+              <div className="p-5 rounded-2xl bg-blue-50 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <p className="font-bold text-blue-950">
+                    Phát hiện dữ liệu đã nhập trước đó ({localSeedInfo.examsCount} đề,{' '}
+                    {localSeedInfo.classesCount} lớp, {localSeedInfo.studentsCount} học sinh)
+                  </p>
+                  <p className="text-sm text-blue-900 mt-0.5">
+                    Bấm một lần để đẩy toàn bộ đề thi, hướng dẫn chấm và danh sách học sinh này lên
+                    Firebase Firestore lưu trữ lâu dài (dùng chung cho cả AI Studio và Vercel).
+                  </p>
+                  {syncErr && <p className="text-xs text-red-700 mt-1">{syncErr}</p>}
+                </div>
+                <button
+                  type="button"
+                  disabled={syncingSeed}
+                  onClick={() => void handleSyncLocalSeedToFirestore()}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+                >
+                  {syncingSeed ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Đang đồng bộ lên Firestore...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CloudUpload className="w-4 h-4" />
+                      <span>Đồng bộ lên Firebase Firestore</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
           {!dashboard.integrity.isConfirmedActive && (
             <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -813,68 +845,69 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
         />
       )}
 
-      {/* TAB 6: CHANGE PASSWORD (Section P1) */}
+      {/* TAB 6: ACCOUNT & FIRESTORE STORAGE */}
       {activeTab === 'security' && (
-        <div className="max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
-          <h2 className="text-lg font-bold text-slate-900">
-            Đổi mật khẩu tài khoản {username}
-          </h2>
-          <form onSubmit={handleChangePassword} className="space-y-4">
-            <div>
-              <label className="block text-sm font-semibold text-slate-700 mb-1">
-                Mật khẩu hiện tại
-              </label>
-              <input
-                type="password"
-                required
-                value={curPw}
-                onChange={(e) => setCurPw(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-semibold text-slate-700 mb-1">
-                Mật khẩu mới (ít nhất 8 ký tự, gồm chữ và số)
-              </label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={newPw}
-                onChange={(e) => setNewPw(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-semibold text-slate-700 mb-1">
-                Nhập lại mật khẩu mới
-              </label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={confirmPw}
-                onChange={(e) => setConfirmPw(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            {pwErr && (
-              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
-                {pwErr}
+        <div className="max-w-xl bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+          <div className="space-y-1">
+            <h2 className="text-lg font-bold text-slate-900">
+              Tài khoản quản trị & Lưu trữ Firebase Firestore
+            </h2>
+            <p className="text-sm text-slate-600">
+              Tài khoản Google đang đăng nhập: <strong>{username}</strong>.
+            </p>
+          </div>
+
+          <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-900 space-y-1">
+            <p className="font-bold">Lưu trữ đám mây lâu dài đã kích hoạt</p>
+            <p>
+              Toàn bộ đề thi, hướng dẫn chấm (bảo mật riêng cho giáo viên), lớp học, danh sách học
+              sinh, bài làm và điểm số đều được lưu trực tiếp trên Firebase Firestore, đồng bộ giữa
+              mọi thiết bị và bản triển khai Vercel.
+            </p>
+          </div>
+
+          {localSeedInfo?.available && (
+            <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 space-y-3">
+              <div className="text-sm text-blue-950">
+                <p className="font-bold">Đồng bộ dữ liệu cục bộ sẵn có lên Firestore</p>
+                <p className="text-blue-900 mt-0.5">
+                  Có sẵn {localSeedInfo.classesCount} lớp, {localSeedInfo.studentsCount} học sinh và{' '}
+                  {localSeedInfo.examsCount} đề thi cục bộ. Bạn có thể đẩy toàn bộ lên Firestore bất
+                  cứ lúc nào.
+                </p>
               </div>
-            )}
-            {pwMsg && (
-              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-800">
-                {pwMsg}
-              </div>
-            )}
+              {syncErr && <p className="text-xs text-red-700">{syncErr}</p>}
+              <button
+                type="button"
+                disabled={syncingSeed}
+                onClick={() => void handleSyncLocalSeedToFirestore()}
+                className="min-h-[42px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold disabled:opacity-60 cursor-pointer"
+              >
+                {syncingSeed ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Đang đồng bộ...</span>
+                  </>
+                ) : (
+                  <>
+                    <CloudUpload className="w-4 h-4" />
+                    <span>Đồng bộ dữ liệu lên Firebase Firestore</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
+          <div className="pt-1">
             <button
-              type="submit"
-              className="px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold cursor-pointer"
+              type="button"
+              onClick={onLogout}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold cursor-pointer"
             >
-              Cập nhật mật khẩu
+              <LogOut className="w-4 h-4" />
+              Đăng xuất tài khoản Google
             </button>
-          </form>
+          </div>
         </div>
       )}
 

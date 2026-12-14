@@ -46,7 +46,10 @@ import {
   buildSummaryGradebookExcel,
   parseStudentExcel,
 } from './server/services/excelService.js';
-import { processSubmissionPipeline } from './server/services/geminiGrading.js';
+import {
+  gradeSubmissionStateless,
+  processSubmissionPipeline,
+} from './server/services/geminiGrading.js';
 import {
   buildTeacherAnalytics,
   getClassExamGradebook,
@@ -57,6 +60,7 @@ import {
   listClassesWithCounts,
   setImportWarnings,
 } from './server/services/integrityService.js';
+import { decryptRubric, encryptRubric } from './server/services/rubricCrypto.js';
 import { parseExamsFromDocx } from './server/services/wordParser.js';
 
 dotenv.config();
@@ -2056,6 +2060,355 @@ app.get('/api/teacher/backup', requireTeacherAuth(), (req: AuthenticatedTeacherR
     `attachment; filename="SaoLuu_NguVan7_${new Date().toISOString().slice(0, 10)}.json"`
   );
   res.send(JSON.stringify(backup, null, 2));
+});
+
+// ============================================================================
+// 3B. STATELESS AI & DOCUMENT PROCESSING ENDPOINTS (For Firebase Firestore + Vercel)
+// ============================================================================
+
+const statelessSubmissionUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 15 * 1024 * 1024,
+    files: 20,
+  },
+});
+
+app.post('/api/ai/parse-exams', memoryDocUpload.single('file'), async (req, res) => {
+  if (!req.file) {
+    res.status(400).json({ error: 'Vui lòng chọn tệp Word (.docx).' });
+    return;
+  }
+  const ext = path.extname(req.file.originalname || '').toLowerCase();
+  if (ext !== '.docx') {
+    res.status(400).json({ error: 'Chỉ hỗ trợ tệp Word định dạng .docx.' });
+    return;
+  }
+  const rawGrade = Number(req.body?.gradeLevel);
+  const gradeLevel = [6, 7, 8, 9].includes(rawGrade) ? rawGrade : 7;
+
+  try {
+    const parsed = await parseExamsFromDocx(req.file.buffer);
+    if (parsed.exams.length === 0) {
+      res.status(400).json({
+        error: parsed.warnings[0] || 'Không trích xuất được đề nào từ tệp Word.',
+        warnings: parsed.warnings,
+      });
+      return;
+    }
+
+    const sourceFilename = req.file.originalname || 'de-ngu-van.docx';
+    const exams = parsed.exams.map((entry) => {
+      const numStr = String(entry.examNumber).padStart(2, '0');
+      const examId = gradeLevel === 7 ? `de-${numStr}` : `k${gradeLevel}-de-${numStr}`;
+      const rubricText = (entry.rubricText || '').trim();
+      return {
+        id: examId,
+        gradeLevel,
+        examNumber: entry.examNumber,
+        title: entry.title,
+        fullText: entry.fullText,
+        readingPassage: entry.readingPassage,
+        questions: entry.questions,
+        isValid: entry.isValid,
+        hasRubric: rubricText.length > 0,
+        rubricText,
+        encryptedRubric: encryptRubric(rubricText),
+        sourceFilename,
+      };
+    });
+
+    res.json({
+      exams,
+      declaredExamCountInTitle: parsed.declaredExamCountInTitle,
+      warnings: parsed.warnings,
+      wordFilename: sourceFilename,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Lỗi đọc tệp Word.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/ai/encrypt-rubric', (req, res) => {
+  const rubricText = typeof req.body?.rubricText === 'string' ? req.body.rubricText : '';
+  res.json({ encryptedRubric: encryptRubric(rubricText) });
+});
+
+app.post('/api/ai/parse-students', memoryDocUpload.single('file'), (req, res) => {
+  if (!req.file) {
+    res.status(400).json({ error: 'Vui lòng chọn tệp Excel (.xls hoặc .xlsx).' });
+    return;
+  }
+  const ext = path.extname(req.file.originalname || '').toLowerCase();
+  if (ext !== '.xls' && ext !== '.xlsx') {
+    res.status(400).json({ error: 'Chỉ chấp nhận tệp Excel định dạng .xls hoặc .xlsx.' });
+    return;
+  }
+  const className = String(req.body?.className || '7A5').trim().toUpperCase();
+  try {
+    const parsed = parseStudentExcel(req.file.buffer, className);
+    if (parsed.students.length === 0) {
+      res.status(400).json({
+        error: parsed.warnings[0] || `Không đọc được danh sách học sinh từ tệp Excel cho lớp ${className}.`,
+        warnings: parsed.warnings,
+      });
+      return;
+    }
+    res.json({
+      students: parsed.students.map((s) => ({
+        orderIndex: s.orderIndex,
+        fullName: s.fullName,
+      })),
+      warnings: parsed.warnings,
+      sourceFilename: req.file.originalname || `${className}.xlsx`,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Không thể đọc tệp Excel.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post(
+  '/api/ai/grade-submission',
+  statelessSubmissionUpload.array('images', 20),
+  async (req, res) => {
+    try {
+      const payloadRaw = typeof req.body?.payload === 'string' ? req.body.payload : '';
+      if (!payloadRaw) {
+        res.status(400).json({ error: 'Thiếu dữ liệu đề thi và bài làm.' });
+        return;
+      }
+      const payload = JSON.parse(payloadRaw) as {
+        className: string;
+        studentName: string;
+        exam: {
+          id: string;
+          title: string;
+          fullText: string;
+          questions: ExamQuestion[];
+        };
+        encryptedRubric?: string;
+        typedAnswers: Partial<Record<QuestionId, string>>;
+        manifest: Array<{ questionId: SubmissionAttachmentScope; pageOrder: number }>;
+      };
+
+      const files = (req.files as Express.Multer.File[]) || [];
+      const manifest = Array.isArray(payload.manifest) ? payload.manifest : [];
+      const attachments = files.map((file, idx) => {
+        const meta = manifest[idx] || { questionId: 'full_submission' as SubmissionAttachmentScope, pageOrder: idx + 1 };
+        return {
+          id: `att_${crypto.randomBytes(6).toString('hex')}`,
+          questionId: meta.questionId,
+          originalName: file.originalname || `trang_${idx + 1}.jpg`,
+          mimeType: file.mimetype || 'image/jpeg',
+          pageOrder: Number(meta.pageOrder) || idx + 1,
+          buffer: file.buffer,
+        };
+      });
+
+      const rubricText = decryptRubric(payload.encryptedRubric || '');
+      const result = await gradeSubmissionStateless({
+        className: payload.className,
+        studentName: payload.studentName,
+        examId: payload.exam.id,
+        examTitle: payload.exam.title,
+        examFullText: payload.exam.fullText,
+        examQuestions: payload.exam.questions,
+        rubricText,
+        typedAnswers: payload.typedAnswers || {},
+        attachments,
+      });
+
+      const imagesMeta: SubmissionImageMeta[] = attachments.map((a) => ({
+        id: a.id,
+        questionId: a.questionId,
+        pageOrder: a.pageOrder,
+        mimeType: a.mimeType,
+        sizeBytes: a.buffer.length,
+        originalName: a.originalName,
+        url: '',
+      }));
+
+      res.json({
+        ...result,
+        images: imagesMeta,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi trong quá trình AI chấm bài.';
+      res.status(500).json({ error: msg });
+    }
+  }
+);
+
+app.post('/api/ai/regrade-submission', async (req, res) => {
+  try {
+    const body = req.body as {
+      className: string;
+      studentName: string;
+      exam: {
+        id: string;
+        title: string;
+        fullText: string;
+        questions: ExamQuestion[];
+      };
+      rubricText?: string;
+      encryptedRubric?: string;
+      typedAnswers: Partial<Record<QuestionId, string>>;
+      ocrResult?: OcrResult | null;
+    };
+
+    const rubricText = (body.rubricText || '').trim() || decryptRubric(body.encryptedRubric || '');
+    const result = await gradeSubmissionStateless({
+      className: body.className,
+      studentName: body.studentName,
+      examId: body.exam.id,
+      examTitle: body.exam.title,
+      examFullText: body.exam.fullText,
+      examQuestions: body.exam.questions,
+      rubricText,
+      typedAnswers: body.typedAnswers || {},
+      attachments: [],
+      existingOcrResult: body.ocrResult || null,
+    });
+
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Lỗi chấm lại bài làm.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/ai/export-excel', (req, res) => {
+  try {
+    const body = req.body as {
+      mode: 'exam' | 'summary';
+      className: string;
+      examTitle?: string;
+      examNumber?: number;
+      rows: unknown[];
+      examIds?: Array<{ id: string; examNumber: number }>;
+    };
+
+    let buffer: Buffer;
+    let downloadName: string;
+
+    if (body.mode === 'exam') {
+      const examNum = Number(body.examNumber) || 1;
+      buffer = buildSingleExamGradebookExcel({
+        className: body.className,
+        examTitle: body.examTitle || `Đề ${examNum}`,
+        examNumber: examNum,
+        rows: body.rows as Parameters<typeof buildSingleExamGradebookExcel>[0]['rows'],
+      });
+      downloadName = `SoDiem_${body.className}_De${String(examNum).padStart(2, '0')}.xlsx`;
+    } else {
+      const examIds = body.examIds || [];
+      if (examIds.length === 0) {
+        res.status(400).json({ error: 'Chưa có đề ôn luyện nào để xuất bảng tổng hợp.' });
+        return;
+      }
+      buffer = buildSummaryGradebookExcel({
+        className: body.className,
+        examIds,
+        rows: body.rows as Parameters<typeof buildSummaryGradebookExcel>[0]['rows'],
+      });
+      downloadName = `BangTongHop_${examIds.length}De_${body.className}.xlsx`;
+    }
+
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    res.send(buffer);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Không thể tạo tệp Excel.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+// One-click local SQLite -> Firestore migration helper (only exposes data when local DB has imported exams/students)
+app.get('/api/local-seed-export', (_req, res) => {
+  try {
+    const classes = db
+      .prepare('SELECT name, grade_level, sort_order, source_filename FROM classes ORDER BY grade_level ASC, sort_order ASC')
+      .all() as Array<{ name: string; grade_level: number; sort_order: number; source_filename: string | null }>;
+    const students = db
+      .prepare('SELECT id, class_name, order_index, full_name FROM students ORDER BY class_name ASC, order_index ASC')
+      .all() as Array<{ id: number; class_name: string; order_index: number; full_name: string }>;
+    const exams = db
+      .prepare(
+        `SELECT e.id, e.grade_level, e.exam_number, e.title, e.full_text, e.reading_passage,
+                e.questions_json, e.is_valid, e.source_filename, r.full_rubric_text
+         FROM exams e
+         LEFT JOIN exam_rubrics r ON r.exam_id = e.id
+         ORDER BY e.grade_level ASC, e.exam_number ASC`
+      )
+      .all() as Array<{
+      id: string;
+      grade_level: number;
+      exam_number: number;
+      title: string;
+      full_text: string;
+      reading_passage: string;
+      questions_json: string;
+      is_valid: number;
+      source_filename: string;
+      full_rubric_text: string | null;
+    }>;
+
+    if (exams.length === 0 && students.length === 0) {
+      res.json({ available: false });
+      return;
+    }
+
+    res.json({
+      available: true,
+      wordFilename: getConfig('word_filename'),
+      declaredExamCountInTitle: getConfig('declared_exam_count')
+        ? Number(getConfig('declared_exam_count'))
+        : null,
+      isActive: getConfig('is_confirmed_active') === '1',
+      classes: classes.map((c) => ({
+        name: c.name,
+        gradeLevel: Number(c.grade_level) || inferGradeLevelFromClassName(c.name),
+        sortOrder: Number(c.sort_order) || 1,
+        sourceFilename: c.source_filename || null,
+      })),
+      students: students.map((s) => ({
+        id: s.id,
+        className: s.class_name,
+        orderIndex: s.order_index,
+        fullName: s.full_name,
+      })),
+      exams: exams.map((e) => {
+        const rubricText = (e.full_rubric_text || '').trim();
+        let questions: ExamQuestion[] = [];
+        try {
+          questions = JSON.parse(e.questions_json) as ExamQuestion[];
+        } catch {
+          questions = [];
+        }
+        return {
+          id: e.id,
+          gradeLevel: Number(e.grade_level) || 7,
+          examNumber: Number(e.exam_number) || 1,
+          title: e.title,
+          fullText: e.full_text,
+          readingPassage: e.reading_passage,
+          questions,
+          isValid: e.is_valid === 1,
+          hasRubric: rubricText.length > 0,
+          rubricText,
+          encryptedRubric: encryptRubric(rubricText),
+          sourceFilename: e.source_filename || 'de-ngu-van.docx',
+        };
+      }),
+    });
+  } catch {
+    res.json({ available: false });
+  }
 });
 
 // ============================================================================

@@ -122,6 +122,7 @@ type StoredSubmissionFile = {
   file_name: string;
   mime_type: string;
   page_order: number;
+  buffer?: Buffer;
 };
 
 function isWordFile(file: { mime_type: string; file_name: string }): boolean {
@@ -141,8 +142,13 @@ function isPdfFile(file: { mime_type: string; file_name: string }): boolean {
   return mime === 'application/pdf' || name.endsWith('.pdf');
 }
 
-async function extractTextFromWordFile(absPath: string): Promise<string> {
-  const buf = fs.readFileSync(absPath);
+function readSubmissionFileBuffer(file: { file_name: string; buffer?: Buffer }): Buffer {
+  if (file.buffer) return file.buffer;
+  return fs.readFileSync(resolveSafeUploadPath(file.file_name));
+}
+
+async function extractTextFromWordFile(file: { file_name: string; buffer?: Buffer }): Promise<string> {
+  const buf = readSubmissionFileBuffer(file);
   try {
     const res = await mammoth.extractRawText({ buffer: buf });
     return (res.value || '').trim();
@@ -175,10 +181,9 @@ async function runFullPaperOcrAndSplit(
 
   for (let idx = 0; idx < ordered.length; idx++) {
     const item = ordered[idx];
-    const absPath = resolveSafeUploadPath(item.file_name);
     if (isWordFile(item)) {
       try {
-        const text = await extractTextFromWordFile(absPath);
+        const text = await extractTextFromWordFile(item);
         if (text) {
           extractedWordBlocks.push(`--- TỆP WORD ${idx + 1} ---\n${text}`);
         } else {
@@ -192,7 +197,7 @@ async function runFullPaperOcrAndSplit(
         );
       }
     } else if (isPdfFile(item)) {
-      const buf = fs.readFileSync(absPath);
+      const buf = readSubmissionFileBuffer(item);
       parts.push({ text: `--- TỆP PDF BÀI LÀM ${idx + 1} ---` });
       parts.push({
         inlineData: {
@@ -201,7 +206,7 @@ async function runFullPaperOcrAndSplit(
         },
       });
     } else {
-      const buf = fs.readFileSync(absPath);
+      const buf = readSubmissionFileBuffer(item);
       parts.push({ text: `--- ẢNH CHỤP BÀI LÀM TRANG ${idx + 1} ---` });
       parts.push({
         inlineData: {
@@ -331,7 +336,7 @@ async function runOcrForQuestion(
   questionId: QuestionId,
   questionLabel: string,
   typedText: string,
-  images: Array<{ id: string; file_name: string; mime_type: string; page_order: number }>
+  images: Array<{ id: string; file_name: string; mime_type: string; page_order: number; buffer?: Buffer }>
 ): Promise<OcrQuestionResult> {
   const cleanTyped = (typedText || '').trim();
 
@@ -356,13 +361,12 @@ async function runOcrForQuestion(
 
   for (let idx = 0; idx < orderedImages.length; idx++) {
     const img = orderedImages[idx];
-    const absPath = resolveSafeUploadPath(img.file_name);
     if (isWordFile(img)) {
-      const extracted = await extractTextFromWordFile(absPath);
+      const extracted = await extractTextFromWordFile(img);
       if (extracted) wordTexts.push(extracted);
       continue;
     }
-    const fileBuf = fs.readFileSync(absPath);
+    const fileBuf = readSubmissionFileBuffer(img);
     parts.push({
       text: `--- TRANG ${idx + 1} / ${orderedImages.length} (${questionLabel}) ---`,
     });
@@ -1060,4 +1064,307 @@ YÊU CẦU ĐẦU RA JSON:
       error: message.slice(0, 200),
     });
   }
+}
+
+export interface StatelessAttachmentInput {
+  id: string;
+  questionId: SubmissionAttachmentScope;
+  originalName: string;
+  mimeType: string;
+  pageOrder: number;
+  buffer: Buffer;
+}
+
+export interface StatelessGradingInput {
+  className: ClassName;
+  studentName: string;
+  examId: string;
+  examTitle: string;
+  examFullText: string;
+  examQuestions: ExamQuestion[];
+  rubricText: string;
+  typedAnswers: Partial<Record<QuestionId, string>>;
+  attachments: StatelessAttachmentInput[];
+  existingOcrResult?: OcrResult | null;
+}
+
+export interface StatelessGradingOutput {
+  status: 'awaiting_confirmation' | 'needs_teacher_review' | 'error';
+  progressStep: number;
+  progressMessage: string;
+  ocrResult: OcrResult;
+  aiResult: GradingResult | null;
+  aiScores: {
+    reading: number | null;
+    paragraph: number | null;
+    essay: number | null;
+    total: number | null;
+  };
+  errorMessage: string | null;
+}
+
+/**
+ * 100% Stateless in-memory OCR + AI Grading pipeline for Firebase Firestore + Vercel Serverless.
+ * Never touches SQLite or local disk.
+ */
+export async function gradeSubmissionStateless(
+  input: StatelessGradingInput
+): Promise<StatelessGradingOutput> {
+  const ai = getAiClient();
+
+  let ocrResult: OcrResult;
+
+  if (input.existingOcrResult) {
+    ocrResult = input.existingOcrResult;
+  } else {
+    const storedFiles: StoredSubmissionFile[] = input.attachments.map((att) => ({
+      id: att.id,
+      question_id: att.questionId,
+      file_name: att.originalName,
+      mime_type: att.mimeType,
+      page_order: att.pageOrder,
+      buffer: att.buffer,
+    }));
+
+    const fullPaperFiles = storedFiles.filter((f) => f.question_id === 'full_submission');
+    let fullPaperByQ: Partial<Record<QuestionId, string>> = {};
+    const ocrWarnings: string[] = [];
+    let anyNeedsCheck = false;
+
+    if (fullPaperFiles.length > 0) {
+      try {
+        const splitRes = await runFullPaperOcrAndSplit(ai, input.examFullText, fullPaperFiles);
+        fullPaperByQ = splitRes.byQuestionText;
+        ocrWarnings.push(...splitRes.warnings);
+        if (splitRes.needsTeacherImageCheck) anyNeedsCheck = true;
+      } catch (err) {
+        anyNeedsCheck = true;
+        ocrWarnings.push(
+          `Lỗi đọc tệp nộp trọn bài: ${err instanceof Error ? err.message : 'Không đọc rõ tệp'}`
+        );
+      }
+    }
+
+    const byQuestion = {} as Record<QuestionId, OcrQuestionResult>;
+    for (const def of QUESTION_DEFINITIONS) {
+      const qFiles = storedFiles.filter((f) => f.question_id === def.id);
+      const typedBase = String(input.typedAnswers?.[def.id] || '').trim();
+      const fromFullPaper = String(fullPaperByQ[def.id] || '').trim();
+      const mergedTyped =
+        fromFullPaper && typedBase
+          ? `${fromFullPaper}\n\n[Phần học sinh gõ bổ sung]:\n${typedBase}`
+          : fromFullPaper || typedBase;
+
+      try {
+        const qRes = await runOcrForQuestion(ai, def.id, def.label, mergedTyped, qFiles);
+        byQuestion[def.id] = qRes;
+        if (qRes.needsTeacherImageCheck) {
+          anyNeedsCheck = true;
+          ocrWarnings.push(`${def.label}: có đoạn chữ viết mờ hoặc [KHÔNG ĐỌC RÕ], cần giáo viên kiểm tra.`);
+        }
+      } catch (err) {
+        anyNeedsCheck = true;
+        const errMsg = err instanceof Error ? err.message : 'Không đọc được tệp.';
+        ocrWarnings.push(`${def.label}: lỗi OCR (${errMsg}).`);
+        byQuestion[def.id] = {
+          questionId: def.id,
+          status: mergedTyped ? 'partial_unclear' : 'failed',
+          typedText: typedBase,
+          ocrText: fromFullPaper,
+          combinedAnswer: mergedTyped,
+          perPageTexts: [],
+          uncertainSegments: [errMsg],
+          needsTeacherImageCheck: true,
+        };
+      }
+    }
+
+    ocrResult = {
+      status: anyNeedsCheck ? 'warning' : 'ok',
+      warnings: ocrWarnings,
+      needsTeacherImageCheck: anyNeedsCheck,
+      byQuestion,
+    };
+  }
+
+  const anyOcrHardFailed = Object.values(ocrResult.byQuestion).some((q) => q.status === 'failed');
+
+  const questionScoreSpec = QUESTION_DEFINITIONS.map((def) => {
+    const q = input.examQuestions.find((x) => x.id === def.id);
+    const maxScore =
+      def.id === 'writing_paragraph'
+        ? 2.0
+        : def.id === 'writing_essay'
+          ? 4.0
+          : q?.maxScore ?? def.defaultMaxScore;
+    return `- questionId: "${def.id}" | Tên: ${def.label} | Điểm tối đa: ${maxScore}`;
+  }).join('\n');
+
+  const studentAnswersBlock = QUESTION_DEFINITIONS.map((def) => {
+    const qOcr = ocrResult.byQuestion[def.id];
+    const text = (qOcr?.combinedAnswer || '').trim();
+    return `### ${def.label} (questionId: ${def.id})
+Trạng thái OCR: ${qOcr?.status || 'empty'}${qOcr?.needsTeacherImageCheck ? ' [CẢNH BÁO: có phần mờ cần GV kiểm tra ảnh]' : ''}
+Nội dung bài làm của học sinh:
+${text ? text : '(HỌC SINH KHÔNG TRẢ LỜI CÂU NÀY)'}`;
+  }).join('\n\n');
+
+  const rubricSection = input.rubricText.trim()
+    ? input.rubricText.trim()
+    : '(Chưa đính kèm hướng dẫn chấm riêng — hãy chấm nghiêm túc theo chuẩn kiến thức, kỹ năng môn Ngữ văn THCS và đúng biểu điểm từng câu trong đề thi.)';
+
+  const baseGradingPrompt = `THÔNG TIN HỌC SINH VÀ ĐỀ THI:
+- Học sinh: ${input.studentName}
+- Lớp: ${input.className}
+- Đề thi: ${input.examTitle} (${input.examId})
+
+THANG ĐIỂM CHUẨN 6 CÂU HỎI:
+${questionScoreSpec}
+
+=== NGUYÊN VĂN ĐỀ THI ===
+${input.examFullText}
+
+=== HƯỚNG DẪN CHẤM CHÍNH THỨC (ĐÁP ÁN & BIỂU ĐIỂM) ===
+${rubricSection}
+
+=== BÀI LÀM ĐÃ TÁI TẠO CỦA HỌC SINH ===
+${studentAnswersBlock}
+
+YÊU CẦU ĐẦU RA JSON:
+- Bắt buộc trả về ĐỦ ĐÚNG 6 câu hỏi trong mảng "questions" với đúng "questionId":
+  "reading_1", "reading_2", "reading_3", "reading_4", "writing_paragraph", "writing_essay".
+- Mỗi câu phải tách "criteria" gồm từng tiêu chí nhỏ (name, maxScore, score, evidence trích dẫn minh chứng thực tế trong bài làm học sinh, comment).
+- Nếu học sinh không trả lời câu nào, cho 0 điểm cho câu đó và ghi rõ chưa làm.
+- Nhận xét từng câu đúng cấu trúc: phần làm tốt (strengths), phần cần cải thiện (improvements), gợi ý sửa cụ thể (suggestion). Riêng câu Viết đoạn và Viết bài nêu 1 ưu điểm nổi bật, 1-2 hạn chế quan trọng nhất và 1 gợi ý cụ thể cho lần viết sau.
+- Giọng điệu nhẹ nhàng, tích cực, khích lệ học sinh THCS, không nhận xét chung chung.`;
+
+  const gradingResponseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      ocr: {
+        type: Type.OBJECT,
+        properties: {
+          status: { type: Type.STRING },
+          warnings: { type: Type.ARRAY, items: { type: Type.STRING } },
+          needsTeacherImageCheck: { type: Type.BOOLEAN },
+        },
+        required: ['status', 'warnings', 'needsTeacherImageCheck'],
+      },
+      questions: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            questionId: { type: Type.STRING },
+            maxScore: { type: Type.NUMBER },
+            score: { type: Type.NUMBER },
+            criteria: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  maxScore: { type: Type.NUMBER },
+                  score: { type: Type.NUMBER },
+                  evidence: { type: Type.STRING },
+                  comment: { type: Type.STRING },
+                },
+                required: ['name', 'maxScore', 'score', 'evidence', 'comment'],
+              },
+            },
+            strengths: { type: Type.STRING },
+            improvements: { type: Type.STRING },
+            suggestion: { type: Type.STRING },
+          },
+          required: ['questionId', 'maxScore', 'score', 'criteria', 'strengths', 'improvements', 'suggestion'],
+        },
+      },
+      summary: {
+        type: Type.OBJECT,
+        properties: {
+          strengths: { type: Type.STRING },
+          mistakes: { type: Type.STRING },
+          studySuggestions: { type: Type.STRING },
+          encouragement: { type: Type.STRING },
+        },
+        required: ['strengths', 'mistakes', 'studySuggestions', 'encouragement'],
+      },
+    },
+    required: ['ocr', 'questions', 'summary'],
+  };
+
+  let verifiedResult: GradingResult | null = null;
+  let lastValidationReason = '';
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const promptToSend =
+      attempt === 1
+        ? baseGradingPrompt
+        : `${baseGradingPrompt}\n\nLƯU Ý SỬA LỖI CẤU TRÚC JSON LẦN TRƯỚC: ${lastValidationReason}. Hãy trả về đầy đủ đúng 6 questionId bắt buộc.`;
+
+    const gradeRes = await callWithRetry(() =>
+      ai.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: promptToSend,
+        config: {
+          systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+          responseMimeType: 'application/json',
+          responseSchema: gradingResponseSchema,
+        },
+      })
+    );
+
+    try {
+      const parsedRaw = JSON.parse((gradeRes.text || '').trim());
+      const check = verifyAndNormalizeGradingResult(parsedRaw, {
+        className: input.className,
+        studentName: input.studentName,
+        examId: input.examId,
+        examTitle: input.examTitle,
+        examQuestions: input.examQuestions,
+        ocrResult,
+      });
+      if (check.valid && check.result) {
+        verifiedResult = check.result;
+        break;
+      }
+      lastValidationReason = check.reason || 'Cấu trúc JSON chấm điểm chưa đủ 6 câu.';
+    } catch (parseErr) {
+      lastValidationReason =
+        parseErr instanceof Error ? parseErr.message : 'Lỗi phân tích JSON từ AI.';
+    }
+  }
+
+  if (!verifiedResult) {
+    return {
+      status: 'needs_teacher_review',
+      progressStep: 5,
+      progressMessage: 'BƯỚC 5: Đã chuyển giáo viên kiểm tra trực tiếp.',
+      ocrResult,
+      aiResult: null,
+      aiScores: { reading: null, paragraph: null, essay: null, total: null },
+      errorMessage: `AI chưa đủ căn cứ tạo bảng điểm chuẩn (${lastValidationReason}). Đã chuyển giáo viên kiểm tra.`,
+    };
+  }
+
+  const finalStatus =
+    anyOcrHardFailed || verifiedResult.ocr.needsTeacherImageCheck
+      ? 'needs_teacher_review'
+      : 'awaiting_confirmation';
+
+  return {
+    status: finalStatus,
+    progressStep: 5,
+    progressMessage: 'BƯỚC 5: Hoàn thành.',
+    ocrResult,
+    aiResult: verifiedResult,
+    aiScores: {
+      reading: verifiedResult.scores.reading,
+      paragraph: verifiedResult.scores.paragraph,
+      essay: verifiedResult.scores.essay,
+      total: verifiedResult.scores.total,
+    },
+    errorMessage: null,
+  };
 }

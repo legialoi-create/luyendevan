@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ImageOff } from 'lucide-react';
+import { FileCheck2, ImageOff } from 'lucide-react';
 
 interface ProtectedImageProps {
   src: string;
@@ -18,6 +18,11 @@ export function ProtectedImage({ src, token, alt, className, onClick }: Protecte
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    if (!src) {
+      setObjectUrl(null);
+      setFailed(false);
+      return;
+    }
     let cancelled = false;
     let createdUrl: string | null = null;
     setFailed(false);
@@ -44,6 +49,17 @@ export function ProtectedImage({ src, token, alt, className, onClick }: Protecte
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
   }, [src, token]);
+
+  if (!src) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-1.5 bg-slate-50 text-slate-600 p-4 rounded-lg border border-slate-200 min-h-[110px]">
+        <FileCheck2 className="w-5 h-5 text-blue-700" />
+        <span className="text-xs text-center leading-relaxed">
+          {alt} — Nội dung đã được AI trích xuất OCR và lưu trữ lâu dài trên Firestore.
+        </span>
+      </div>
+    );
+  }
 
   if (failed) {
     return (

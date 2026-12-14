@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import type { PublicExam, StudentRecord } from './types.ts';
-import { apiJson } from './lib/api.ts';
+import { auth, checkIsAuthorizedTeacher, signOutTeacher } from './lib/firebase.ts';
 import {
   listSubmissionReceipts,
   loadStudentDraft,
@@ -29,10 +30,28 @@ export default function App() {
   } | null>(null);
   const [activeReceipt, setActiveReceipt] = useState<StudentReceiptRecord | null>(null);
 
-  // Teacher session held strictly in React state memory (never localStorage/sessionStorage)
-  const [teacherToken, setTeacherToken] = useState<string | null>(null);
-  const [teacherMustChangePw, setTeacherMustChangePw] = useState<boolean>(false);
-  const [teacherUsername] = useState<string>('thuyloi1970');
+  // Firebase Auth readiness gate for Teacher Portal
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [isTeacherAuthorized, setIsTeacherAuthorized] = useState(false);
+  const [checkingTeacherRole, setCheckingTeacherRole] = useState(false);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (user) {
+        setCheckingTeacherRole(true);
+        const allowed = await checkIsAuthorizedTeacher(user);
+        setIsTeacherAuthorized(allowed);
+        setCheckingTeacherRole(false);
+      } else {
+        setIsTeacherAuthorized(false);
+        setCheckingTeacherRole(false);
+      }
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
 
   const refreshLocalStudentStore = useCallback(async () => {
     try {
@@ -52,11 +71,12 @@ export default function App() {
   }, [refreshLocalStudentStore]);
 
   async function handleTeacherLogout() {
-    if (teacherToken) {
-      apiJson('/api/teacher/auth/logout', { method: 'POST' }, teacherToken).catch(() => {});
+    try {
+      await signOutTeacher();
+    } catch {
+      // ignore sign-out errors
     }
-    setTeacherToken(null);
-    setTeacherMustChangePw(false);
+    setIsTeacherAuthorized(false);
     setRoute('home');
   }
 
@@ -72,7 +92,7 @@ export default function App() {
           }}
           className="min-h-[44px] inline-flex items-center text-sm sm:text-lg font-bold tracking-tight text-blue-900 whitespace-nowrap shrink-0 cursor-pointer"
         >
-          Ngữ văn 7 · Nam Cửa Việt
+          Ngữ văn · Nam Cửa Việt
         </button>
 
         <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
@@ -192,21 +212,18 @@ export default function App() {
 
         {route === 'teacher' && (
           <>
-            {!teacherToken || teacherMustChangePw ? (
+            {!authReady || checkingTeacherRole || !firebaseUser || !isTeacherAuthorized ? (
               <TeacherAuthGate
-                token={teacherToken}
-                mustChangePassword={teacherMustChangePw}
-                onAuthenticated={(tok, mustChange) => {
-                  setTeacherToken(tok);
-                  setTeacherMustChangePw(mustChange);
-                }}
-                onPasswordChanged={() => setTeacherMustChangePw(false)}
+                authReady={authReady}
+                checkingRole={checkingTeacherRole}
+                currentUser={firebaseUser}
+                isAuthorized={isTeacherAuthorized}
                 onLogout={() => void handleTeacherLogout()}
               />
             ) : (
               <TeacherPortal
-                token={teacherToken}
-                username={teacherUsername}
+                token={firebaseUser.uid}
+                username={firebaseUser.email || firebaseUser.displayName || 'Giáo viên'}
                 onLogout={() => void handleTeacherLogout()}
               />
             )}
@@ -215,7 +232,7 @@ export default function App() {
       </main>
 
       <footer className="bg-white border-t border-slate-200 px-4 sm:px-6 py-4 text-center text-xs text-slate-500">
-        Trường THCS Nam Cửa Việt · Luyện tập Ngữ văn 7 – AI Chấm bài · Năm học 2026–2027
+        Trường THCS Nam Cửa Việt · Luyện tập Ngữ văn THCS – AI Chấm bài · Năm học 2026–2027
       </footer>
     </div>
   );
