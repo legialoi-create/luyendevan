@@ -1,0 +1,6 @@
+{
+  "name": "Luyện tập Ngữ văn 7 – AI Chấm bài",
+  "description": "Hệ thống luyện tập Ngữ văn 7 có AI nhận diện chữ viết tay và chấm bài tự động – Trường THCS Nam Cửa Việt, năm học 2026–2027.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

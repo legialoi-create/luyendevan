@@ -1,0 +1,565 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  Eye,
+  FileText,
+  Loader2,
+  MessageSquareText,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import type { SubmissionDetail } from '../../types.ts';
+import { QUESTION_DEFINITIONS } from '../../types.ts';
+import { apiJson } from '../../lib/api.ts';
+import { formatVnDateTime, formatVnScore, type StudentReceiptRecord } from '../../lib/draftDb.ts';
+import { ProtectedImage } from '../common/ProtectedImage.tsx';
+
+interface StudentResultViewProps {
+  receipt: StudentReceiptRecord;
+  onDoAnotherExam: () => void;
+}
+
+const PROGRESS_STEPS = [
+  { step: 1, label: 'BƯỚC 1: Đang đọc chữ viết tay.' },
+  { step: 2, label: 'BƯỚC 2: Đang tái tạo nội dung bài làm.' },
+  { step: 3, label: 'BƯỚC 3: AI đang chấm bài.' },
+  { step: 4, label: 'BƯỚC 4: Đang tạo nhận xét.' },
+  { step: 5, label: 'BƯỚC 5: Hoàn thành.' },
+];
+
+export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultViewProps) {
+  const [submission, setSubmission] = useState<SubmissionDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'feedback' | 'submission' | 'ocr'>('feedback');
+  const [zoomImgUrl, setZoomImgUrl] = useState<{ src: string; alt: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let timerId: number | null = null;
+
+    async function poll() {
+      try {
+        const res = await apiJson<{ submission: SubmissionDetail }>(
+          `/api/public/submissions/${encodeURIComponent(receipt.submissionId)}`,
+          {},
+          receipt.accessToken
+        );
+        if (!active) return;
+        setSubmission(res.submission);
+        setLoading(false);
+
+        const inProgress =
+          res.submission.status === 'pending_ocr' ||
+          res.submission.status === 'ocr_processing' ||
+          res.submission.status === 'reconstructing' ||
+          res.submission.status === 'grading' ||
+          res.submission.status === 'generating_feedback';
+
+        if (inProgress) {
+          timerId = window.setTimeout(poll, 2200);
+        }
+      } catch (err) {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'Không thể tải kết quả bài làm.');
+        setLoading(false);
+      }
+    }
+
+    void poll();
+    return () => {
+      active = false;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [receipt.submissionId, receipt.accessToken]);
+
+  if (loading) {
+    return (
+      <div className="max-w-3xl mx-auto px-4 py-16 text-center space-y-3">
+        <Loader2 className="w-8 h-8 animate-spin text-blue-700 mx-auto" />
+        <p className="text-sm text-slate-600">Đang tải thông tin bài làm của em...</p>
+      </div>
+    );
+  }
+
+  if (error || !submission) {
+    return (
+      <div className="max-w-xl mx-auto px-4 py-12 space-y-4">
+        <div className="p-5 rounded-2xl bg-red-50 border border-red-200 text-red-800 text-sm">
+          {error || 'Không tìm thấy bài nộp.'}
+        </div>
+        <button
+          type="button"
+          onClick={onDoAnotherExam}
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-700 text-white text-sm font-semibold cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Quay về trang chủ
+        </button>
+      </div>
+    );
+  }
+
+  const isProcessing =
+    submission.status === 'pending_ocr' ||
+    submission.status === 'ocr_processing' ||
+    submission.status === 'reconstructing' ||
+    submission.status === 'grading' ||
+    submission.status === 'generating_feedback';
+
+  if (isProcessing) {
+    return (
+      <div className="max-w-2xl mx-auto px-4 py-12">
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
+          <div className="space-y-1">
+            <p className="text-xs font-semibold text-blue-700">Trường THCS Nam Cửa Việt</p>
+            <h2 className="text-xl font-bold text-slate-900">
+              Hệ thống đang đọc chữ viết và chấm bài của em
+            </h2>
+            <p className="text-sm text-slate-500">
+              {submission.studentName} · Lớp {submission.className} · {submission.examTitle}
+            </p>
+          </div>
+
+          <div className="space-y-3">
+            {PROGRESS_STEPS.map((st) => {
+              const done = submission.progressStep > st.step;
+              const current = submission.progressStep === st.step;
+              return (
+                <div
+                  key={st.step}
+                  className={`flex items-center gap-3 p-3.5 rounded-xl border ${
+                    current
+                      ? 'bg-blue-50 border-blue-200 text-blue-900 font-semibold'
+                      : done
+                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                        : 'bg-slate-50 border-slate-100 text-slate-400'
+                  }`}
+                >
+                  {done ? (
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                  ) : current ? (
+                    <Loader2 className="w-5 h-5 text-blue-700 animate-spin shrink-0" />
+                  ) : (
+                    <span className="w-5 h-5 rounded-full border border-slate-300 shrink-0" />
+                  )}
+                  <span className="text-sm">{st.label}</span>
+                </div>
+              );
+            })}
+          </div>
+
+          <p className="text-xs text-slate-500">
+            Bài nộp của em đã được lưu an toàn trên máy chủ và khóa chỉnh sửa. Quá trình nhận diện
+            chữ viết tay và chấm chi tiết từng câu thường mất khoảng 20–45 giây.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const activeGrading = submission.teacherAdjustedResult || submission.aiResult;
+  const isConfirmed = submission.status === 'confirmed';
+
+  return (
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+      {/* Official Result Sheet Header (Section K) */}
+      <section className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-slate-100 pb-5">
+          <div>
+            <p className="text-xs font-semibold text-blue-700 tracking-wide">
+              TRƯỜNG THCS NAM CỬA VIỆT
+            </p>
+            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 mt-1">
+              PHIẾU KẾT QUẢ LUYỆN TẬP NGỮ VĂN 7
+            </h1>
+            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-slate-600">
+              <span>
+                Họ và tên: <strong className="text-slate-900">{submission.studentName}</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Lớp: <strong className="text-slate-900">{submission.className}</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Đề: <strong className="text-slate-900">{submission.examTitle}</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">
+                Nộp lúc: {formatVnDateTime(submission.submittedAt)}
+              </span>
+            </div>
+          </div>
+
+          {activeGrading && (
+            <div className="bg-blue-50 border border-blue-200 rounded-2xl px-5 py-3 text-center shrink-0">
+              <p className="text-xs font-medium text-blue-800">
+                {isConfirmed ? 'Điểm chính thức' : 'Điểm AI tạm tính'}
+              </p>
+              <p className="text-3xl font-bold font-mono tabular-nums text-blue-900 mt-0.5">
+                {formatVnScore(activeGrading.scores.total)}
+                <span className="text-base font-normal text-blue-700"> / 10,0</span>
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Status notice */}
+        {!isConfirmed ? (
+          <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3 text-sm text-amber-950">
+            <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-semibold">
+                Kết quả chấm bằng AI – Đang chờ giáo viên xác nhận.
+              </p>
+              {submission.errorMessage && (
+                <p className="text-xs text-amber-900">{submission.errorMessage}</p>
+              )}
+              {activeGrading?.ocr.needsTeacherImageCheck && (
+                <p className="text-xs text-amber-900">
+                  Lưu ý: Có một vài chỗ chữ viết trong ảnh chưa thật rõ, giáo viên sẽ xem trực tiếp
+                  ảnh gốc trước khi chốt điểm chính thức.
+                </p>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center gap-3 text-sm text-emerald-950">
+            <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+            <span>
+              <strong>Giáo viên đã xác nhận điểm chính thức</strong> lúc{' '}
+              {formatVnDateTime(submission.confirmedAt)}.
+            </span>
+          </div>
+        )}
+
+        {/* Section K Score Table */}
+        {activeGrading && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm border-collapse">
+              <thead>
+                <tr className="bg-slate-50 border-y border-slate-200 text-slate-600">
+                  <th className="text-left py-3 px-4 font-semibold">Nội dung</th>
+                  <th className="text-right py-3 px-4 font-semibold">Điểm đạt</th>
+                  <th className="text-right py-3 px-4 font-semibold">Điểm tối đa</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                <tr>
+                  <td className="py-3 px-4 font-medium text-slate-800">Đọc hiểu</td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
+                    {formatVnScore(activeGrading.scores.reading)}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-500">
+                    4,0
+                  </td>
+                </tr>
+                <tr>
+                  <td className="py-3 px-4 font-medium text-slate-800">Viết đoạn</td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
+                    {formatVnScore(activeGrading.scores.paragraph)}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-500">
+                    2,0
+                  </td>
+                </tr>
+                <tr>
+                  <td className="py-3 px-4 font-medium text-slate-800">Viết bài</td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
+                    {formatVnScore(activeGrading.scores.essay)}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-500">
+                    4,0
+                  </td>
+                </tr>
+                <tr className="bg-blue-50/60 font-bold">
+                  <td className="py-3.5 px-4 text-blue-950">Tổng điểm (làm tròn 0,25)</td>
+                  <td className="py-3.5 px-4 text-right font-mono tabular-nums text-blue-900 text-base">
+                    {formatVnScore(activeGrading.scores.total)}
+                  </td>
+                  <td className="py-3.5 px-4 text-right font-mono tabular-nums text-blue-800">
+                    10,0
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Section K Action Buttons */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('feedback')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'feedback'
+                ? 'bg-blue-700 text-white'
+                : 'bg-slate-100 text-slate-800 hover:bg-slate-200'
+            }`}
+          >
+            <MessageSquareText className="w-4 h-4" />
+            XEM NHẬN XÉT
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('submission')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'submission'
+                ? 'bg-blue-700 text-white'
+                : 'bg-slate-100 text-slate-800 hover:bg-slate-200'
+            }`}
+          >
+            <Eye className="w-4 h-4" />
+            XEM LẠI BÀI LÀM
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('ocr')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'ocr'
+                ? 'bg-blue-700 text-white'
+                : 'bg-slate-100 text-slate-800 hover:bg-slate-200'
+            }`}
+          >
+            <FileText className="w-4 h-4" />
+            XEM VĂN BẢN AI NHẬN DIỆN
+          </button>
+          <button
+            type="button"
+            onClick={onDoAnotherExam}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ml-auto"
+          >
+            LÀM ĐỀ KHÁC
+          </button>
+        </div>
+      </section>
+
+      {/* TAB 1: Detailed Feedback */}
+      {activeTab === 'feedback' && activeGrading && (
+        <div className="space-y-5">
+          {/* Summary Encouragement Box */}
+          <section className="bg-white border border-slate-200 rounded-2xl p-6 grid grid-cols-1 md:grid-cols-2 gap-5">
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-bold text-emerald-800">Điểm làm tốt</h3>
+              <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap">
+                {activeGrading.summary.strengths || 'Em đã hoàn thành bài luyện tập nghiêm túc.'}
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-bold text-amber-800">Lỗi cần sửa</h3>
+              <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap">
+                {activeGrading.summary.mistakes || 'Chưa ghi nhận lỗi nghiêm trọng.'}
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-bold text-blue-800">Gợi ý học tập</h3>
+              <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap">
+                {activeGrading.summary.studySuggestions}
+              </p>
+            </div>
+            <div className="space-y-1.5 bg-amber-50/70 border border-amber-200/70 rounded-xl p-4">
+              <h3 className="text-sm font-bold text-amber-950 flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-amber-600" />
+                Lời động viên
+              </h3>
+              <p className="text-sm text-amber-950 leading-relaxed whitespace-pre-wrap">
+                {activeGrading.summary.encouragement}
+              </p>
+            </div>
+          </section>
+
+          {/* Per-Question Detailed Feedback */}
+          <div className="space-y-4">
+            {activeGrading.questions.map((q) => (
+              <article
+                key={q.questionId}
+                className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4"
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2 pb-3 border-b border-slate-100">
+                  <h3 className="text-base font-bold text-slate-900">{q.label}</h3>
+                  <span className="font-mono tabular-nums text-sm font-bold text-blue-800">
+                    Điểm đạt: {formatVnScore(q.score)} / {formatVnScore(q.maxScore)} điểm
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-sm">
+                  <div className="bg-emerald-50/60 border border-emerald-100 rounded-xl p-3.5 space-y-1">
+                    <p className="font-semibold text-emerald-900">Phần làm tốt</p>
+                    <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">
+                      {q.strengths}
+                    </p>
+                  </div>
+                  <div className="bg-amber-50/60 border border-amber-100 rounded-xl p-3.5 space-y-1">
+                    <p className="font-semibold text-amber-900">Phần cần cải thiện</p>
+                    <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">
+                      {q.improvements}
+                    </p>
+                  </div>
+                  <div className="bg-blue-50/60 border border-blue-100 rounded-xl p-3.5 space-y-1">
+                    <p className="font-semibold text-blue-900">Gợi ý sửa</p>
+                    <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">
+                      {q.suggestion}
+                    </p>
+                  </div>
+                </div>
+
+                {q.criteria && q.criteria.length > 0 && (
+                  <div className="pt-2">
+                    <p className="text-xs font-semibold text-slate-500 mb-2">
+                      Chi tiết từng tiêu chí chấm
+                    </p>
+                    <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden text-xs">
+                      {q.criteria.map((c, idx) => (
+                        <div
+                          key={idx}
+                          className="p-3 bg-slate-50/50 flex flex-col sm:flex-row sm:items-start justify-between gap-2"
+                        >
+                          <div className="space-y-0.5">
+                            <p className="font-semibold text-slate-800">{c.name}</p>
+                            {c.evidence && (
+                              <p className="text-slate-600">Minh chứng: {c.evidence}</p>
+                            )}
+                            {c.comment && <p className="text-slate-500">{c.comment}</p>}
+                          </div>
+                          <span className="font-mono tabular-nums font-semibold text-slate-800 shrink-0">
+                            {formatVnScore(c.score)} / {formatVnScore(c.maxScore)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </article>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: Submitted Images & Typed Answers */}
+      {activeTab === 'submission' && (
+        <section className="space-y-4">
+          {QUESTION_DEFINITIONS.map((def) => {
+            const qImgs = submission.images.filter((i) => i.questionId === def.id);
+            const qTyped = submission.typedAnswers[def.id] || '';
+            return (
+              <div
+                key={def.id}
+                className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3"
+              >
+                <h3 className="text-base font-bold text-slate-900">{def.label}</h3>
+                {qImgs.length === 0 && !qTyped.trim() ? (
+                  <p className="text-sm text-slate-500">Học sinh không nộp nội dung cho câu này.</p>
+                ) : (
+                  <>
+                    {qImgs.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                        {qImgs.map((img) => (
+                          <div key={img.id} className="space-y-1">
+                            <p className="text-xs font-medium text-slate-500">
+                              Trang {img.pageOrder}
+                            </p>
+                            <ProtectedImage
+                              src={img.url}
+                              token={receipt.accessToken}
+                              alt={`${def.label} – Trang ${img.pageOrder}`}
+                              onClick={() =>
+                                setZoomImgUrl({
+                                  src: img.url,
+                                  alt: `${def.label} – Trang ${img.pageOrder}`,
+                                })
+                              }
+                              className="w-full h-56 object-cover rounded-xl border border-slate-200 cursor-pointer hover:opacity-95"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {qTyped.trim() && (
+                      <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 whitespace-pre-wrap">
+                        {qTyped}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {/* TAB 3: AI OCR Transcription */}
+      {activeTab === 'ocr' && (
+        <section className="space-y-4">
+          {submission.ocrResult?.warnings && submission.ocrResult.warnings.length > 0 && (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-950 space-y-1">
+              <p className="font-semibold">Lưu ý từ bước nhận diện chữ viết tay (OCR):</p>
+              {submission.ocrResult.warnings.map((w, i) => (
+                <p key={i} className="text-xs">
+                  - {w}
+                </p>
+              ))}
+            </div>
+          )}
+
+          {QUESTION_DEFINITIONS.map((def) => {
+            const qOcr = submission.ocrResult?.byQuestion?.[def.id];
+            return (
+              <div
+                key={def.id}
+                className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-base font-bold text-slate-900">{def.label}</h3>
+                  <span className="text-xs text-slate-500">
+                    {qOcr?.status === 'empty'
+                      ? 'Trống'
+                      : qOcr?.status === 'partial_unclear'
+                        ? 'Có đoạn mờ – chờ GV xem ảnh gốc'
+                        : 'Đã nhận diện'}
+                  </span>
+                </div>
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 whitespace-pre-wrap leading-relaxed font-sans">
+                  {qOcr?.combinedAnswer?.trim() || '(Chưa có nội dung)'}
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {zoomImgUrl && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4"
+          onClick={() => setZoomImgUrl(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+              <span className="text-sm font-semibold text-slate-900">{zoomImgUrl.alt}</span>
+              <button
+                type="button"
+                onClick={() => setZoomImgUrl(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-4 overflow-auto flex-1 bg-slate-100 flex items-center justify-center">
+              <ProtectedImage
+                src={zoomImgUrl.src}
+                token={receipt.accessToken}
+                alt={zoomImgUrl.alt}
+                className="max-w-full max-h-[75vh] object-contain rounded-lg"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

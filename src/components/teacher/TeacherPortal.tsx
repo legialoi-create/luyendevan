@@ -1,0 +1,1093 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  BarChart3,
+  BookOpenCheck,
+  Database,
+  Eye,
+  FileCheck2,
+  FileSpreadsheet,
+  KeyRound,
+  LayoutDashboard,
+  Loader2,
+  LogOut,
+  Plus,
+  Search,
+  Table2,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { AnalyticsSummary, ClassInfo, IntegrityReport, TeacherExam } from '../../types.ts';
+import { GRADE_LEVELS } from '../../types.ts';
+import { apiJson } from '../../lib/api.ts';
+import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
+import { TeacherDataImportTab } from './TeacherDataImportTab.tsx';
+import { TeacherGradebookTab } from './TeacherGradebookTab.tsx';
+import { TeacherSubmissionReviewModal } from './TeacherSubmissionReviewModal.tsx';
+
+interface DashboardData {
+  integrity: IntegrityReport;
+  kpis: {
+    students7A5: number;
+    students7A6: number;
+    totalStudents: number;
+    totalSubmissions: number;
+    gradingCount: number;
+    aiGradedCount: number;
+    awaitingConfirmationCount: number;
+    confirmedCount: number;
+  };
+  recentSubmissions: Array<{
+    id: string;
+    student_name: string;
+    class_name: string;
+    exam_id: string;
+    exam_title: string;
+    status: string;
+    ai_score_total: number | null;
+    official_score_total: number | null;
+    submitted_at: string;
+    confirmed_at: string | null;
+  }>;
+}
+
+interface SubmissionRow {
+  id: string;
+  student_name: string;
+  class_name: string;
+  exam_id: string;
+  exam_title: string;
+  status: string;
+  ai_score_total: number | null;
+  official_score_total: number | null;
+  submitted_at: string;
+}
+
+interface TeacherPortalProps {
+  token: string;
+  username: string;
+  onLogout: () => void;
+}
+
+type TeacherTab =
+  | 'dashboard'
+  | 'gradebook'
+  | 'submissions'
+  | 'analytics'
+  | 'data'
+  | 'security';
+
+function statusVietnamese(status: string): string {
+  switch (status) {
+    case 'confirmed':
+      return 'Đã xác nhận';
+    case 'awaiting_confirmation':
+      return 'Chờ giáo viên xác nhận';
+    case 'needs_teacher_review':
+      return 'Cần GV kiểm tra ảnh';
+    case 'error':
+      return 'Lỗi chấm tự động';
+    default:
+      return 'AI đang chấm';
+  }
+}
+
+export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps) {
+  const [activeTab, setActiveTab] = useState<TeacherTab>('dashboard');
+  const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [exams, setExams] = useState<TeacherExam[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+
+  // Submissions filter state (Section L2)
+  const [subClassFilter, setSubClassFilter] = useState('');
+  const [subExamFilter, setSubExamFilter] = useState('');
+  const [subStatusFilter, setSubStatusFilter] = useState('');
+  const [subSearch, setSubSearch] = useState('');
+  const [subDate, setSubDate] = useState('');
+  const [submissions, setSubmissions] = useState<SubmissionRow[]>([]);
+
+  // Review modal state
+  const [reviewingSubmissionId, setReviewingSubmissionId] = useState<string | null>(null);
+
+  // Change password state
+  const [curPw, setCurPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [pwMsg, setPwMsg] = useState<string | null>(null);
+  const [pwErr, setPwErr] = useState<string | null>(null);
+
+  // Quick Add Class modal state (accessible from any teacher tab)
+  const [showAddClassModal, setShowAddClassModal] = useState(false);
+  const [newClassGrade, setNewClassGrade] = useState<number>(7);
+  const [newClassName, setNewClassName] = useState('');
+  const [newClassExcelFile, setNewClassExcelFile] = useState<File | null>(null);
+  const [addingClass, setAddingClass] = useState(false);
+  const [addClassErr, setAddClassErr] = useState<string | null>(null);
+  const [portalNotice, setPortalNotice] = useState<string | null>(null);
+
+  // Confirm delete class modal state
+  const [classToDelete, setClassToDelete] = useState<ClassInfo | null>(null);
+  const [deletingClass, setDeletingClass] = useState(false);
+  const [deleteClassErr, setDeleteClassErr] = useState<string | null>(null);
+
+  const refreshCore = useCallback(async () => {
+    const [dashRes, examsRes] = await Promise.all([
+      apiJson<DashboardData>('/api/teacher/dashboard', {}, token),
+      apiJson<{ exams: TeacherExam[] }>('/api/teacher/exams', {}, token),
+    ]);
+    setDashboard(dashRes);
+    setExams(examsRes.exams);
+  }, [token]);
+
+  const loadSubmissions = useCallback(async () => {
+    const qs = new URLSearchParams();
+    if (subClassFilter) qs.set('className', subClassFilter);
+    if (subExamFilter) qs.set('examId', subExamFilter);
+    if (subStatusFilter) qs.set('status', subStatusFilter);
+    if (subSearch.trim()) qs.set('search', subSearch.trim());
+    if (subDate) qs.set('date', subDate);
+    const res = await apiJson<{ submissions: SubmissionRow[] }>(
+      `/api/teacher/submissions?${qs.toString()}`,
+      {},
+      token
+    );
+    setSubmissions(res.submissions);
+  }, [token, subClassFilter, subExamFilter, subStatusFilter, subSearch, subDate]);
+
+  const loadAnalytics = useCallback(async () => {
+    const res = await apiJson<{ analytics: AnalyticsSummary }>(
+      '/api/teacher/analytics',
+      {},
+      token
+    );
+    setAnalytics(res.analytics);
+  }, [token]);
+
+  useEffect(() => {
+    void refreshCore();
+  }, [refreshCore]);
+
+  useEffect(() => {
+    if (activeTab === 'submissions') {
+      void loadSubmissions();
+    } else if (activeTab === 'analytics') {
+      void loadAnalytics();
+    }
+  }, [activeTab, loadSubmissions, loadAnalytics]);
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setPwErr(null);
+    setPwMsg(null);
+    if (newPw !== confirmPw) {
+      setPwErr('Mật khẩu xác nhận không khớp.');
+      return;
+    }
+    try {
+      await apiJson(
+        '/api/teacher/auth/change-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({ currentPassword: curPw, newPassword: newPw }),
+        },
+        token
+      );
+      setCurPw('');
+      setNewPw('');
+      setConfirmPw('');
+      setPwMsg('Đã đổi mật khẩu quản trị thành công.');
+    } catch (err) {
+      setPwErr(err instanceof Error ? err.message : 'Lỗi đổi mật khẩu.');
+    }
+  }
+
+  function openAddClassModal() {
+    setNewClassGrade(7);
+    setNewClassName('');
+    setNewClassExcelFile(null);
+    setAddClassErr(null);
+    setShowAddClassModal(true);
+  }
+
+  function handleQuickClassNameChange(val: string) {
+    setNewClassName(val);
+    if (addClassErr) setAddClassErr(null);
+    const m = val.trim().match(/^(?:l[ớo]p\s*)?([6-9])/i);
+    if (m) {
+      setNewClassGrade(Number(m[1]));
+    }
+  }
+
+  async function handleQuickAddClass(e: React.FormEvent) {
+    e.preventDefault();
+    setAddClassErr(null);
+    const trimmed = newClassName.trim();
+    if (!trimmed) {
+      setAddClassErr('Vui lòng nhập tên lớp mới (ví dụ: 6A1, 7A7, 8A1, 9A1).');
+      return;
+    }
+
+    setAddingClass(true);
+    try {
+      const res = await apiJson<{ classes: ClassInfo[] }>(
+        '/api/teacher/classes',
+        { method: 'POST', body: JSON.stringify({ name: trimmed, gradeLevel: newClassGrade }) },
+        token
+      );
+      const createdName =
+        res.classes.find((c) => c.name.toUpperCase() === trimmed.replace(/^l[ớo]p\s+/i, '').toUpperCase().replace(/\s+/g, ''))?.name ||
+        trimmed.replace(/^l[ớo]p\s+/i, '').toUpperCase().replace(/\s+/g, '');
+
+      let noticeText = `Đã thêm lớp ${createdName} (Khối ${newClassGrade}) thành công.`;
+
+      if (newClassExcelFile) {
+        const formData = new FormData();
+        formData.append('file', newClassExcelFile);
+        const excelRes = await apiJson<{ importedCount: number }>(
+          `/api/teacher/classes/${encodeURIComponent(createdName)}/import-excel`,
+          { method: 'POST', body: formData },
+          token
+        );
+        noticeText = `Đã thêm lớp ${createdName} (Khối ${newClassGrade}) và nhập ${excelRes.importedCount} học sinh từ tệp Excel.`;
+      }
+
+      await refreshCore();
+      setShowAddClassModal(false);
+      setNewClassName('');
+      setNewClassExcelFile(null);
+      setPortalNotice(noticeText);
+    } catch (err) {
+      setAddClassErr(err instanceof Error ? err.message : 'Không thể thêm lớp mới.');
+    } finally {
+      setAddingClass(false);
+    }
+  }
+
+  async function handleConfirmDeleteClass() {
+    if (!classToDelete) return;
+    setDeletingClass(true);
+    setDeleteClassErr(null);
+    try {
+      await apiJson(
+        `/api/teacher/classes/${encodeURIComponent(classToDelete.name)}`,
+        { method: 'DELETE' },
+        token
+      );
+      const removedName = classToDelete.name;
+      setClassToDelete(null);
+      setPortalNotice(`Đã xóa lớp ${removedName}.`);
+      await refreshCore();
+    } catch (err) {
+      setDeleteClassErr(err instanceof Error ? err.message : 'Không thể xóa lớp này.');
+    } finally {
+      setDeletingClass(false);
+    }
+  }
+
+  const classes = dashboard?.integrity.classes || [];
+
+  return (
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+      {/* Teacher Sub-Header & Navigation */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold text-blue-700">
+            Khu vực quản trị giáo viên · Tài khoản {username}
+          </p>
+          <h1 className="text-xl font-bold text-slate-900 mt-0.5">
+            Quản lý Luyện tập Ngữ văn 7 – Trường THCS Nam Cửa Việt
+          </h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              ['dashboard', 'Tổng quan', LayoutDashboard],
+              ['gradebook', 'Sổ điểm theo lớp', Table2],
+              ['submissions', 'Bài nộp', FileCheck2],
+              ['analytics', 'Thống kê', BarChart3],
+              ['data', 'Đề & Danh sách lớp', Database],
+              ['security', 'Đổi mật khẩu', KeyRound],
+            ] as const
+          ).map(([key, label, Icon]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setActiveTab(key)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === key
+                  ? 'bg-blue-700 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              {label}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={openAddClassModal}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            Thêm lớp
+          </button>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            Đăng xuất
+          </button>
+        </div>
+      </div>
+
+      {portalNotice && (
+        <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-sm text-emerald-900">
+          <span>{portalNotice}</span>
+          <button
+            type="button"
+            aria-label="Đóng thông báo"
+            onClick={() => setPortalNotice(null)}
+            className="p-1 rounded-lg hover:bg-emerald-100 text-emerald-800 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* TAB 1: DASHBOARD (Section L1) */}
+      {activeTab === 'dashboard' && dashboard && (
+        <div className="space-y-6">
+          {!dashboard.integrity.isConfirmedActive && (
+            <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <p className="font-bold text-amber-950">
+                  Hệ thống chưa kích hoạt vận hành chính thức cho học sinh
+                </p>
+                <p className="text-sm text-amber-900 mt-0.5">
+                  Hãy vào mục "Đề & Danh sách lớp" để tải tệp Word đề thi, tệp Excel lớp 7A5/7A6
+                  (hoặc thêm lớp mới) và xác nhận dữ liệu hợp lệ.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('data')}
+                className="px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Cập nhật đề & lớp ngay
+              </button>
+            </div>
+          )}
+
+          {/* KPI Grid (Section L1) */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+            {[
+              ['Học sinh 7A5', dashboard.kpis.students7A5],
+              ['Học sinh 7A6', dashboard.kpis.students7A6],
+              ['Tổng bài đã nộp', dashboard.kpis.totalSubmissions],
+              ['Đang chờ AI chấm', dashboard.kpis.gradingCount],
+              ['Bài AI đã chấm', dashboard.kpis.aiGradedCount],
+              ['Chờ GV xác nhận', dashboard.kpis.awaitingConfirmationCount],
+            ].map(([label, val]) => (
+              <div key={String(label)} className="bg-white border border-slate-200 rounded-2xl p-4">
+                <p className="text-xs text-slate-500">{label}</p>
+                <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1.5">
+                  {val}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          {/* All Classes Overview */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-slate-900">Các lớp đang quản lý</h2>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={openAddClassModal}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Thêm lớp
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('data')}
+                  className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs sm:text-sm font-semibold text-slate-700 cursor-pointer"
+                >
+                  Nhập Excel danh sách
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {classes.map((c) => (
+                <div
+                  key={c.name}
+                  className="p-3.5 rounded-xl border border-slate-200 hover:border-blue-400 hover:bg-blue-50/20 transition-colors flex flex-col justify-between gap-2.5 bg-white"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('gradebook')}
+                    className="text-left w-full cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-bold text-slate-900">Lớp {c.name}</p>
+                      <span className="text-xs font-bold text-blue-800">Khối {c.gradeLevel}</span>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                      {c.studentCount} học sinh
+                    </p>
+                  </button>
+
+                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('gradebook')}
+                      className="text-xs font-semibold text-blue-800 hover:underline cursor-pointer"
+                    >
+                      Xem sổ điểm
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Xóa lớp ${c.name}`}
+                      onClick={() => {
+                        setDeleteClassErr(null);
+                        setClassToDelete(c);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Xóa lớp</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Recent Submissions */}
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <h2 className="text-base font-bold text-slate-900">Bài nộp mới nhất</h2>
+              <button
+                type="button"
+                onClick={() => setActiveTab('submissions')}
+                className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+              >
+                Xem tất cả bài nộp
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-2.5 px-4 text-left font-semibold">Học sinh</th>
+                    <th className="py-2.5 px-4 text-left font-semibold">Lớp</th>
+                    <th className="py-2.5 px-4 text-left font-semibold">Đề</th>
+                    <th className="py-2.5 px-4 text-right font-semibold">Điểm AI</th>
+                    <th className="py-2.5 px-4 text-right font-semibold">Điểm chính thức</th>
+                    <th className="py-2.5 px-4 text-left font-semibold">Trạng thái</th>
+                    <th className="py-2.5 px-4 text-right font-semibold">Kiểm tra</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {dashboard.recentSubmissions.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-500">
+                        Chưa có học sinh nào nộp bài.
+                      </td>
+                    </tr>
+                  ) : (
+                    dashboard.recentSubmissions.map((s) => (
+                      <tr key={s.id} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4 font-medium text-slate-900">{s.student_name}</td>
+                        <td className="py-2.5 px-4 text-slate-700">{s.class_name}</td>
+                        <td className="py-2.5 px-4 text-slate-700">{s.exam_title}</td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                          {s.ai_score_total !== null ? formatVnScore(s.ai_score_total) : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-blue-900">
+                          {s.official_score_total !== null
+                            ? formatVnScore(s.official_score_total)
+                            : ''}
+                        </td>
+                        <td className="py-2.5 px-4 text-xs font-semibold text-slate-700">
+                          {statusVietnamese(s.status)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setReviewingSubmissionId(s.id)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            Mở bài
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: GRADEBOOKS (Sections P2-P7) */}
+      {activeTab === 'gradebook' && (
+        <TeacherGradebookTab
+          token={token}
+          classes={classes}
+          exams={exams}
+          onOpenSubmission={(id) => setReviewingSubmissionId(id)}
+          onAddClass={openAddClassModal}
+        />
+      )}
+
+      {/* TAB 3: FILTERED SUBMISSIONS LIST (Section L2) */}
+      {activeTab === 'submissions' && (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <select
+              value={subClassFilter}
+              onChange={(e) => setSubClassFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+            >
+              <option value="">Tất cả các lớp</option>
+              {classes.map((c) => (
+                <option key={c.name} value={c.name}>
+                  Lớp {c.name} (Khối {c.gradeLevel})
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={subExamFilter}
+              onChange={(e) => setSubExamFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+            >
+              <option value="">Tất cả các đề</option>
+              {exams.map((ex) => (
+                <option key={ex.id} value={ex.id}>
+                  Khối {ex.gradeLevel} · Đề {String(ex.examNumber).padStart(2, '0')} – {ex.title}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={subStatusFilter}
+              onChange={(e) => setSubStatusFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+            >
+              <option value="">Tất cả trạng thái</option>
+              <option value="grading">Đang chấm</option>
+              <option value="awaiting">Chờ xác nhận / Cần GV kiểm tra</option>
+              <option value="confirmed">Đã xác nhận</option>
+              <option value="error">Lỗi chấm</option>
+            </select>
+
+            <input
+              type="date"
+              value={subDate}
+              onChange={(e) => setSubDate(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+            />
+
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                placeholder="Tên học sinh..."
+                value={subSearch}
+                onChange={(e) => setSubSearch(e.target.value)}
+                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-3 px-4 text-center w-14 font-semibold">STT</th>
+                    <th className="py-3 px-4 text-left font-semibold">Họ tên</th>
+                    <th className="py-3 px-4 text-left font-semibold">Lớp</th>
+                    <th className="py-3 px-4 text-left font-semibold">Đề</th>
+                    <th className="py-3 px-4 text-left font-semibold">Thời gian nộp</th>
+                    <th className="py-3 px-4 text-right font-semibold">Điểm AI</th>
+                    <th className="py-3 px-4 text-left font-semibold">Trạng thái</th>
+                    <th className="py-3 px-4 text-right font-semibold">Chi tiết</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {submissions.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-10 text-center text-slate-500">
+                        Không có bài nộp nào khớp bộ lọc.
+                      </td>
+                    </tr>
+                  ) : (
+                    submissions.map((s, idx) => (
+                      <tr key={s.id} className="hover:bg-slate-50/70">
+                        <td className="py-3 px-4 text-center font-mono tabular-nums text-slate-500">
+                          {idx + 1}
+                        </td>
+                        <td className="py-3 px-4 font-medium text-slate-900">{s.student_name}</td>
+                        <td className="py-3 px-4 text-slate-700">{s.class_name}</td>
+                        <td className="py-3 px-4 text-slate-700">{s.exam_title}</td>
+                        <td className="py-3 px-4 text-xs text-slate-500 tabular-nums">
+                          {formatVnDateTime(s.submitted_at)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-800">
+                          {s.ai_score_total !== null ? formatVnScore(s.ai_score_total) : '—'}
+                        </td>
+                        <td className="py-3 px-4 text-xs font-semibold text-slate-700">
+                          {statusVietnamese(s.status)}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setReviewingSubmissionId(s.id)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold cursor-pointer"
+                          >
+                            <BookOpenCheck className="w-3.5 h-3.5" />
+                            Xem & Chấm duyệt
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: ANALYTICS (Section L4) */}
+      {activeTab === 'analytics' && analytics && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="bg-white border border-slate-200 rounded-2xl p-5">
+              <p className="text-xs text-slate-500">Điểm TB Phần I. Đọc hiểu (tối đa 4,0)</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-blue-900 mt-1">
+                {analytics.bySection.readingAvg !== null
+                  ? formatVnScore(analytics.bySection.readingAvg)
+                  : '—'}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-5">
+              <p className="text-xs text-slate-500">Điểm TB Viết đoạn văn (tối đa 2,0)</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-blue-900 mt-1">
+                {analytics.bySection.paragraphAvg !== null
+                  ? formatVnScore(analytics.bySection.paragraphAvg)
+                  : '—'}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-5">
+              <p className="text-xs text-slate-500">Điểm TB Viết bài văn (tối đa 4,0)</p>
+              <p className="text-2xl font-bold font-mono tabular-nums text-blue-900 mt-1">
+                {analytics.bySection.essayAvg !== null
+                  ? formatVnScore(analytics.bySection.essayAvg)
+                  : '—'}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+              <h3 className="text-base font-bold text-slate-900">Thống kê theo lớp</h3>
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500 text-xs">
+                    <th className="py-2 text-left">Lớp</th>
+                    <th className="py-2 text-right">Sĩ số</th>
+                    <th className="py-2 text-right">Bài nộp</th>
+                    <th className="py-2 text-right">Đã xác nhận</th>
+                    <th className="py-2 text-right">Điểm TB chính thức</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {analytics.byClass.map((c) => (
+                    <tr key={c.className}>
+                      <td className="py-2.5 font-semibold text-slate-900">{c.className}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums">{c.totalStudents}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums">{c.submittedCount}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums">{c.confirmedCount}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums font-bold text-blue-900">
+                        {c.averageOfficialScore !== null
+                          ? formatVnScore(c.averageOfficialScore)
+                          : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+              <h3 className="text-base font-bold text-slate-900">Điểm trung bình theo đề</h3>
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500 text-xs">
+                    <th className="py-2 text-left">Đề ôn luyện</th>
+                    <th className="py-2 text-right">Bài nộp</th>
+                    <th className="py-2 text-right">Đã xác nhận</th>
+                    <th className="py-2 text-right">TB chính thức</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {analytics.byExam.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-6 text-center text-slate-500 text-xs">
+                        Chưa có dữ liệu đề ôn luyện.
+                      </td>
+                    </tr>
+                  ) : (
+                    analytics.byExam.map((ex) => (
+                      <tr key={ex.examId}>
+                        <td className="py-2.5 font-medium text-slate-900">{ex.examTitle}</td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          {ex.submittedCount}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          {ex.confirmedCount}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums font-bold text-blue-900">
+                          {ex.averageOfficialScore !== null
+                            ? formatVnScore(ex.averageOfficialScore)
+                            : '—'}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Weak Questions & Knowledge Gaps */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <h3 className="text-base font-bold text-slate-900">
+              Những câu học sinh thường mắc lỗi & Kiến thức cần ôn tập thêm
+            </h3>
+            <div className="space-y-3">
+              {analytics.commonWeakQuestions.map((q) => (
+                <div
+                  key={q.questionId}
+                  className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm font-bold text-slate-900">{q.label}</p>
+                    <span className="text-xs font-mono tabular-nums text-slate-700">
+                      {q.sampleCount > 0
+                        ? `TB ${formatVnScore(q.averageScore)} / ${formatVnScore(q.maxScore)} (${q.averageRatio}%) · ${q.sampleCount} bài`
+                        : 'Chưa có bài chấm'}
+                    </span>
+                  </div>
+                  {q.frequentIssues.length > 0 && (
+                    <ul className="text-xs text-slate-600 space-y-1">
+                      {q.frequentIssues.map((iss, idx) => (
+                        <li key={idx}>• {iss}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: DATA IMPORT, EXAMS & DYNAMIC CLASSES */}
+      {activeTab === 'data' && (
+        <TeacherDataImportTab
+          token={token}
+          report={dashboard?.integrity || null}
+          exams={exams}
+          onRefreshAll={refreshCore}
+        />
+      )}
+
+      {/* TAB 6: CHANGE PASSWORD (Section P1) */}
+      {activeTab === 'security' && (
+        <div className="max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+          <h2 className="text-lg font-bold text-slate-900">
+            Đổi mật khẩu tài khoản {username}
+          </h2>
+          <form onSubmit={handleChangePassword} className="space-y-4">
+            <div>
+              <label className="block text-sm font-semibold text-slate-700 mb-1">
+                Mật khẩu hiện tại
+              </label>
+              <input
+                type="password"
+                required
+                value={curPw}
+                onChange={(e) => setCurPw(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-semibold text-slate-700 mb-1">
+                Mật khẩu mới (ít nhất 8 ký tự, gồm chữ và số)
+              </label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={newPw}
+                onChange={(e) => setNewPw(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-semibold text-slate-700 mb-1">
+                Nhập lại mật khẩu mới
+              </label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={confirmPw}
+                onChange={(e) => setConfirmPw(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
+            {pwErr && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
+                {pwErr}
+              </div>
+            )}
+            {pwMsg && (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-800">
+                {pwMsg}
+              </div>
+            )}
+            <button
+              type="submit"
+              className="px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold cursor-pointer"
+            >
+              Cập nhật mật khẩu
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Quick Add Class Modal */}
+      {showAddClassModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => !addingClass && setShowAddClassModal(false)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <h3 className="text-lg font-bold text-slate-900">Thêm lớp mới</h3>
+              <button
+                type="button"
+                disabled={addingClass}
+                aria-label="Đóng"
+                onClick={() => setShowAddClassModal(false)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleQuickAddClass} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                <div className="sm:col-span-5">
+                  <label
+                    htmlFor="quick-new-class-grade"
+                    className="block text-sm font-bold text-slate-800 mb-1.5"
+                  >
+                    Chọn khối
+                  </label>
+                  <select
+                    id="quick-new-class-grade"
+                    value={newClassGrade}
+                    onChange={(e) => setNewClassGrade(Number(e.target.value))}
+                    className="w-full min-h-[44px] px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-base font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700 cursor-pointer"
+                  >
+                    {GRADE_LEVELS.map((g) => (
+                      <option key={g} value={g}>
+                        Khối {g}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-7">
+                  <label
+                    htmlFor="quick-new-class-name"
+                    className="block text-sm font-bold text-slate-800 mb-1.5"
+                  >
+                    Tên lớp mới
+                  </label>
+                  <input
+                    id="quick-new-class-name"
+                    type="text"
+                    autoFocus
+                    required
+                    placeholder={`Ví dụ: ${newClassGrade}A1, ${newClassGrade}A2...`}
+                    value={newClassName}
+                    onChange={(e) => handleQuickClassNameChange(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 text-base text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-sm font-bold text-slate-800 mb-1.5">
+                  Danh sách học sinh Excel (không bắt buộc)
+                </label>
+                <label className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-dashed border-slate-300 bg-slate-50 hover:bg-blue-50/40 hover:border-blue-400 flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer transition-colors">
+                  <FileSpreadsheet className="w-5 h-5 text-emerald-700 shrink-0" />
+                  <span className="truncate">
+                    {newClassExcelFile
+                      ? newClassExcelFile.name
+                      : 'Chọn tệp Excel (.xls / .xlsx) để nhập luôn danh sách lớp'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".xls,.xlsx"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      setNewClassExcelFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+
+              {addClassErr && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
+                  {addClassErr}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={addingClass}
+                  onClick={() => setShowAddClassModal(false)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={addingClass}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {addingClass ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Đang lưu...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="w-4 h-4" />
+                      <span>Thêm lớp</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete Class Modal */}
+      {classToDelete && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => !deletingClass && setClassToDelete(null)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <h3 className="text-lg font-bold text-slate-900">Xác nhận xóa lớp</h3>
+              <button
+                type="button"
+                disabled={deletingClass}
+                aria-label="Đóng"
+                onClick={() => setClassToDelete(null)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-sm text-slate-700 leading-relaxed">
+              Cô/thầy có chắc chắn muốn xóa{' '}
+              <strong>
+                Lớp {classToDelete.name} (Khối {classToDelete.gradeLevel})
+              </strong>{' '}
+              gồm <strong className="tabular-nums">{classToDelete.studentCount} học sinh</strong>{' '}
+              không? Danh sách học sinh và bài nộp thuộc lớp này cũng sẽ bị xóa khỏi hệ thống.
+            </p>
+
+            {deleteClassErr && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
+                {deleteClassErr}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deletingClass}
+                onClick={() => setClassToDelete(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={deletingClass}
+                onClick={() => void handleConfirmDeleteClass()}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {deletingClass ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Đang xóa...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-4 h-4" />
+                    <span>Xóa lớp</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Submission Review Modal */}
+      {reviewingSubmissionId && (
+        <TeacherSubmissionReviewModal
+          submissionId={reviewingSubmissionId}
+          token={token}
+          onClose={() => setReviewingSubmissionId(null)}
+          onUpdated={() => {
+            void refreshCore();
+            if (activeTab === 'submissions') void loadSubmissions();
+          }}
+        />
+      )}
+    </div>
+  );
+}
