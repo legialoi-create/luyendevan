@@ -3,10 +3,13 @@ import {
   AlertTriangle,
   BarChart3,
   BookOpenCheck,
+  Check,
   CheckCircle2,
   Clock,
   CloudUpload,
+  Copy,
   Database,
+  ExternalLink,
   Eye,
   FileCheck2,
   FileSpreadsheet,
@@ -19,6 +22,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Table2,
   Trash2,
   X,
@@ -34,6 +38,13 @@ import {
   type LocalSeedCheckResult,
 } from '../../lib/firestoreStore.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
+import {
+  copyTextToClipboard,
+  DEFAULT_GEMINI_GEM_URL,
+  GEMINI_CUSTOM_GEM_SKILL,
+  getSavedGeminiGemUrl,
+  saveGeminiGemUrl,
+} from '../../lib/geminiManualBridge.ts';
 import { TeacherDataImportTab } from './TeacherDataImportTab.tsx';
 import { TeacherGradebookTab } from './TeacherGradebookTab.tsx';
 import { TeacherSubmissionReviewModal } from './TeacherSubmissionReviewModal.tsx';
@@ -219,6 +230,12 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [classToDelete, setClassToDelete] = useState<ClassInfo | null>(null);
   const [deletingClass, setDeletingClass] = useState(false);
   const [deleteClassErr, setDeleteClassErr] = useState<string | null>(null);
+
+  // Method 2: Custom Gem Skill modal & saved Gemini URL state
+  const [showGemSkillModal, setShowGemSkillModal] = useState(false);
+  const [gemUrlInput, setGemUrlInput] = useState(() => getSavedGeminiGemUrl());
+  const [copiedGemSkill, setCopiedGemSkill] = useState(false);
+  const [gemSetupFeedback, setGemSetupFeedback] = useState<string | null>(null);
 
   // Congested AI retry queue state (60-minute auto-retry while Teacher Portal is open)
   const [autoRetryPaused, setAutoRetryPaused] = useState(false);
@@ -576,6 +593,17 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
           ))}
           <button
             type="button"
+            onClick={() => {
+              setGemSetupFeedback(null);
+              setShowGemSkillModal(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Sparkles className="w-4 h-4 text-blue-700" />
+            Skill Gemini
+          </button>
+          <button
+            type="button"
             onClick={openAddClassModal}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -742,6 +770,18 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   >
                     <RefreshCw className={`w-4 h-4 ${retryingQueue ? 'animate-spin' : ''}`} />
                     <span>Chấm lại các bài bị nghẽn</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGemSetupFeedback(null);
+                      setShowGemSkillModal(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-blue-300 bg-white hover:bg-blue-50 text-blue-900 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-blue-700" />
+                    <span>Chấm qua Gem (PA 2)</span>
                   </button>
 
                   <button
@@ -1382,66 +1422,130 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
 
       {/* TAB 6: ACCOUNT & FIRESTORE STORAGE */}
       {activeTab === 'security' && (
-        <div className="max-w-xl bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-          <div className="space-y-1">
-            <h2 className="text-lg font-bold text-slate-900">
-              Tài khoản quản trị & Lưu trữ Firebase Firestore
-            </h2>
-            <p className="text-sm text-slate-600">
-              Tài khoản Google đang đăng nhập: <strong>{username}</strong>.
-            </p>
-          </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-slate-900">
+                Tài khoản quản trị & Lưu trữ Firebase Firestore
+              </h2>
+              <p className="text-sm text-slate-600">
+                Tài khoản Google đang đăng nhập: <strong>{username}</strong>.
+              </p>
+            </div>
 
-          <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-900 space-y-1">
-            <p className="font-bold">Lưu trữ đám mây lâu dài đã kích hoạt</p>
-            <p>
-              Toàn bộ đề thi, hướng dẫn chấm (bảo mật riêng cho giáo viên), lớp học, danh sách học
-              sinh, bài làm và điểm số đều được lưu trực tiếp trên Firebase Firestore, đồng bộ giữa
-              mọi thiết bị và bản triển khai Vercel.
-            </p>
-          </div>
+            <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-900 space-y-1">
+              <p className="font-bold">Lưu trữ đám mây lâu dài đã kích hoạt</p>
+              <p>
+                Toàn bộ đề thi, hướng dẫn chấm (bảo mật riêng cho giáo viên), lớp học, danh sách học
+                sinh, bài làm và điểm số đều được lưu trực tiếp trên Firebase Firestore, đồng bộ giữa
+                mọi thiết bị và bản triển khai Vercel. Ảnh nén bài làm chưa chốt được giữ tạm để giáo viên
+                xem hoặc gửi sang Google Gemini và tự động xóa sạch sau khi xác nhận điểm chính thức.
+              </p>
+            </div>
 
-          {localSeedInfo?.available && (
-            <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 space-y-3">
-              <div className="text-sm text-blue-950">
-                <p className="font-bold">Đồng bộ dữ liệu cục bộ sẵn có lên Firestore</p>
-                <p className="text-blue-900 mt-0.5">
-                  Có sẵn {localSeedInfo.classesCount} lớp, {localSeedInfo.studentsCount} học sinh và{' '}
-                  {localSeedInfo.examsCount} đề thi cục bộ. Bạn có thể đẩy toàn bộ lên Firestore bất
-                  cứ lúc nào.
-                </p>
+            {localSeedInfo?.available && (
+              <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 space-y-3">
+                <div className="text-sm text-blue-950">
+                  <p className="font-bold">Đồng bộ dữ liệu cục bộ sẵn có lên Firestore</p>
+                  <p className="text-blue-900 mt-0.5">
+                    Có sẵn {localSeedInfo.classesCount} lớp, {localSeedInfo.studentsCount} học sinh và{' '}
+                    {localSeedInfo.examsCount} đề thi cục bộ. Bạn có thể đẩy toàn bộ lên Firestore bất
+                    cứ lúc nào.
+                  </p>
+                </div>
+                {syncErr && <p className="text-xs text-red-700">{syncErr}</p>}
+                <button
+                  type="button"
+                  disabled={syncingSeed}
+                  onClick={() => void handleSyncLocalSeedToFirestore()}
+                  className="min-h-[42px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold disabled:opacity-60 cursor-pointer"
+                >
+                  {syncingSeed ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Đang đồng bộ...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CloudUpload className="w-4 h-4" />
+                      <span>Đồng bộ dữ liệu lên Firebase Firestore</span>
+                    </>
+                  )}
+                </button>
               </div>
-              {syncErr && <p className="text-xs text-red-700">{syncErr}</p>}
+            )}
+
+            <div className="pt-1">
               <button
                 type="button"
-                disabled={syncingSeed}
-                onClick={() => void handleSyncLocalSeedToFirestore()}
-                className="min-h-[42px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold disabled:opacity-60 cursor-pointer"
+                onClick={onLogout}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold cursor-pointer"
               >
-                {syncingSeed ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Đang đồng bộ...</span>
-                  </>
-                ) : (
-                  <>
-                    <CloudUpload className="w-4 h-4" />
-                    <span>Đồng bộ dữ liệu lên Firebase Firestore</span>
-                  </>
-                )}
+                <LogOut className="w-4 h-4" />
+                Đăng xuất tài khoản Google
               </button>
             </div>
-          )}
+          </div>
 
-          <div className="pt-1">
-            <button
-              type="button"
-              onClick={onLogout}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-              Đăng xuất tài khoản Google
-            </button>
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-blue-700" />
+                Phương án 2 · Chấm qua Google Gemini (Gem)
+              </h2>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                Phương án 1 (API tự động) luôn chạy trước. Khi API hết lượt, cô/thầy mở từng bài để ghép 1 ảnh dọc, dán sang Gem trên Google Gemini rồi dán kết quả về lại sổ điểm.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-bold text-slate-700">
+                Link Google Gemini / Custom Gem của giáo viên (lưu trên trình duyệt này)
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="url"
+                  value={gemUrlInput}
+                  onChange={(e) => setGemUrlInput(e.target.value)}
+                  placeholder={DEFAULT_GEMINI_GEM_URL}
+                  className="flex-1 px-3 py-2 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const saved = saveGeminiGemUrl(gemUrlInput);
+                    setGemUrlInput(saved);
+                    setGemSetupFeedback(`Đã lưu link mở Google Gemini: ${saved}`);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
+                >
+                  Lưu link
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setGemSetupFeedback(null);
+                  setShowGemSkillModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs sm:text-sm font-semibold cursor-pointer"
+              >
+                <Copy className="w-4 h-4" />
+                Xem & chép Skill tạo Gem
+              </button>
+              <a
+                href="https://gemini.google.com/gems/create"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs sm:text-sm font-semibold"
+              >
+                <span>Mở trang tạo Gem</span>
+                <ExternalLink className="w-4 h-4" />
+              </a>
+            </div>
           </div>
         </div>
       )}
@@ -1639,6 +1743,146 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   </>
                 )}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Method 2: Custom Gem Skill Setup Modal */}
+      {showGemSkillModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => setShowGemSkillModal(false)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-3xl max-h-[90vh] flex flex-col rounded-t-3xl sm:rounded-2xl overflow-hidden shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-blue-700 shrink-0" />
+                <div>
+                  <h3 className="text-base sm:text-lg font-bold text-slate-900">
+                    Thiết lập Google Gemini Gem (Phương án 2)
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Phương án 1 (API tự động) vẫn chạy ưu tiên; dùng Gem khi API chạm giới hạn.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Đóng"
+                onClick={() => setShowGemSkillModal(false)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-200 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-slate-700">
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="font-bold text-slate-900">Bước 1 · Tạo Gem 1 lần</p>
+                  <p className="mt-1 leading-relaxed">
+                    Sao chép nội dung Skill bên dưới, dán vào phần <strong>Instructions</strong> khi tạo Gem mới trên Google Gemini.
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="font-bold text-slate-900">Bước 2 · Chép 1 lần sang Gemini</p>
+                  <p className="mt-1 leading-relaxed">
+                    Mở bài nộp của học sinh, bấm <strong>1. Chép trọn bộ (1 ảnh)</strong> (tự ghép cả Đề + Đáp án + Bài gõ + Ảnh viết tay) rồi bấm <strong>Ctrl+V</strong> vào Gem.
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="font-bold text-slate-900">Bước 3 · Nhận điểm về lại</p>
+                  <p className="mt-1 leading-relaxed">
+                    Chép câu trả lời của Gemini dán vào ô <strong>Nhận kết quả</strong> để tự điền điểm, sửa tay nếu cần rồi xác nhận (ảnh tạm sẽ tự xóa).
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-700">
+                  Link Gem riêng của cô/thầy (không bắt buộc — mặc định mở gemini.google.com/app)
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="url"
+                    value={gemUrlInput}
+                    onChange={(e) => setGemUrlInput(e.target.value)}
+                    placeholder="https://gemini.google.com/gem/..."
+                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const saved = saveGeminiGemUrl(gemUrlInput);
+                      setGemUrlInput(saved);
+                      setGemSetupFeedback(`Đã lưu link Google Gemini: ${saved}`);
+                    }}
+                    className="px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    Lưu link Gem
+                  </button>
+                </div>
+              </div>
+
+              {gemSetupFeedback && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                  {gemSetupFeedback}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    Nội dung Skill (Instructions) để tạo Gem chấm Ngữ văn THCS
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextToClipboard(GEMINI_CUSTOM_GEM_SKILL)
+                          .then(() => {
+                            setCopiedGemSkill(true);
+                            setGemSetupFeedback('Đã sao chép toàn bộ nội dung Skill tạo Gem.');
+                            setTimeout(() => setCopiedGemSkill(false), 2500);
+                          })
+                          .catch((err) =>
+                            setGemSetupFeedback(
+                              err instanceof Error ? err.message : 'Không thể sao chép Skill.'
+                            )
+                          );
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                    >
+                      {copiedGemSkill ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedGemSkill ? 'Đã sao chép Skill' : 'Sao chép Skill'}</span>
+                    </button>
+                    <a
+                      href="https://gemini.google.com/gems/create"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold whitespace-nowrap"
+                    >
+                      <span>Tạo Gem mới</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+                </div>
+
+                <textarea
+                  readOnly
+                  rows={11}
+                  value={GEMINI_CUSTOM_GEM_SKILL}
+                  className="w-full p-3 rounded-xl border border-slate-300 bg-slate-50 text-xs font-mono text-slate-800 leading-relaxed focus:outline-none"
+                />
+              </div>
             </div>
           </div>
         </div>

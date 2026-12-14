@@ -23,6 +23,11 @@ export function ProtectedImage({ src, token, alt, className, onClick }: Protecte
       setFailed(false);
       return;
     }
+    if (src.startsWith('data:')) {
+      setFailed(false);
+      setObjectUrl(src);
+      return;
+    }
     let cancelled = false;
     let createdUrl: string | null = null;
     setFailed(false);

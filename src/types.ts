@@ -267,6 +267,7 @@ export interface SubmissionDetail {
   lastAiRetryAt?: string | null;
   pendingImageCount?: number;
   rubricText?: string;
+  examFullText?: string;
 }
 
 export interface GradebookRow {

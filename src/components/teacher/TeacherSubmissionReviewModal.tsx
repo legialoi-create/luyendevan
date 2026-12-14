@@ -1,12 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  ClipboardPaste,
+  Copy,
   Download,
+  ExternalLink,
   FileText,
   History,
+  Image as ImageIcon,
   Loader2,
   RefreshCw,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -18,6 +24,16 @@ import type {
 import { QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
+import {
+  buildGeminiManualSubmissionPrompt,
+  copyImageBlobToClipboard,
+  copyTextToClipboard,
+  downloadBlobFile,
+  getSavedGeminiGemUrl,
+  parseGeminiManualResultJson,
+  stitchSubmissionPackageToComposite,
+  type StitchedCompositeResult,
+} from '../../lib/geminiManualBridge.ts';
 import { ProtectedImage } from '../common/ProtectedImage.tsx';
 
 interface TeacherSubmissionReviewModalProps {
@@ -52,9 +68,24 @@ export function TeacherSubmissionReviewModal({
   const [deleting, setDeleting] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
+  // Method 2: Manual Google Gemini (Custom Gem) bridge state
+  const [gemUrl] = useState(() => getSavedGeminiGemUrl());
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [stitchingImage, setStitchingImage] = useState(false);
+  const [stitchedComposite, setStitchedComposite] = useState<StitchedCompositeResult | null>(null);
+  const [bridgeFeedback, setBridgeFeedback] = useState<{
+    tone: 'success' | 'warning' | 'info';
+    text: string;
+  } | null>(null);
+  const [showGeminiImportBox, setShowGeminiImportBox] = useState(false);
+  const [geminiPasteText, setGeminiPasteText] = useState('');
+  const [geminiParseError, setGeminiParseError] = useState<string | null>(null);
+
   const loadDetail = async () => {
     setLoading(true);
     setError(null);
+    setStitchedComposite(null);
+    setBridgeFeedback(null);
     try {
       const res = await apiJson<{ submission: SubmissionDetail; history: GradeHistoryEntry[] }>(
         `/api/teacher/submissions/${encodeURIComponent(submissionId)}`,
@@ -73,6 +104,7 @@ export function TeacherSubmissionReviewModal({
         setSummaryMistakes(sourceGrading.summary.mistakes || '');
         setSummarySuggestions(sourceGrading.summary.studySuggestions || '');
         setSummaryEncouragement(sourceGrading.summary.encouragement || '');
+        setShowGeminiImportBox(false);
       } else {
         setEditableQuestions(
           QUESTION_DEFINITIONS.map((def) => ({
@@ -86,6 +118,7 @@ export function TeacherSubmissionReviewModal({
             suggestion: '',
           }))
         );
+        setShowGeminiImportBox(true);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể tải chi tiết bài nộp.');
@@ -97,6 +130,11 @@ export function TeacherSubmissionReviewModal({
   useEffect(() => {
     void loadDetail();
   }, [submissionId, token]);
+
+  const imageAttachmentCount = useMemo(
+    () => (detail?.images || []).filter((i) => i.mimeType.startsWith('image/') && Boolean(i.url)).length,
+    [detail]
+  );
 
   // Live auto-recalculated section & total scores (Section L3 + Section I rounding)
   const calculatedScores = useMemo(() => {
@@ -217,6 +255,104 @@ export function TeacherSubmissionReviewModal({
     }
   }
 
+  async function handleCopyTextOnlyFallback() {
+    if (!detail) return;
+    setBridgeFeedback(null);
+    try {
+      const prompt = buildGeminiManualSubmissionPrompt(detail);
+      await copyTextToClipboard(prompt);
+      setCopiedPrompt(true);
+      setBridgeFeedback({
+        tone: 'success',
+        text: 'Đã chép phần chữ (Đề + Đáp án + Bài gõ sẵn) vào khay nhớ tạm.',
+      });
+      setTimeout(() => setCopiedPrompt(false), 2500);
+    } catch (err) {
+      setBridgeFeedback({
+        tone: 'warning',
+        text: err instanceof Error ? err.message : 'Không thể sao chép nội dung chữ.',
+      });
+    }
+  }
+
+  async function handleCopyAllAsSingleImage() {
+    if (!detail) return;
+    setStitchingImage(true);
+    setBridgeFeedback(null);
+    try {
+      const result =
+        stitchedComposite || (await stitchSubmissionPackageToComposite(detail, token));
+      setStitchedComposite(result);
+      try {
+        await copyImageBlobToClipboard(result.blob);
+        setBridgeFeedback({
+          tone: 'success',
+          text:
+            result.pageCount > 0
+              ? `Đã ghép Đề + Đáp án + Bài gõ + ${result.pageCount} trang ảnh thành 1 ảnh duy nhất và chép sẵn vào khay nhớ tạm. Cô/thầy chỉ cần bấm Ctrl+V vào khung chat Google Gemini.`
+              : 'Đã ghép Đề + Đáp án + Bài gõ thành 1 ảnh duy nhất và chép sẵn vào khay nhớ tạm. Cô/thầy chỉ cần bấm Ctrl+V vào khung chat Google Gemini.',
+        });
+      } catch {
+        const safeStudent = detail.studentName.replace(/\s+/g, '_');
+        downloadBlobFile(result.blob, `${detail.className}_${safeStudent}_tron_bo_bai_lam.png`);
+        setBridgeFeedback({
+          tone: 'warning',
+          text: 'Trình duyệt/điện thoại không cho chép ảnh trực tiếp nên hệ thống đã tự tải tệp ảnh trọn bộ xuống máy. Cô/thầy chọn hoặc kéo ảnh vừa tải vào Google Gemini.',
+        });
+      }
+    } catch (err) {
+      setBridgeFeedback({
+        tone: 'warning',
+        text: err instanceof Error ? err.message : 'Không thể ghép trọn bộ thành 1 ảnh.',
+      });
+    } finally {
+      setStitchingImage(false);
+    }
+  }
+
+  async function handleDownloadStitchedImage() {
+    if (!detail) return;
+    setStitchingImage(true);
+    try {
+      const result =
+        stitchedComposite || (await stitchSubmissionPackageToComposite(detail, token));
+      setStitchedComposite(result);
+      const safeStudent = detail.studentName.replace(/\s+/g, '_');
+      downloadBlobFile(result.blob, `${detail.className}_${safeStudent}_tron_bo_bai_lam.png`);
+    } catch (err) {
+      setBridgeFeedback({
+        tone: 'warning',
+        text: err instanceof Error ? err.message : 'Không thể tải ảnh ghép trọn bộ.',
+      });
+    } finally {
+      setStitchingImage(false);
+    }
+  }
+
+  function handleApplyGeminiJson() {
+    setGeminiParseError(null);
+    setSaveMessage(null);
+    try {
+      const parsed = parseGeminiManualResultJson(geminiPasteText);
+      setEditableQuestions(parsed.questions);
+      setSummaryStrengths(parsed.summary.strengths);
+      setSummaryMistakes(parsed.summary.mistakes);
+      setSummarySuggestions(parsed.summary.studySuggestions);
+      setSummaryEncouragement(parsed.summary.encouragement);
+      if (!adjustmentReason.trim()) {
+        setAdjustmentReason('Chấm qua Google Gemini (Phương án 2)');
+      }
+      setSaveMessage(
+        `Đã tự động điền điểm từ Google Gemini (Tổng sau làm tròn 0,25: ${formatVnScore(parsed.scores.total)}/10,0). Cô/thầy có thể chỉnh sửa lại từng câu rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
+      );
+      setShowGeminiImportBox(false);
+    } catch (err) {
+      setGeminiParseError(
+        err instanceof Error ? err.message : 'Không đọc được kết quả JSON từ Google Gemini.'
+      );
+    }
+  }
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-2 sm:p-4">
       <div className="bg-white rounded-2xl w-full max-w-7xl h-[92vh] flex flex-col overflow-hidden shadow-2xl border border-slate-200">
@@ -284,27 +420,111 @@ export function TeacherSubmissionReviewModal({
           <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
             {/* LEFT PANEL: Original Photos, OCR Text, Secret Rubric */}
             <div className="lg:col-span-6 border-r border-slate-200 flex flex-col overflow-hidden bg-slate-50/50">
-              <div className="px-4 py-2.5 border-b border-slate-200 bg-white flex items-center gap-1.5">
-                {(
-                  [
-                    ['images', `Bài làm gốc (${detail.images.length})`],
-                    ['ocr', 'Văn bản OCR'],
-                    ['rubric', 'Hướng dẫn chấm (Mật)'],
-                  ] as const
-                ).map(([key, label]) => (
+              <div className="px-4 py-2.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      ['images', `Bài làm gốc (${detail.images.length})`],
+                      ['ocr', 'Văn bản OCR'],
+                      ['rubric', 'Hướng dẫn chấm (Mật)'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setLeftTab(key)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                        leftTab === key
+                          ? 'bg-blue-700 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Method 2: Manual Google Gemini (Custom Gem) 1-Click Export Bar */}
+              <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <Sparkles className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                    <span>Phương án 2 · Chấm qua Google Gemini (1 lần chép)</span>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    {detail.status === 'confirmed'
+                      ? 'Bài đã chốt (ảnh tạm đã tự xóa)'
+                      : imageAttachmentCount > 0
+                        ? `Đề + Đáp án + ${imageAttachmentCount} ảnh bài làm`
+                        : 'Đề + Đáp án + Bài gõ sẵn'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
-                    key={key}
                     type="button"
-                    onClick={() => setLeftTab(key)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                      leftTab === key
-                        ? 'bg-blue-700 text-white'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    disabled={stitchingImage}
+                    onClick={() => void handleCopyAllAsSingleImage()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    {stitchingImage ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ImageIcon className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {stitchingImage
+                        ? 'Đang ghép trọn bộ...'
+                        : '1. Chép trọn bộ (1 ảnh: Đề + Đáp án + Bài)'}
+                    </span>
+                  </button>
+
+                  <a
+                    href={gemUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap"
+                  >
+                    <span>2. Mở Google Gemini</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+
+                  <button
+                    type="button"
+                    disabled={stitchingImage}
+                    onClick={() => void handleDownloadStitchedImage()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Tải ảnh ghép</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyTextOnlyFallback()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    {copiedPrompt ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 text-slate-500" />
+                    )}
+                    <span>{copiedPrompt ? 'Đã chép chữ' : 'Chép chữ riêng'}</span>
+                  </button>
+                </div>
+
+                {bridgeFeedback && (
+                  <p
+                    className={`text-xs leading-relaxed px-2.5 py-1.5 rounded-lg border ${
+                      bridgeFeedback.tone === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
                     }`}
                   >
-                    {label}
-                  </button>
-                ))}
+                    {bridgeFeedback.text}
+                  </p>
+                )}
               </div>
 
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
@@ -500,6 +720,66 @@ export function TeacherSubmissionReviewModal({
                   </div>
                 )}
 
+                {/* Method 2: Paste Google Gemini Result & Auto-Fill Scores */}
+                <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/70">
+                  <button
+                    type="button"
+                    onClick={() => setShowGeminiImportBox((prev) => !prev)}
+                    className="w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left bg-white hover:bg-slate-50 cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-blue-900">
+                      <ClipboardPaste className="w-4 h-4 text-blue-700 shrink-0" />
+                      <span>Nhận kết quả từ Google Gemini (tự điền điểm & nhận xét)</span>
+                    </span>
+                    <span className="text-xs font-semibold text-blue-700 shrink-0">
+                      {showGeminiImportBox ? 'Thu gọn' : 'Mở ô dán'}
+                    </span>
+                  </button>
+
+                  {showGeminiImportBox && (
+                    <div className="p-4 border-t border-slate-200 space-y-3">
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Dán câu trả lời từ Google Gemini (có chứa khối <code className="px-1 py-0.5 bg-slate-200/70 rounded text-[11px]">```json ... ```</code>) vào đây rồi bấm áp dụng. Sau khi điền, cô/thầy vẫn chỉnh sửa lại từng câu bình thường.
+                      </p>
+                      <textarea
+                        rows={5}
+                        value={geminiPasteText}
+                        onChange={(e) => {
+                          setGeminiPasteText(e.target.value);
+                          if (geminiParseError) setGeminiParseError(null);
+                        }}
+                        placeholder={'Dán toàn bộ kết quả chấm từ Google Gemini vào đây...'}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                      {geminiParseError && (
+                        <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                          {geminiParseError}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGeminiPasteText('');
+                            setGeminiParseError(null);
+                          }}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
+                        >
+                          Xóa trắng
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleApplyGeminiJson}
+                          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Áp dụng điểm & nhận xét</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {editableQuestions.map((q) => (
                   <div
                     key={q.questionId}
@@ -577,6 +857,43 @@ export function TeacherSubmissionReviewModal({
                     </div>
                   </div>
                 ))}
+
+                {/* Overall Summary Feedback Sent to Student */}
+                <div className="border border-slate-200 rounded-xl p-4 space-y-2.5 bg-white">
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Nhận xét chung gửi học sinh
+                  </h4>
+                  <div className="grid grid-cols-1 gap-2 text-xs">
+                    <textarea
+                      rows={2}
+                      value={summaryStrengths}
+                      onChange={(e) => setSummaryStrengths(e.target.value)}
+                      placeholder="Ưu điểm nổi bật của bài làm..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                    />
+                    <textarea
+                      rows={2}
+                      value={summaryMistakes}
+                      onChange={(e) => setSummaryMistakes(e.target.value)}
+                      placeholder="Lỗi cần khắc phục..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                    />
+                    <textarea
+                      rows={2}
+                      value={summarySuggestions}
+                      onChange={(e) => setSummarySuggestions(e.target.value)}
+                      placeholder="Định hướng ôn tập tiếp theo..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                    />
+                    <textarea
+                      rows={2}
+                      value={summaryEncouragement}
+                      onChange={(e) => setSummaryEncouragement(e.target.value)}
+                      placeholder="Lời động viên học sinh..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                    />
+                  </div>
+                </div>
 
                 {/* Teacher Private Note & Adjustment Reason */}
                 <div className="border border-slate-200 rounded-xl p-4 space-y-3 bg-slate-50/70">

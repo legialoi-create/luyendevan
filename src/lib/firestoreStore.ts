@@ -558,7 +558,12 @@ function mapPublicExamDoc(d: FirestoreExamDoc): PublicExam {
 
 function mapSubmissionDetail(
   d: FirestoreSubmissionDoc,
-  options?: { teacherPrivateNote?: string; rubricText?: string }
+  options?: {
+    teacherPrivateNote?: string;
+    rubricText?: string;
+    examFullText?: string;
+    hydratedImages?: SubmissionImageMeta[];
+  }
 ): SubmissionDetail {
   return {
     id: d.id,
@@ -573,7 +578,11 @@ function mapSubmissionDetail(
     submittedAt: d.submittedAt,
     durationUsedSec: Number(d.durationUsedSec) || 0,
     typedAnswers: sanitizeTypedAnswers(d.typedAnswers),
-    images: Array.isArray(d.images) ? d.images : [],
+    images: options?.hydratedImages
+      ? options.hydratedImages
+      : Array.isArray(d.images)
+        ? d.images
+        : [],
     ocrResult: d.ocrResult ?? null,
     aiResult: d.aiResult ?? null,
     teacherAdjustedResult: d.teacherAdjustedResult ?? null,
@@ -590,6 +599,7 @@ function mapSubmissionDetail(
     lastAiRetryAt: d.lastAiRetryAt ?? null,
     pendingImageCount: Number(d.pendingImageCount) || 0,
     rubricText: options?.rubricText,
+    examFullText: options?.examFullText,
   };
 }
 
@@ -897,7 +907,8 @@ export async function submitStudentExamFirestore(
       ? 'awaiting_confirmation'
       : 'needs_teacher_review';
 
-  // Only compress & temporarily store handwritten photos if AI was congested and queued for 60-min retry
+  // Compress & store compressed photos for ALL unconfirmed submissions so teachers can inspect
+  // or send them to Google Gemini (Method 2), and automatically delete them when confirmed.
   const pendingImagesToSave: Array<{
     id: string;
     questionId: SubmissionAttachmentScope;
@@ -907,7 +918,7 @@ export async function submitStudentExamFirestore(
     base64Data: string;
   }> = [];
 
-  if (isQueuedForRetry && uploadedFileBlobs.length > 0) {
+  if (uploadedFileBlobs.length > 0) {
     for (let idx = 0; idx < Math.min(20, uploadedFileBlobs.length); idx++) {
       const entry = uploadedFileBlobs[idx];
       const compressed = await compressImageBlobForPendingQueue(entry.blob);
@@ -973,7 +984,7 @@ export async function submitStudentExamFirestore(
     handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
   }
 
-  // Save temporary compressed photos sequentially when AI was congested
+  // Save temporary compressed photos sequentially until teacher confirms official scores
   if (pendingImagesToSave.length > 0) {
     for (const pImg of pendingImagesToSave) {
       try {
@@ -1806,12 +1817,16 @@ export async function getSubmissionDetailAdminFirestore(
 
   let teacherPrivateNote = '';
   let rubricText = '';
+  let examFullText = '';
   let history: GradeHistoryEntry[] = [];
+  let hydratedImages: SubmissionImageMeta[] = Array.isArray(subDoc.images) ? [...subDoc.images] : [];
 
   try {
-    const [noteSnap, rubricSnap, histSnap] = await Promise.all([
+    const [noteSnap, rubricSnap, examSnap, pendingImgSnap, histSnap] = await Promise.all([
       getDoc(doc(db, 'submissions', submissionId, 'private', 'teacher')),
       getDoc(doc(db, 'examRubrics', subDoc.examId)),
+      getDoc(doc(db, 'exams', subDoc.examId)),
+      getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))),
       getDocs(
         query(collection(db, 'gradeHistory'), where('submissionId', '==', submissionId), limit(50))
       ),
@@ -1823,6 +1838,49 @@ export async function getSubmissionDetailAdminFirestore(
     if (rubricSnap.exists()) {
       rubricText = String((rubricSnap.data() as FirestoreRubricDoc).rubricText || '');
     }
+    if (examSnap.exists()) {
+      examFullText = String((examSnap.data() as FirestoreExamDoc).fullText || '');
+    }
+
+    const pendingImgs = pendingImgSnap.docs
+      .map((d) => d.data() as PendingImageDoc)
+      .sort((a, b) => (a.pageOrder || 1) - (b.pageOrder || 1));
+
+    if (pendingImgs.length > 0) {
+      const usedPendingIds = new Set<string>();
+      hydratedImages = hydratedImages.map((img) => {
+        if (img.url) return img;
+        const match =
+          pendingImgs.find(
+            (p) =>
+              !usedPendingIds.has(p.id) &&
+              p.questionId === img.questionId &&
+              p.pageOrder === img.pageOrder
+          ) ||
+          pendingImgs.find((p) => !usedPendingIds.has(p.id) && p.questionId === img.questionId);
+        if (!match) return img;
+        usedPendingIds.add(match.id);
+        return {
+          ...img,
+          mimeType: match.mimeType || img.mimeType || 'image/jpeg',
+          url: `data:${match.mimeType || 'image/jpeg'};base64,${match.base64Data}`,
+        };
+      });
+
+      for (const orphan of pendingImgs) {
+        if (usedPendingIds.has(orphan.id)) continue;
+        hydratedImages.push({
+          id: orphan.id,
+          questionId: orphan.questionId,
+          pageOrder: orphan.pageOrder,
+          mimeType: orphan.mimeType || 'image/jpeg',
+          sizeBytes: Math.round((orphan.base64Data.length * 3) / 4),
+          originalName: orphan.originalName,
+          url: `data:${orphan.mimeType || 'image/jpeg'};base64,${orphan.base64Data}`,
+        });
+      }
+    }
+
     history = histSnap.docs
       .map((h) => {
         const d = h.data();
@@ -1844,7 +1902,12 @@ export async function getSubmissionDetailAdminFirestore(
   }
 
   return {
-    submission: mapSubmissionDetail(subDoc, { teacherPrivateNote, rubricText }),
+    submission: mapSubmissionDetail(subDoc, {
+      teacherPrivateNote,
+      rubricText,
+      examFullText,
+      hydratedImages,
+    }),
     history,
   };
 }
@@ -1922,7 +1985,10 @@ export async function confirmSubmissionAdminFirestore(
 
   const histId = `gh_${Date.now()}_${generateRandomHex(4)}`;
   const noteRef = doc(db, 'submissions', submissionId, 'private', 'teacher');
-  const noteSnap = await getDoc(noteRef);
+  const [noteSnap, pendingImgSnap] = await Promise.all([
+    getDoc(noteRef),
+    getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))),
+  ]);
 
   try {
     const batch = writeBatch(db);
@@ -1935,8 +2001,13 @@ export async function confirmSubmissionAdminFirestore(
       adjustmentReason: reason,
       aiRetryPending: false,
       nextAiRetryAt: null,
+      pendingImageCount: 0,
       updatedAt: serverTimestamp(),
     });
+
+    for (const pDoc of pendingImgSnap.docs) {
+      batch.delete(pDoc.ref);
+    }
 
     if (noteSnap.exists()) {
       batch.update(noteRef, {
@@ -1969,6 +2040,7 @@ export async function confirmSubmissionAdminFirestore(
 
   await writeAuditLog('teacher', actor, 'submission_confirmed', 'submission', submissionId, {
     officialTotal: officialScores.total,
+    clearedPendingImages: pendingImgSnap.docs.length,
   });
 
   return { ok: true };
@@ -2092,10 +2164,9 @@ export async function regradeSubmissionAdminFirestore(
     return { ok: false, outcome: 'congested', message: reasonMsg };
   }
 
-  // Graded successfully! Update submission & delete temporary pendingImages in one atomic batch.
+  // Graded successfully! Keep temporary pendingImages until teacher confirms official scores.
   try {
-    const batch = writeBatch(db);
-    batch.update(subRef, {
+    await updateDoc(subRef, {
       status: aiOutcome.status,
       progressStep: 5,
       progressMessage: clampStr(aiOutcome.progressMessage || 'Đã chấm lại bằng AI gemini-4-hydrogen.', 300),
@@ -2107,13 +2178,8 @@ export async function regradeSubmissionAdminFirestore(
       aiRetryCount: isAutoRetry ? Math.min(5, (Number(sub.aiRetryCount) || 0) + 1) : Number(sub.aiRetryCount) || 0,
       nextAiRetryAt: null,
       lastAiRetryAt: nowIso,
-      pendingImageCount: 0,
       updatedAt: serverTimestamp(),
     });
-    for (const pDoc of pendingImgSnap.docs) {
-      batch.delete(pDoc.ref);
-    }
-    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
   }
@@ -2126,7 +2192,6 @@ export async function regradeSubmissionAdminFirestore(
     submissionId,
     {
       aiTotal: aiOutcome.aiScores?.total ?? null,
-      clearedPendingImages: pendingImgSnap.docs.length,
     }
   );
 

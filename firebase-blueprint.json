@@ -556,7 +556,7 @@
     },
     "SubmissionPendingImage": {
       "title": "SubmissionPendingImage",
-      "description": "Temporary compressed student handwriting image kept only while a congested submission waits for AI retry; deleted automatically upon grading.",
+      "description": "Temporary compressed student handwriting image kept while a submission is unconfirmed (for AI retry or teacher review/Gemini export) and deleted automatically upon teacher score confirmation.",
       "type": "object",
       "properties": {
         "id": {
