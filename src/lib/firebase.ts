@@ -9,7 +9,11 @@ import {
 import { doc, getDoc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-export const BOOTSTRAPPED_ADMIN_EMAIL = 'legialoi@gmail.com';
+export const BOOTSTRAPPED_ADMIN_EMAILS = [
+  'legialoi@gmail.com',
+  'thuyloi1979@gmail.com',
+] as const;
+export const BOOTSTRAPPED_ADMIN_EMAIL = BOOTSTRAPPED_ADMIN_EMAILS.join(', ');
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -92,7 +96,8 @@ export async function signOutTeacher(): Promise<void> {
 
 export async function checkIsAuthorizedTeacher(user: User | null): Promise<boolean> {
   if (!user || !user.emailVerified) return false;
-  if (user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
+  const email = (user.email || '').toLowerCase();
+  if (BOOTSTRAPPED_ADMIN_EMAILS.some((allowed) => allowed.toLowerCase() === email)) {
     return true;
   }
   try {

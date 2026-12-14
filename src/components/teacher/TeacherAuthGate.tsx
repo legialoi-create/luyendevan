@@ -72,7 +72,7 @@ export function TeacherAuthGate({
               quyền quản trị đề thi, hướng dẫn chấm và sổ điểm.
             </p>
             <p className="text-xs text-slate-500 leading-relaxed">
-              Vui lòng đăng nhập đúng tài khoản quản trị giáo viên (
+              Vui lòng đăng nhập đúng tài khoản quản trị giáo viên được cấp quyền (
               <span className="font-semibold text-slate-700">{BOOTSTRAPPED_ADMIN_EMAIL}</span>).
             </p>
           </div>
