@@ -1368,7 +1368,33 @@ Trả về JSON đúng lược đồ yêu cầu.`;
   let finalOcrResult: OcrResult = baselineOcr;
   let lastValidationReason = '';
 
+  const TOTAL_BUDGET_MS = 42000;
+  const startedAt = Date.now();
+
+  const runWithDeadline = <T,>(promise: Promise<T>, timeoutMs: number): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error('GEMINI_TIMEOUT: AI gemini-4-hydrogen phản hồi quá thời gian cho phép.'));
+      }, Math.max(5000, timeoutMs));
+      promise.then(
+        (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+
   for (let attempt = 1; attempt <= 2; attempt++) {
+    const elapsedMs = Date.now() - startedAt;
+    const remainingBudgetMs = TOTAL_BUDGET_MS - elapsedMs;
+    if (attempt === 2 && remainingBudgetMs < 18000) {
+      break;
+    }
+
     const promptText =
       attempt === 1
         ? singlePassPrompt
@@ -1381,19 +1407,19 @@ Trả về JSON đúng lược đồ yêu cầu.`;
 
     let gradeRes;
     try {
-      gradeRes = await callWithRetry(
-        () =>
-          ai.models.generateContent({
-            model: GEMINI_MODEL,
-            contents: contentsPayload,
-            config: {
-              systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-              responseMimeType: 'application/json',
-              responseSchema: singlePassResponseSchema,
-            },
-          }),
-        2
+      const callTimeoutMs = Math.min(38000, Math.max(12000, remainingBudgetMs));
+      gradeRes = await runWithDeadline(
+        ai.models.generateContent({
+          model: GEMINI_MODEL,
+          contents: contentsPayload,
+          config: {
+            systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+            responseMimeType: 'application/json',
+            responseSchema: singlePassResponseSchema,
+          },
+        }),
+        callTimeoutMs
       );
     } catch (err) {
       const classified = classifyAiCongestionError(err);

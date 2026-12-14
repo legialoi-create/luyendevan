@@ -168,12 +168,27 @@ function sanitizeScoreSummary(raw: unknown): {
   };
 }
 
-async function rawServerJson<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+async function rawServerJson<T>(
+  url: string,
+  options: RequestInit & { timeoutMs?: number } = {}
+): Promise<T> {
+  const { timeoutMs, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
+  if (fetchOptions.body && !(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const response = await fetch(url, { ...options, headers });
+  const controller = timeoutMs && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...fetchOptions,
+      headers,
+      signal: controller ? controller.signal : fetchOptions.signal,
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   const contentType = response.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await response.json() : null;
   if (!response.ok) {
@@ -746,46 +761,58 @@ export async function submitStudentExamFirestore(
   // 2. Compress large mobile photos to stay well under Vercel's 4.5MB payload limit,
   //    then send to the stateless single-pass AI grading server.
   const aiForm = new FormData();
-  const uploadedFiles = formData.getAll('images');
+  const uploadedFiles = formData
+    .getAll('images')
+    .filter((f): f is File => typeof f !== 'string' && f instanceof Blob)
+    .slice(0, 20);
   const uploadedFileBlobs: Array<{ blob: Blob; name: string; scope: SubmissionAttachmentScope; pageOrder: number }> = [];
+  const nonImageBytes = uploadedFiles
+    .filter((f) => !(f.type || '').startsWith('image/'))
+    .reduce((sum, f) => sum + f.size, 0);
   const imageCountEstimate = Math.max(
     1,
-    uploadedFiles.filter((f) => f instanceof Blob && (f.type || '').startsWith('image/')).length
+    uploadedFiles.filter((f) => (f.type || '').startsWith('image/')).length
   );
-  // Keep combined multipart payload safely under 3.6 MB even with multiple phone photos
-  const perImageMaxBytes = Math.max(180 * 1024, Math.min(420 * 1024, Math.floor((3.4 * 1024 * 1024) / imageCountEstimate)));
+  // Keep combined multipart payload safely under Vercel's 4.5 MB limit even with many questions & photos
+  const remainingImageBudget = Math.max(800 * 1024, Math.floor(3.3 * 1024 * 1024 - nonImageBytes));
+  const perImageMaxBytes = Math.max(
+    130 * 1024,
+    Math.min(420 * 1024, Math.floor(remainingImageBudget / imageCountEstimate))
+  );
   let fileIndex = 0;
   for (const fileEntry of uploadedFiles) {
-    if (fileEntry instanceof Blob) {
-      const rawName =
-        'name' in fileEntry && typeof fileEntry.name === 'string' && fileEntry.name.trim()
-          ? fileEntry.name.trim()
-          : `bai_lam_${fileIndex + 1}.jpg`;
-      const meta = manifest[fileIndex] || {
-        questionId: 'full_submission' as SubmissionAttachmentScope,
-        pageOrder: fileIndex + 1,
-      };
-      const safeScope: SubmissionAttachmentScope = VALID_ATTACHMENT_SCOPES.has(meta.questionId)
-        ? meta.questionId
-        : 'full_submission';
-      const uploadBlob =
-        (fileEntry.type || '').startsWith('image/')
-          ? await compressImageBlobToJpeg(fileEntry, 1600, perImageMaxBytes)
-          : fileEntry;
-      const safeName =
-        uploadBlob.type === 'image/jpeg' && !/\.jpe?g$/i.test(rawName)
-          ? rawName.replace(/\.[^.]+$/, '') + '.jpg'
-          : rawName;
-      uploadedFileBlobs.push({
-        blob: uploadBlob,
-        name: safeName,
-        scope: safeScope,
-        pageOrder: Math.max(1, Math.min(30, Number(meta.pageOrder) || fileIndex + 1)),
-      });
-      aiForm.append('images', uploadBlob, safeName);
-      fileIndex++;
-    }
+    const rawName =
+      'name' in fileEntry && typeof fileEntry.name === 'string' && fileEntry.name.trim()
+        ? fileEntry.name.trim()
+        : `bai_lam_${fileIndex + 1}.jpg`;
+    const meta = manifest[fileIndex] || {
+      questionId: 'full_submission' as SubmissionAttachmentScope,
+      pageOrder: fileIndex + 1,
+    };
+    const safeScope: SubmissionAttachmentScope = VALID_ATTACHMENT_SCOPES.has(meta.questionId)
+      ? meta.questionId
+      : 'full_submission';
+    const uploadBlob =
+      (fileEntry.type || '').startsWith('image/')
+        ? await compressImageBlobToJpeg(fileEntry, 1500, perImageMaxBytes)
+        : fileEntry;
+    const safeName =
+      uploadBlob.type === 'image/jpeg' && !/\.jpe?g$/i.test(rawName)
+        ? rawName.replace(/\.[^.]+$/, '') + '.jpg'
+        : rawName;
+    uploadedFileBlobs.push({
+      blob: uploadBlob,
+      name: safeName,
+      scope: safeScope,
+      pageOrder: Math.max(1, Math.min(30, Number(meta.pageOrder) || fileIndex + 1)),
+    });
+    aiForm.append('images', uploadBlob, safeName);
+    fileIndex++;
   }
+  const safeManifest = uploadedFileBlobs.map((item) => ({
+    questionId: item.scope,
+    pageOrder: item.pageOrder,
+  }));
   aiForm.append(
     'payload',
     JSON.stringify({
@@ -799,7 +826,7 @@ export async function submitStudentExamFirestore(
       },
       encryptedRubric: examData.encryptedRubric || '',
       typedAnswers,
-      manifest,
+      manifest: safeManifest,
     })
   );
 
@@ -826,6 +853,7 @@ export async function submitStudentExamFirestore(
     aiOutcome = await rawServerJson<GradeServerResponse>('/api/ai/grade-submission', {
       method: 'POST',
       body: aiForm,
+      timeoutMs: 52000,
     });
   } catch (serverErr) {
     const rawMsg = serverErr instanceof Error ? serverErr.message : String(serverErr || '');
@@ -1991,6 +2019,7 @@ export async function regradeSubmissionAdminFirestore(
   try {
     aiOutcome = await rawServerJson<RegradeServerResponse>('/api/ai/regrade-submission', {
       method: 'POST',
+      timeoutMs: 52000,
       body: JSON.stringify({
         className: sub.className,
         studentName: sub.studentName,

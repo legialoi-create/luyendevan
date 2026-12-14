@@ -301,6 +301,13 @@ export function ExamWorkspace({
   const addPhotosToScope = useCallback(
     async (scope: SubmissionAttachmentScope, files: File[] | Blob[]) => {
       if (!files || files.length === 0) return;
+      const currentTotal = totalPhotosCount + totalDocsCount;
+      const remainingSlots = Math.max(0, 20 - currentTotal);
+      if (remainingSlots === 0) {
+        setAttachmentError('Mỗi bài nộp hỗ trợ tối đa 20 ảnh/tệp đính kèm. Em hãy gộp gọn hoặc xóa bớt ảnh thừa nhé.');
+        return;
+      }
+
       setAddingPhotos(true);
       setAttachmentError(null);
       setSubmitError(null);
@@ -308,7 +315,12 @@ export function ExamWorkspace({
       const prepared: Omit<DraftImageItem, 'pageOrder'>[] = [];
       const errors: string[] = [];
 
-      for (const f of files) {
+      const slicedFiles = Array.from(files).slice(0, remainingSlots);
+      if (files.length > remainingSlots) {
+        errors.push(`Đã giữ ${remainingSlots} ảnh đầu tiên để đảm bảo giới hạn tối đa 20 tệp/ảnh mỗi bài.`);
+      }
+
+      for (const f of slicedFiles) {
         const res = await validateAndPrepareImage(f);
         if (res.ok && res.item) {
           prepared.push(res.item);
@@ -348,40 +360,49 @@ export function ExamWorkspace({
       }
       setAddingPhotos(false);
     },
-    []
+    [totalPhotosCount, totalDocsCount]
   );
 
-  const addDocsToScope = useCallback((scope: SubmissionAttachmentScope, files: File[]) => {
-    if (!files || files.length === 0) return;
-    setAttachmentError(null);
-    setSubmitError(null);
-
-    const validDocs: DraftDocumentItem[] = [];
-    const errors: string[] = [];
-
-    for (const f of files) {
-      const res = validateDocumentFile(f);
-      if (res.ok && res.item) {
-        validDocs.push(res.item);
-      } else if (res.error) {
-        errors.push(res.error);
+  const addDocsToScope = useCallback(
+    (scope: SubmissionAttachmentScope, files: File[]) => {
+      if (!files || files.length === 0) return;
+      const currentTotal = totalPhotosCount + totalDocsCount;
+      const remainingSlots = Math.max(0, 20 - currentTotal);
+      if (remainingSlots === 0) {
+        setAttachmentError('Mỗi bài nộp hỗ trợ tối đa 20 ảnh/tệp đính kèm.');
+        return;
       }
-    }
+      setAttachmentError(null);
+      setSubmitError(null);
 
-    if (validDocs.length > 0) {
-      if (scope === 'full_submission') {
-        setFullPaperDocuments((prev) => [...prev, ...validDocs]);
-      } else {
-        setDocumentsByQuestion((prev) => ({
-          ...prev,
-          [scope]: [...(prev[scope] || []), ...validDocs],
-        }));
+      const validDocs: DraftDocumentItem[] = [];
+      const errors: string[] = [];
+
+      for (const f of files.slice(0, remainingSlots)) {
+        const res = validateDocumentFile(f);
+        if (res.ok && res.item) {
+          validDocs.push(res.item);
+        } else if (res.error) {
+          errors.push(res.error);
+        }
       }
-    }
-    if (errors.length > 0) {
-      setAttachmentError(errors[0]);
-    }
-  }, []);
+
+      if (validDocs.length > 0) {
+        if (scope === 'full_submission') {
+          setFullPaperDocuments((prev) => [...prev, ...validDocs]);
+        } else {
+          setDocumentsByQuestion((prev) => ({
+            ...prev,
+            [scope]: [...(prev[scope] || []), ...validDocs],
+          }));
+        }
+      }
+      if (errors.length > 0) {
+        setAttachmentError(errors[0]);
+      }
+    },
+    [totalPhotosCount, totalDocsCount]
+  );
 
   // Desktop Ctrl+V clipboard paste when submit sheet is open
   useEffect(() => {
