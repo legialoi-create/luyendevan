@@ -4,7 +4,6 @@ import express from 'express';
 import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import type {
   ExamQuestion,
   GradingResult,
@@ -17,8 +16,8 @@ import type {
   SubmissionImageMeta,
   SubmissionStatus,
   TeacherExam,
-} from './src/types.ts';
-import { QUESTION_DEFINITIONS } from './src/types.ts';
+} from './src/types.js';
+import { QUESTION_DEFINITIONS } from './src/types.js';
 import {
   type AuthenticatedTeacherRequest,
   changeTeacherPassword,
@@ -33,7 +32,7 @@ import {
   setupInitialTeacherPassword,
   TEACHER_USERNAME,
   verifyTeacherToken,
-} from './server/auth.ts';
+} from './server/auth.js';
 import {
   db,
   getConfig,
@@ -41,29 +40,30 @@ import {
   logAudit,
   resolveSafeUploadPath,
   setConfig,
-} from './server/db.ts';
+} from './server/db.js';
 import {
   buildSingleExamGradebookExcel,
   buildSummaryGradebookExcel,
   parseStudentExcel,
-} from './server/services/excelService.ts';
-import { processSubmissionPipeline } from './server/services/geminiGrading.ts';
+} from './server/services/excelService.js';
+import { processSubmissionPipeline } from './server/services/geminiGrading.js';
 import {
   buildTeacherAnalytics,
   getClassExamGradebook,
   getClassSummaryGradebook,
-} from './server/services/gradebookService.ts';
+} from './server/services/gradebookService.js';
 import {
   buildIntegrityReport,
   listClassesWithCounts,
   setImportWarnings,
-} from './server/services/integrityService.ts';
-import { parseExamsFromDocx } from './server/services/wordParser.ts';
+} from './server/services/integrityService.js';
+import { parseExamsFromDocx } from './server/services/wordParser.js';
 
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+const IS_VERCEL = Boolean(process.env.VERCEL);
 
 ensureTeacherBootstrap();
 
@@ -453,7 +453,7 @@ app.post(
       next();
     });
   },
-  (req, res) => {
+  async (req, res) => {
     const report = buildIntegrityReport();
     if (!report.isConfirmedActive) {
       res.status(403).json({ error: 'Hệ thống chưa được kích hoạt chính thức.' });
@@ -626,13 +626,18 @@ app.post(
         imageCount: savedFiles.length,
       });
 
-      // Kick off real Gemini Vision OCR & Grading pipeline asynchronously
-      void processSubmissionPipeline(submissionId);
+      // Kick off real Gemini Vision OCR & Grading pipeline
+      if (IS_VERCEL) {
+        // Vercel freezes serverless functions right after res.json(), so await grading before returning
+        await processSubmissionPipeline(submissionId).catch(() => {});
+      } else {
+        void processSubmissionPipeline(submissionId);
+      }
 
       res.status(201).json({
         submissionId,
         accessToken,
-        status: 'pending_ocr',
+        status: IS_VERCEL ? 'grading' : 'pending_ocr',
         progressStep: 1,
         progressMessage: 'BƯỚC 1: Đang đọc chữ viết tay.',
       });
@@ -1675,7 +1680,7 @@ app.get('/api/teacher/submissions/:id', requireTeacherAuth(), (req, res) => {
 app.post(
   '/api/teacher/submissions/:id/regrade',
   requireTeacherAuth(),
-  (req: AuthenticatedTeacherRequest, res) => {
+  async (req: AuthenticatedTeacherRequest, res) => {
     const sub = db
       .prepare('SELECT id FROM submissions WHERE id = ?')
       .get(req.params.id) as { id: string } | undefined;
@@ -1692,7 +1697,11 @@ app.post(
     ).run(sub.id);
 
     logAudit('teacher', req.teacher!.username, 'submission_regrade_triggered', 'submission', sub.id);
-    void processSubmissionPipeline(sub.id);
+    if (IS_VERCEL) {
+      await processSubmissionPipeline(sub.id).catch(() => {});
+    } else {
+      void processSubmissionPipeline(sub.id);
+    }
     res.json({ ok: true });
   }
 );
@@ -2055,6 +2064,7 @@ app.get('/api/teacher/backup', requireTeacherAuth(), (req: AuthenticatedTeacherR
 
 async function startServer() {
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -2073,7 +2083,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!IS_VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
+
+export default app;

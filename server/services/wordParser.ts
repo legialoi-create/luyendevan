@@ -1,7 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import mammoth from 'mammoth';
-import type { ExamQuestion, QuestionId } from '../../src/types.ts';
-import { QUESTION_DEFINITIONS } from '../../src/types.ts';
+import type { ExamQuestion, QuestionId } from '../../src/types.js';
+import { QUESTION_DEFINITIONS } from '../../src/types.js';
 
 const GEMINI_DOC_MODEL = 'gemini-4-hydrogen';
 

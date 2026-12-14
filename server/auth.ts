@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { db, logAudit } from './db.ts';
+import { db, logAudit } from './db.js';
 
 export const TEACHER_USERNAME = 'thuyloi1970';
 const MAX_FAILED_ATTEMPTS = 5;

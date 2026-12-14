@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import type { ClassName, GradebookRow, SummaryGradebookRow } from '../../src/types.ts';
+import type { ClassName, GradebookRow, SummaryGradebookRow } from '../../src/types.js';
 
 export interface ParsedStudentRow {
   orderIndex: number;

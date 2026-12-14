@@ -1,5 +1,5 @@
-import type { ClassInfo, IntegrityIssue, IntegrityReport } from '../../src/types.ts';
-import { db, getConfig, setConfig } from '../db.ts';
+import type { ClassInfo, IntegrityIssue, IntegrityReport } from '../../src/types.js';
+import { db, getConfig, setConfig } from '../db.js';
 
 export function listClassesWithCounts(): ClassInfo[] {
   const rows = db

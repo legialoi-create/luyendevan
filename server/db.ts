@@ -2,15 +2,29 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
+const IS_VERCEL = Boolean(process.env.VERCEL);
+export const DATA_DIR = IS_VERCEL
+  ? path.resolve('/tmp', 'nguvan-data')
+  : path.resolve(process.cwd(), 'data');
 export const UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads');
 const DB_PATH = path.resolve(DATA_DIR, 'nguvan7.db');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
+if (IS_VERCEL && !fs.existsSync(DB_PATH)) {
+  const bundledSeed = path.resolve(process.cwd(), 'data', 'nguvan7.db');
+  if (fs.existsSync(bundledSeed)) {
+    try {
+      fs.copyFileSync(bundledSeed, DB_PATH);
+    } catch {
+      // Ignore if bundled seed cannot be copied; tables will initialize fresh
+    }
+  }
+}
+
 export const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
+db.pragma(IS_VERCEL ? 'journal_mode = DELETE' : 'journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
 db.exec(`

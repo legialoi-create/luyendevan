@@ -11,9 +11,9 @@ import type {
   QuestionGrade,
   QuestionId,
   SubmissionAttachmentScope,
-} from '../../src/types.ts';
-import { QUESTION_DEFINITIONS } from '../../src/types.ts';
-import { db, logAudit, resolveSafeUploadPath } from '../db.ts';
+} from '../../src/types.js';
+import { QUESTION_DEFINITIONS } from '../../src/types.js';
+import { db, logAudit, resolveSafeUploadPath } from '../db.js';
 
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 

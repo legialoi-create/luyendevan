@@ -7,9 +7,9 @@ import type {
   QuestionId,
   SubmissionStatus,
   SummaryGradebookRow,
-} from '../../src/types.ts';
-import { QUESTION_DEFINITIONS } from '../../src/types.ts';
-import { db } from '../db.ts';
+} from '../../src/types.js';
+import { QUESTION_DEFINITIONS } from '../../src/types.js';
+import { db } from '../db.js';
 
 function toDisplayStatus(
   subStatus: SubmissionStatus | null,
