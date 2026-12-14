@@ -281,7 +281,7 @@ service cloud.firestore {
     // Collection: /settings/{settingId}
     // -------------------------------------------------------------------------
     match /settings/{settingId} {
-      allow get: if isValidId(settingId) && (settingId == 'public' || isAdmin());
+      allow get: if settingId == 'public' || isAdmin();
       allow list: if isAdmin();
       allow create: if isAdmin() && settingId == 'public' && isValidPublicSettings(incoming());
       allow update: if isAdmin()
@@ -313,7 +313,7 @@ service cloud.firestore {
     // Collection: /classes/{classId}
     // -------------------------------------------------------------------------
     match /classes/{classId} {
-      allow get: if isValidId(classId) && (existing().isPublic == true || isAdmin());
+      allow get: if existing().isPublic == true || isAdmin();
       allow list: if resource.data.isPublic == true || isAdmin();
       allow create: if isAdmin()
         && isValidClassCode(classId)
@@ -334,13 +334,12 @@ service cloud.firestore {
     // Collection: /students/{studentId}
     // -------------------------------------------------------------------------
     match /students/{studentId} {
-      allow get: if isValidId(studentId) && (existing().isPublic == true || isAdmin());
+      allow get: if existing().isPublic == true || isAdmin();
       allow list: if resource.data.isPublic == true || isAdmin();
       allow create: if isAdmin()
         && isValidId(studentId)
         && isValidStudent(incoming())
-        && incoming().createdAt == request.time
-        && existsAfter(/databases/$(database)/documents/classes/$(incoming().className));
+        && incoming().createdAt == request.time;
       allow update: if isAdmin()
         && isValidId(studentId)
         && isValidStudent(incoming())
@@ -356,7 +355,7 @@ service cloud.firestore {
     // Collection: /exams/{examId}
     // -------------------------------------------------------------------------
     match /exams/{examId} {
-      allow get: if isValidId(examId) && (existing().isPublished == true || isAdmin());
+      allow get: if existing().isPublished == true || isAdmin();
       allow list: if resource.data.isPublished == true || isAdmin();
       allow create: if isAdmin()
         && isValidId(examId)
@@ -384,8 +383,7 @@ service cloud.firestore {
       allow create: if isAdmin()
         && isValidId(examId)
         && isValidExamRubric(incoming(), examId)
-        && incoming().createdAt == request.time
-        && existsAfter(/databases/$(database)/documents/exams/$(examId));
+        && incoming().createdAt == request.time;
       allow update: if isAdmin()
         && isValidId(examId)
         && isValidExamRubric(incoming(), examId)
@@ -401,75 +399,22 @@ service cloud.firestore {
     // Collection: /submissions/{submissionId}
     // -------------------------------------------------------------------------
     match /submissions/{submissionId} {
-      // Student submissions are open for direct ID lookup and creation without auth or cross-collection lookup barriers;
-      // listing all submissions, updating/confirming official grades, and deleting remain teacher-only.
-      allow get: if isValidId(submissionId);
-      allow list: if isAdmin();
+      // Minimal friction for student submission & result lookup; teacher actions remain admin-gated.
+      allow get, create: if true;
+      allow list, update, delete: if isAdmin();
 
-      allow create: if isValidId(submissionId)
-        && incoming().id == submissionId
-        && incoming().keys().size() <= 40;
-
-      // Action-Based Teacher Updates Only (immutable identity fields + explicit terminal status guard with admin override)
-      allow update: if isAdmin()
-        && isValidId(submissionId)
-        && isValidSubmission(incoming(), submissionId)
-        && (existing().status != 'confirmed' || isAdmin())
-        && incoming().id == existing().id
-        && incoming().studentDocId == existing().studentDocId
-        && incoming().studentId == existing().studentId
-        && incoming().className == existing().className
-        && incoming().examId == existing().examId
-        && incoming().createdAt == existing().createdAt
-        && (
-          // Action 1: Confirm or Adjust Official Score
-          (incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'teacherAdjustedResult', 'officialScores',
-            'confirmedBy', 'confirmedAt', 'adjustmentReason', 'aiRetryPending', 'nextAiRetryAt', 'updatedAt'
-          ])) ||
-          // Action 2: Regrade with AI (Manual or 60-min Auto-Retry)
-          (incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'progressStep', 'progressMessage',
-            'ocrResult', 'aiResult', 'aiScores', 'errorMessage',
-            'aiRetryPending', 'aiRetryCount', 'nextAiRetryAt', 'lastAiRetryAt', 'pendingImageCount',
-            'updatedAt'
-          ]))
-        );
-
-      allow delete: if isAdmin() && isValidId(submissionId);
-
-      // Subcollection: /submissions/{submissionId}/private/{docId} (Master Gate + Teacher-Only)
+      // Subcollection: /submissions/{submissionId}/private/{docId} (Teacher-Only)
       match /private/{docId} {
-        allow get: if isValidId(submissionId) && isValidId(docId) && isAdmin()
-          && exists(/databases/$(database)/documents/submissions/$(submissionId));
-        allow list: if isAdmin()
-          && exists(/databases/$(database)/documents/submissions/$(submissionId));
-        allow create: if isAdmin()
-          && isValidId(submissionId)
-          && docId == 'teacher'
-          && isValidSubmissionPrivateNote(incoming())
-          && existsAfter(/databases/$(database)/documents/submissions/$(submissionId));
-        allow update: if isAdmin()
-          && isValidId(submissionId)
-          && docId == 'teacher'
-          && isValidSubmissionPrivateNote(incoming())
-          && exists(/databases/$(database)/documents/submissions/$(submissionId))
-          && incoming().diff(existing()).affectedKeys().hasOnly(['teacherPrivateNote', 'updatedAt']);
-        allow delete: if isAdmin() && isValidId(submissionId) && isValidId(docId);
+        allow get, list: if isAdmin();
+        allow create, update: if isAdmin() && isValidSubmissionPrivateNote(incoming());
+        allow delete: if isAdmin();
       }
 
       // Subcollection: /submissions/{submissionId}/pendingImages/{imageId}
-      // Temporary compressed handwriting photos stored only while queued for AI retry.
       match /pendingImages/{imageId} {
-        allow get: if isValidId(submissionId) && isValidId(imageId) && isAdmin()
-          && exists(/databases/$(database)/documents/submissions/$(submissionId));
-        allow list: if isAdmin()
-          && exists(/databases/$(database)/documents/submissions/$(submissionId));
-        allow create: if isValidId(submissionId)
-          && isValidId(imageId)
-          && incoming().keys().size() <= 15;
+        allow get, list, delete: if isAdmin();
+        allow create: if true;
         allow update: if false;
-        allow delete: if isAdmin() && isValidId(submissionId) && isValidId(imageId);
       }
     }
 
@@ -477,14 +422,10 @@ service cloud.firestore {
     // Collection: /gradeHistory/{entryId} (Teacher-Only Immutable Log)
     // -------------------------------------------------------------------------
     match /gradeHistory/{entryId} {
-      allow get: if isValidId(entryId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isAdmin()
-        && isValidId(entryId)
-        && isValidGradeHistory(incoming())
-        && existsAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId));
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidGradeHistory(incoming());
       allow update: if false;
-      allow delete: if isAdmin() && isValidId(entryId);
+      allow delete: if isAdmin();
     }
 
     // -------------------------------------------------------------------------

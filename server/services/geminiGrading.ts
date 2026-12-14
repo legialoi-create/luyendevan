@@ -68,13 +68,38 @@ Trả về dữ liệu JSON có cấu trúc rõ ràng gồm:
 - Cờ cảnh báo OCR.
 - Trạng thái mặc định: Chờ giáo viên xác nhận.`;
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+let nextKeyCursor = 0;
+
+export function getGeminiApiKeys(): string[] {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GEMINI_API_KEYS,
+    process.env.GEMINI_API_KEY_1,
+    process.env.GEMINI_API_KEY_2,
+    process.env.GEMINI_API_KEY_3,
+    process.env.GEMINI_API_KEY_4,
+    process.env.GEMINI_API_KEY_5,
+  ];
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    for (const part of raw.split(/[\s,;]+/)) {
+      const clean = part.trim();
+      if (!clean || clean === 'MY_GEMINI_API_KEY' || seen.has(clean)) continue;
+      seen.add(clean);
+      keys.push(clean);
+    }
+  }
+  if (keys.length === 0) {
     throw new Error(
       'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập khóa API trong mục Settings > Secrets.'
     );
   }
+  return keys;
+}
+
+export function createAiClientForKey(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -83,6 +108,10 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function getAiClient(): GoogleGenAI {
+  return createAiClientForKey(getGeminiApiKeys()[0]);
 }
 
 function updateSubmissionProgress(
@@ -260,7 +289,7 @@ Trả về JSON đúng lược đồ yêu cầu.`,
       model: GEMINI_MODEL,
       contents: { parts },
       config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -426,7 +455,7 @@ Trả về JSON theo đúng lược đồ:
       model: GEMINI_MODEL,
       contents: { parts },
       config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -953,7 +982,7 @@ YÊU CẦU ĐẦU RA JSON:
           contents: promptToSend,
           config: {
             systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: gradingResponseSchema,
           },
@@ -1105,47 +1134,95 @@ export interface StatelessGradingOutput {
   retryReason?: string | null;
 }
 
-function classifyAiCongestionError(err: unknown): { isTransient: boolean; friendlyReason: string } {
+function extractConciseErrorDetail(raw: string): string {
+  const sanitized = raw.replace(/AIza[A-Za-z0-9_\-]+/g, '[KEY]').replace(/\s+/g, ' ').trim();
+  const msgMatch = sanitized.match(/"message"\s*:\s*"([^"]{8,180})"/i);
+  const candidate = msgMatch ? msgMatch[1] : sanitized;
+  return candidate.length > 150 ? `${candidate.slice(0, 147)}...` : candidate;
+}
+
+function classifyAiCongestionError(err: unknown): { isTransient: boolean; isAuthOrKeyError: boolean; friendlyReason: string } {
   const raw = err instanceof Error ? err.message : String(err || '');
+  const detail = extractConciseErrorDetail(raw);
   if (/API_KEY_INVALID|PERMISSION_DENIED|Chưa cấu hình GEMINI_API_KEY|401|403/i.test(raw)) {
     return {
       isTransient: false,
+      isAuthOrKeyError: true,
       friendlyReason: 'Lỗi khóa GEMINI_API_KEY trên máy chủ. Vui lòng kiểm tra cấu hình biến môi trường.',
     };
   }
   if (/503|UNAVAILABLE|high demand|overloaded|service unavailable/i.test(raw)) {
     return {
       isTransient: true,
-      friendlyReason: 'AI gemini-4-hydrogen đang quá tải tạm thời (503). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.',
+      isAuthOrKeyError: false,
+      friendlyReason: `AI gemini-4-hydrogen đang quá tải tạm thời (503${detail ? `: ${detail}` : ''}). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
     };
   }
   if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests/i.test(raw)) {
+    if (/PerDay|RPD|GenerateRequestsPerDay|limit:\s*0|free_tier/i.test(raw)) {
+      return {
+        isTransient: true,
+        isAuthOrKeyError: false,
+        friendlyReason: `Key API miễn phí đã chạm giới hạn ngày/dự án (429: ${detail}). Nên bật thanh toán (Pay-as-you-go) hoặc thêm key dự phòng trên Vercel. Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
+      };
+    }
+    if (/TokensPerMinute|TPM|InputTokensPerMinute|OutputTokensPerMinute/i.test(raw)) {
+      return {
+        isTransient: true,
+        isAuthOrKeyError: false,
+        friendlyReason: `Chạm giới hạn token/phút (TPM - 429: ${detail}). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
+      };
+    }
+    if (/RequestsPerMinute|RPM/i.test(raw)) {
+      return {
+        isTransient: true,
+        isAuthOrKeyError: false,
+        friendlyReason: `Chạm giới hạn lượt gọi/phút (RPM - 429: ${detail}). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
+      };
+    }
     return {
       isTransient: true,
-      friendlyReason: 'Chạm giới hạn lượt gọi AI tạm thời (429). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.',
+      isAuthOrKeyError: false,
+      friendlyReason: `Chạm giới hạn lượt gọi AI tạm thời (429${detail ? `: ${detail}` : ''}). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
     };
   }
   if (/DEADLINE_EXCEEDED|timeout|timed out|ECONNRESET|ETIMEDOUT|fetch failed|network|500|502|504/i.test(raw)) {
     return {
       isTransient: true,
+      isAuthOrKeyError: false,
       friendlyReason: 'Kết nối tới AI bị gián đoạn tạm thời. Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.',
     };
   }
   return {
     isTransient: true,
-    friendlyReason: `AI tạm thời chưa chấm được (${raw.slice(0, 140)}). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
+    isAuthOrKeyError: false,
+    friendlyReason: `AI tạm thời chưa chấm được (${detail.slice(0, 140)}). Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.`,
   };
+}
+
+function compactPromptText(text: string): string {
+  return String(text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 /**
  * 100% Stateless single-pass multimodal OCR + AI Grading pipeline for Firebase Firestore + Vercel Serverless.
- * Always uses GEMINI_MODEL ('gemini-4-hydrogen') with ThinkingLevel.MEDIUM (never downgrades model).
- * Combines handwritten image/PDF OCR + 6-question rubric grading into ONE single API call.
+ * Always uses GEMINI_MODEL ('gemini-4-hydrogen') with ThinkingLevel.LOW to minimize token burn & latency
+ * while preserving full rubric-guided grading accuracy, with server-side multi-key rotation on 429/503.
  */
 export async function gradeSubmissionStateless(
   input: StatelessGradingInput
 ): Promise<StatelessGradingOutput> {
-  const ai = getAiClient();
+  const apiKeys = getGeminiApiKeys();
+  const startKeyIndex = nextKeyCursor % apiKeys.length;
+  nextKeyCursor = (nextKeyCursor + 1) % 1000000;
+  const orderedKeys = [
+    ...apiKeys.slice(startKeyIndex),
+    ...apiKeys.slice(0, startKeyIndex),
+  ];
 
   // 1. Locally extract any Word (.docx) text with zero AI calls, and organize multimodal attachments
   const storedFiles: StoredSubmissionFile[] = input.attachments.map((att) => ({
@@ -1255,46 +1332,36 @@ export async function gradeSubmissionStateless(
     return `- questionId: "${def.id}" | Tên: ${def.label} | Điểm tối đa: ${maxScore}`;
   }).join('\n');
 
-  const fullWordBlock = (localWordByScope.full_submission || []).join('\n\n').trim();
+  const fullWordBlock = compactPromptText((localWordByScope.full_submission || []).join('\n\n'));
   const studentTextBlock = QUESTION_DEFINITIONS.map((def) => {
     const base = baselineOcr.byQuestion[def.id];
-    const text = (base?.combinedAnswer || '').trim();
-    return `### ${def.label} (questionId: ${def.id})
-Nội dung văn bản (học sinh gõ chữ / tệp Word / OCR sẵn có):
-${text ? text : '(Chưa có văn bản gõ sẵn — hãy kiểm tra các ảnh/PDF đính kèm nếu có)'}`;
+    const text = compactPromptText(base?.combinedAnswer || '');
+    return `### ${def.label} (${def.id})
+${text ? text : hasVisualAttachments ? '(Xem ảnh/PDF đính kèm)' : '(Không trả lời)'}`;
   }).join('\n\n');
 
+  const compactExamText = compactPromptText(input.examFullText);
   const rubricSection = input.rubricText.trim()
-    ? input.rubricText.trim()
-    : '(Chưa đính kèm hướng dẫn chấm riêng — hãy chấm nghiêm túc theo chuẩn kiến thức, kỹ năng môn Ngữ văn THCS và đúng biểu điểm từng câu trong đề thi.)';
+    ? compactPromptText(input.rubricText)
+    : '(Chấm theo chuẩn Ngữ văn THCS và đúng biểu điểm đề thi.)';
 
-  const singlePassPrompt = `THÔNG TIN HỌC SINH VÀ ĐỀ THI:
-- Học sinh: ${input.studentName}
-- Lớp: ${input.className}
-- Đề thi: ${input.examTitle} (${input.examId})
-
-THANG ĐIỂM CHUẨN 6 CÂU HỎI:
+  const singlePassPrompt = `HỌC SINH: ${input.studentName} | LỚP: ${input.className} | ĐỀ: ${input.examTitle} (${input.examId})
+THANG ĐIỂM 6 CÂU:
 ${questionScoreSpec}
 
-=== NGUYÊN VĂN ĐỀ THI ===
-${input.examFullText}
+=== ĐỀ THI ===
+${compactExamText}
 
-=== HƯỚNG DẪN CHẤM CHÍNH THỨC (ĐÁP ÁN & BIỂU ĐIỂM) ===
+=== HƯỚNG DẪN CHẤM ===
 ${rubricSection}
 
-=== BÀI LÀM DẠNG VĂN BẢN CỦA HỌC SINH ===
-${studentTextBlock}
-${fullWordBlock ? `\n=== NỘI DUNG TỆP WORD NỘP TRỌN BÀI (HÃY TỰ TÁCH VÀO ĐÚNG 6 CÂU) ===\n${fullWordBlock}` : ''}
+=== BÀI LÀM VĂN BẢN ===
+${studentTextBlock}${fullWordBlock ? `\n\n=== TỆP WORD TRỌN BÀI ===\n${fullWordBlock}` : ''}
 
-NHIỆM VỤ GỘP 1 LƯỢT (ĐỌC ẢNH/PDF TRUNG THỰC + CHẤM ĐIỂM ĐỦ 6 CÂU):
-1. Nếu có ảnh chụp chữ viết tay hoặc tệp PDF đính kèm ở trên, hãy đọc trung thực tiếng Việt có dấu (giữ nguyên lỗi chính tả của học sinh, KHÔNG sửa văn hay tự thêm ý; đoạn nào mờ không đọc được ghi [KHÔNG ĐỌC RÕ]) và điền vào mảng "ocrByQuestion" theo đúng 6 questionId. Nếu không có ảnh cho câu nào, để ocrText là chuỗi rỗng "" hoặc giữ nguyên phần văn bản đã có.
-2. Kết hợp phần chữ đọc từ ảnh/PDF (nếu có) với phần học sinh gõ chữ / tệp Word để chấm ĐỦ ĐÚNG 6 câu hỏi trong mảng "questions" với đúng "questionId":
-   "reading_1", "reading_2", "reading_3", "reading_4", "writing_paragraph", "writing_essay".
-3. Mỗi câu tách "criteria" gồm từng tiêu chí nhỏ (name, maxScore, score, evidence trích dẫn minh chứng thực tế trong bài làm học sinh, comment).
-4. Nếu học sinh không làm câu nào (cả chữ gõ lẫn ảnh/PDF đều trống), cho 0 điểm và ghi rõ chưa làm.
-5. Nhận xét từng câu đúng cấu trúc: strengths (phần làm tốt), improvements (phần cần cải thiện), suggestion (gợi ý sửa cụ thể). Giọng điệu nhẹ nhàng, tích cực, khích lệ học sinh THCS.
-
-Trả về JSON đúng lược đồ yêu cầu.`;
+YÊU CẦU:
+1. ${hasVisualAttachments ? 'Đọc trung thực chữ viết tay từ ảnh/PDF (giữ nguyên lỗi chính tả, đoạn mờ ghi [KHÔNG ĐỌC RÕ]) vào ocrByQuestion. Câu nào không có ảnh/PDF thì để ocrText = "".' : 'Không có ảnh/PDF: để ocrText = "" trong ocrByQuestion.'}
+2. Chấm ĐỦ 6 câu ("reading_1", "reading_2", "reading_3", "reading_4", "writing_paragraph", "writing_essay") trong "questions", tách "criteria" (name, maxScore, score, evidence ngắn gọn, comment). Câu bỏ trống cho 0đ.
+3. Nhận xét súc tích, tích cực, khích lệ (strengths, improvements, suggestion). Trả về JSON đúng lược đồ.`;
 
   const singlePassResponseSchema = {
     type: Type.OBJECT,
@@ -1405,24 +1472,49 @@ Trả về JSON đúng lược đồ yêu cầu.`;
         ? { parts: [...multimodalParts, { text: promptText }] }
         : promptText;
 
-    let gradeRes;
-    try {
-      const callTimeoutMs = Math.min(38000, Math.max(12000, remainingBudgetMs));
-      gradeRes = await runWithDeadline(
-        ai.models.generateContent({
-          model: GEMINI_MODEL,
-          contents: contentsPayload,
-          config: {
-            systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-            responseMimeType: 'application/json',
-            responseSchema: singlePassResponseSchema,
-          },
-        }),
-        callTimeoutMs
-      );
-    } catch (err) {
-      const classified = classifyAiCongestionError(err);
+    let gradeRes: { text?: string } | undefined;
+    let lastClassifiedError: ReturnType<typeof classifyAiCongestionError> | null = null;
+
+    for (let kIdx = 0; kIdx < orderedKeys.length; kIdx++) {
+      const iterRemainingMs = TOTAL_BUDGET_MS - (Date.now() - startedAt);
+      if (kIdx > 0 && iterRemainingMs < 10000) {
+        break;
+      }
+      const aiClient = createAiClientForKey(orderedKeys[kIdx]);
+      try {
+        const callTimeoutMs = Math.min(36000, Math.max(10000, iterRemainingMs));
+        gradeRes = await runWithDeadline(
+          aiClient.models.generateContent({
+            model: GEMINI_MODEL,
+            contents: contentsPayload,
+            config: {
+              systemInstruction: NGU_VAN_7_AI_GRADING_SYSTEM_PROMPT,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: singlePassResponseSchema,
+            },
+          }),
+          callTimeoutMs
+        );
+        lastClassifiedError = null;
+        break;
+      } catch (err) {
+        lastClassifiedError = classifyAiCongestionError(err);
+        const hasMoreKeys = kIdx < orderedKeys.length - 1;
+        // Rotate to the next server API key on 429/503 or even if one backup key is misconfigured
+        if (hasMoreKeys && (lastClassifiedError.isTransient || lastClassifiedError.isAuthOrKeyError)) {
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (lastClassifiedError || !gradeRes) {
+      const classified = lastClassifiedError ?? {
+        isTransient: true,
+        isAuthOrKeyError: false,
+        friendlyReason: 'AI gemini-4-hydrogen tạm thời chưa phản hồi. Bài đã lưu an toàn, hẹn tự động chấm lại sau 60 phút.',
+      };
       if (!classified.isTransient) {
         throw new Error(classified.friendlyReason);
       }

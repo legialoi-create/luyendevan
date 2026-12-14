@@ -1,7 +1,8 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { ThinkingLevel, Type } from '@google/genai';
 import mammoth from 'mammoth';
 import type { ExamQuestion, QuestionId } from '../../src/types.js';
 import { QUESTION_DEFINITIONS } from '../../src/types.js';
+import { createAiClientForKey, getGeminiApiKeys } from './geminiGrading.js';
 
 const GEMINI_DOC_MODEL = 'gemini-4-hydrogen';
 
@@ -240,19 +241,12 @@ async function analyzeDocxWithGemini(
   lines: string[],
   fallbackDeclaredCount: number | null
 ): Promise<WordParseResult | null> {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  let apiKeys: string[];
+  try {
+    apiKeys = getGeminiApiKeys();
+  } catch {
     return null;
   }
-
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
 
   const numberedDoc = lines.map((line, idx) => `L${idx + 1}: ${line}`).join('\n');
 
@@ -274,59 +268,77 @@ QUY TẮC NGHIÊM NGẶT:
 === NỘI DUNG TỆP WORD ĐÃ ĐÁNH SỐ DÒNG (TỔNG ${lines.length} DÒNG) ===
 ${numberedDoc}`;
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_DOC_MODEL,
-    contents: prompt,
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          declaredExamCountInTitle: {
-            type: Type.INTEGER,
-            description: 'Số lượng đề ghi trên tiêu đề tài liệu (0 nếu không nêu rõ).',
-          },
-          summary: {
-            type: Type.STRING,
-            description: 'Tóm tắt ngắn gọn bằng tiếng Việt về cấu trúc tài liệu và kết quả tách.',
-          },
-          warnings: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-          exams: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                examNumber: { type: Type.INTEGER },
-                title: { type: Type.STRING },
-                examStartLine: { type: Type.INTEGER },
-                examEndLine: { type: Type.INTEGER },
-                rubricStartLine: { type: Type.INTEGER },
-                rubricEndLine: { type: Type.INTEGER },
-                warnings: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
+  let response: { text?: string } | undefined;
+  let lastDocErr: unknown;
+  for (const key of apiKeys) {
+    const ai = createAiClientForKey(key);
+    try {
+      response = await ai.models.generateContent({
+        model: GEMINI_DOC_MODEL,
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              declaredExamCountInTitle: {
+                type: Type.INTEGER,
+                description: 'Số lượng đề ghi trên tiêu đề tài liệu (0 nếu không nêu rõ).',
+              },
+              summary: {
+                type: Type.STRING,
+                description: 'Tóm tắt ngắn gọn bằng tiếng Việt về cấu trúc tài liệu và kết quả tách.',
+              },
+              warnings: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              exams: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    examNumber: { type: Type.INTEGER },
+                    title: { type: Type.STRING },
+                    examStartLine: { type: Type.INTEGER },
+                    examEndLine: { type: Type.INTEGER },
+                    rubricStartLine: { type: Type.INTEGER },
+                    rubricEndLine: { type: Type.INTEGER },
+                    warnings: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                  },
+                  required: [
+                    'examNumber',
+                    'title',
+                    'examStartLine',
+                    'examEndLine',
+                    'rubricStartLine',
+                    'rubricEndLine',
+                    'warnings',
+                  ],
                 },
               },
-              required: [
-                'examNumber',
-                'title',
-                'examStartLine',
-                'examEndLine',
-                'rubricStartLine',
-                'rubricEndLine',
-                'warnings',
-              ],
             },
+            required: ['declaredExamCountInTitle', 'summary', 'warnings', 'exams'],
           },
         },
-        required: ['declaredExamCountInTitle', 'summary', 'warnings', 'exams'],
-      },
-    },
-  });
+      });
+      lastDocErr = undefined;
+      break;
+    } catch (err) {
+      lastDocErr = err;
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (!/429|503|RESOURCE_EXHAUSTED|UNAVAILABLE|quota|rate.?limit/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  if (lastDocErr || !response) {
+    throw lastDocErr instanceof Error ? lastDocErr : new Error('Không thể gọi AI tách đề từ tệp Word.');
+  }
 
   const parsed = JSON.parse((response.text || '{}').trim()) as AiDocSplitResponse;
   if (!Array.isArray(parsed.exams) || parsed.exams.length === 0) {

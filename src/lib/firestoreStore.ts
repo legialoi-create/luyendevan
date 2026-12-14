@@ -363,11 +363,11 @@ const VALID_ATTACHMENT_SCOPES = new Set<SubmissionAttachmentScope>([
 
 async function compressImageBlobToJpeg(
   blob: Blob,
-  maxDim = 1600,
-  maxBytes = 420 * 1024
+  maxDim = 1152,
+  maxBytes = 260 * 1024
 ): Promise<Blob> {
   if (!blob.type || !blob.type.startsWith('image/')) return blob;
-  if (blob.size <= maxBytes) return blob;
+  if (blob.size <= Math.min(maxBytes, 90 * 1024)) return blob;
   if (typeof document === 'undefined' || typeof URL === 'undefined') return blob;
 
   const objectUrl = URL.createObjectURL(blob);
@@ -773,11 +773,11 @@ export async function submitStudentExamFirestore(
     1,
     uploadedFiles.filter((f) => (f.type || '').startsWith('image/')).length
   );
-  // Keep combined multipart payload safely under Vercel's 4.5 MB limit even with many questions & photos
-  const remainingImageBudget = Math.max(800 * 1024, Math.floor(3.3 * 1024 * 1024 - nonImageBytes));
+  // Keep combined multipart payload compact (lower visual tokens + faster mobile upload)
+  const remainingImageBudget = Math.max(700 * 1024, Math.floor(2.2 * 1024 * 1024 - nonImageBytes));
   const perImageMaxBytes = Math.max(
-    130 * 1024,
-    Math.min(420 * 1024, Math.floor(remainingImageBudget / imageCountEstimate))
+    95 * 1024,
+    Math.min(260 * 1024, Math.floor(remainingImageBudget / imageCountEstimate))
   );
   let fileIndex = 0;
   for (const fileEntry of uploadedFiles) {
@@ -794,7 +794,7 @@ export async function submitStudentExamFirestore(
       : 'full_submission';
     const uploadBlob =
       (fileEntry.type || '').startsWith('image/')
-        ? await compressImageBlobToJpeg(fileEntry, 1500, perImageMaxBytes)
+        ? await compressImageBlobToJpeg(fileEntry, 1152, perImageMaxBytes)
         : fileEntry;
     const safeName =
       uploadBlob.type === 'image/jpeg' && !/\.jpe?g$/i.test(rawName)

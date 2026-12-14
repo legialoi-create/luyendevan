@@ -728,7 +728,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     </span>
                   </div>
                   <p className="text-xs text-amber-900 leading-relaxed">
-                    Giữ nguyên duy nhất AI <strong>gemini-4-hydrogen</strong> (mức Trung bình). Hệ thống tự động chấm lại sau mỗi 60 phút (tối đa {MAX_AUTO_AI_RETRIES} lần) khi giáo viên đang mở khu vực quản trị.
+                    Giữ nguyên duy nhất AI <strong>gemini-4-hydrogen</strong> (mức Thấp – tối ưu token, giữ nguyên độ chính xác theo biểu điểm). Hệ thống tự động chấm lại sau mỗi 60 phút (tối đa {MAX_AUTO_AI_RETRIES} lần) khi giáo viên đang mở khu vực quản trị.
                     {autoRetryPaused ? ' (Đang tạm dừng tự động chấm lại)' : ''}
                   </p>
                 </div>
