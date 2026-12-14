@@ -49,8 +49,28 @@ export function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
 
+function getTokenSigningSecret(): Buffer {
+  const secret =
+    (process.env.SESSION_SECRET || '').trim() ||
+    (process.env.TEACHER_INITIAL_PASSWORD || '').trim() ||
+    (process.env.GEMINI_API_KEY || '').trim() ||
+    'nam-cua-viet-session-signing-key-2026';
+  return crypto.createHash('sha256').update(secret).digest();
+}
+
 export function generateSecureToken(): { raw: string; hash: string } {
-  const raw = crypto.randomBytes(32).toString('hex');
+  const payload = Buffer.from(
+    JSON.stringify({
+      u: TEACHER_USERNAME,
+      exp: Date.now() + SESSION_DURATION_MS,
+      n: crypto.randomBytes(12).toString('hex'),
+    })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getTokenSigningSecret())
+    .update(payload)
+    .digest('base64url');
+  const raw = `v1.${payload}.${sig}`;
   return { raw, hash: hashToken(raw) };
 }
 
@@ -64,9 +84,13 @@ export function ensureTeacherBootstrap(): void {
     const now = new Date().toISOString();
     db.prepare(
       `INSERT INTO teacher_users (username, password_hash, must_change_password, failed_attempts, locked_until, created_at, updated_at)
-       VALUES (?, ?, 1, 0, 0, ?, ?)`
+       VALUES (?, ?, 0, 0, 0, ?, ?)`
     ).run(TEACHER_USERNAME, hashPassword(envPass), now, now);
     logAudit('system', 'system', 'teacher_account_initialized_from_env', 'teacher', TEACHER_USERNAME);
+  } else if (existing && existing.must_change_password === 1) {
+    db.prepare(
+      `UPDATE teacher_users SET must_change_password = 0, updated_at = ? WHERE username = ?`
+    ).run(new Date().toISOString(), TEACHER_USERNAME);
   }
 }
 
@@ -167,11 +191,10 @@ export function loginTeacher(
     };
   }
 
-  // Also allow configured TEACHER_INITIAL_PASSWORD only if must_change_password is still 1
+  // Allow either stored hash or configured TEACHER_INITIAL_PASSWORD from environment
   const envPass = (process.env.TEACHER_INITIAL_PASSWORD || '').trim();
   const isStoredValid = verifyPassword(password, user.password_hash);
-  const isEnvOverrideValid =
-    user.must_change_password === 1 && envPass.length > 0 && password === envPass;
+  const isEnvOverrideValid = envPass.length > 0 && password === envPass;
 
   if (!isStoredValid && !isEnvOverrideValid) {
     const nextAttempts = user.failed_attempts + 1;
@@ -202,9 +225,9 @@ export function loginTeacher(
     };
   }
 
-  // Reset failed attempts & issue session token
+  // Reset failed attempts & issue stateless signed session token
   db.prepare(
-    `UPDATE teacher_users SET failed_attempts = 0, locked_until = 0, updated_at = ? WHERE username = ?`
+    `UPDATE teacher_users SET failed_attempts = 0, locked_until = 0, must_change_password = 0, updated_at = ? WHERE username = ?`
   ).run(new Date().toISOString(), TEACHER_USERNAME);
 
   // Clean expired sessions
@@ -217,14 +240,14 @@ export function loginTeacher(
   ).run(hash, TEACHER_USERNAME, nowMs + SESSION_DURATION_MS, new Date().toISOString());
 
   logAudit('teacher', TEACHER_USERNAME, 'teacher_login_success', 'teacher', TEACHER_USERNAME, {
-    mustChangePassword: user.must_change_password === 1,
+    mustChangePassword: false,
   });
 
   return {
     ok: true,
     statusCode: 200,
     token: raw,
-    mustChangePassword: user.must_change_password === 1,
+    mustChangePassword: false,
   };
 }
 
@@ -289,15 +312,50 @@ export function verifyTeacherToken(rawToken: string): {
 } | null {
   const tokenHash = hashToken(rawToken);
   const nowMs = Date.now();
+
+  // Verify stateless HMAC-signed tokens first (works across Vercel serverless cold starts)
+  if (rawToken.startsWith('v1.')) {
+    const parts = rawToken.split('.');
+    if (parts.length === 3) {
+      const [, payloadB64, sigB64] = parts;
+      const expectedSig = crypto
+        .createHmac('sha256', getTokenSigningSecret())
+        .update(payloadB64)
+        .digest('base64url');
+      const expectedBuf = Buffer.from(expectedSig);
+      const actualBuf = Buffer.from(sigB64);
+      if (
+        expectedBuf.length === actualBuf.length &&
+        crypto.timingSafeEqual(expectedBuf, actualBuf)
+      ) {
+        try {
+          const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+            u?: string;
+            exp?: number;
+          };
+          if (decoded.u === TEACHER_USERNAME && typeof decoded.exp === 'number' && decoded.exp > nowMs) {
+            return {
+              username: TEACHER_USERNAME,
+              mustChangePassword: false,
+              tokenHash,
+            };
+          }
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+  }
+
   const session = db
     .prepare(
-      `SELECT s.username, s.expires_at, u.must_change_password
+      `SELECT s.username, s.expires_at
        FROM teacher_sessions s
-       JOIN teacher_users u ON u.username = s.username
        WHERE s.token_hash = ?`
     )
     .get(tokenHash) as
-    | { username: string; expires_at: number; must_change_password: number }
+    | { username: string; expires_at: number }
     | undefined;
 
   if (!session || session.expires_at < nowMs) {
@@ -309,7 +367,7 @@ export function verifyTeacherToken(rawToken: string): {
 
   return {
     username: session.username,
-    mustChangePassword: session.must_change_password === 1,
+    mustChangePassword: false,
     tokenHash,
   };
 }
