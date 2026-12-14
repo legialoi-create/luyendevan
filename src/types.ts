@@ -261,6 +261,11 @@ export interface SubmissionDetail {
   confirmedAt: string | null;
   adjustmentReason: string | null;
   errorMessage: string | null;
+  aiRetryPending?: boolean;
+  aiRetryCount?: number;
+  nextAiRetryAt?: string | null;
+  lastAiRetryAt?: string | null;
+  pendingImageCount?: number;
   rubricText?: string;
 }
 

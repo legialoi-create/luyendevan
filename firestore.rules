@@ -190,7 +190,9 @@ service cloud.firestore {
           'submittedAt', 'durationUsedSec', 'typedAnswers', 'images',
           'ocrResult', 'aiResult', 'teacherAdjustedResult',
           'aiScores', 'officialScores', 'confirmedBy', 'confirmedAt',
-          'adjustmentReason', 'errorMessage', 'createdAt', 'updatedAt'
+          'adjustmentReason', 'errorMessage',
+          'aiRetryPending', 'aiRetryCount', 'nextAiRetryAt', 'lastAiRetryAt', 'pendingImageCount',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.id) && data.id == submissionId && data.id.size() >= 20 && data.id.size() <= 64
         && isValidId(data.studentDocId) && data.studentDocId.size() <= 64
@@ -217,6 +219,11 @@ service cloud.firestore {
         && (!('confirmedAt' in data) || isOptString(data.confirmedAt, 64))
         && (!('adjustmentReason' in data) || isOptString(data.adjustmentReason, 1000))
         && (!('errorMessage' in data) || isOptString(data.errorMessage, 1000))
+        && (!('aiRetryPending' in data) || data.aiRetryPending is bool)
+        && (!('aiRetryCount' in data) || (data.aiRetryCount is int && data.aiRetryCount >= 0 && data.aiRetryCount <= 5))
+        && (!('nextAiRetryAt' in data) || isOptString(data.nextAiRetryAt, 64))
+        && (!('lastAiRetryAt' in data) || isOptString(data.lastAiRetryAt, 64))
+        && (!('pendingImageCount' in data) || (data.pendingImageCount is int && data.pendingImageCount >= 0 && data.pendingImageCount <= 20))
         && data.createdAt is timestamp
         && data.updatedAt == request.time;
     }
@@ -226,6 +233,18 @@ service cloud.firestore {
         && data.keys().hasOnly(['teacherPrivateNote', 'updatedAt'])
         && data.teacherPrivateNote is string && data.teacherPrivateNote.size() <= 4000
         && data.updatedAt == request.time;
+    }
+
+    function isValidPendingImage(data, imageId) {
+      return data.keys().hasAll(['id', 'questionId', 'pageOrder', 'mimeType', 'originalName', 'base64Data', 'createdAt'])
+        && data.keys().hasOnly(['id', 'questionId', 'pageOrder', 'mimeType', 'originalName', 'base64Data', 'createdAt'])
+        && isValidId(data.id) && data.id == imageId && data.id.size() <= 64
+        && data.questionId is string && data.questionId in ['reading_1', 'reading_2', 'reading_3', 'reading_4', 'writing_paragraph', 'writing_essay', 'full_submission']
+        && data.pageOrder is int && data.pageOrder >= 1 && data.pageOrder <= 30
+        && data.mimeType is string && data.mimeType in ['image/jpeg', 'image/png', 'image/webp']
+        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 180
+        && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 650000
+        && data.createdAt == request.time;
     }
 
     function isValidGradeHistory(data) {
@@ -400,6 +419,8 @@ service cloud.firestore {
             && (!('confirmedAt' in incoming()) || incoming().confirmedAt == null)
             && (!('teacherAdjustedResult' in incoming()) || incoming().teacherAdjustedResult == null)
             && (!('adjustmentReason' in incoming()) || incoming().adjustmentReason == null)
+            && (!('aiRetryCount' in incoming()) || incoming().aiRetryCount == 0)
+            && (!('lastAiRetryAt' in incoming()) || incoming().lastAiRetryAt == null)
             && exists(/databases/$(database)/documents/settings/public)
             && get(/databases/$(database)/documents/settings/public).data.isActive == true
             && exists(/databases/$(database)/documents/classes/$(incoming().className))
@@ -426,12 +447,14 @@ service cloud.firestore {
           // Action 1: Confirm or Adjust Official Score
           (incoming().diff(existing()).affectedKeys().hasOnly([
             'status', 'teacherAdjustedResult', 'officialScores',
-            'confirmedBy', 'confirmedAt', 'adjustmentReason', 'updatedAt'
+            'confirmedBy', 'confirmedAt', 'adjustmentReason', 'aiRetryPending', 'nextAiRetryAt', 'updatedAt'
           ])) ||
-          // Action 2: Regrade with AI
+          // Action 2: Regrade with AI (Manual or 60-min Auto-Retry)
           (incoming().diff(existing()).affectedKeys().hasOnly([
             'status', 'progressStep', 'progressMessage',
-            'aiResult', 'aiScores', 'errorMessage', 'updatedAt'
+            'ocrResult', 'aiResult', 'aiScores', 'errorMessage',
+            'aiRetryPending', 'aiRetryCount', 'nextAiRetryAt', 'lastAiRetryAt', 'pendingImageCount',
+            'updatedAt'
           ]))
         );
 
@@ -455,6 +478,25 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/submissions/$(submissionId))
           && incoming().diff(existing()).affectedKeys().hasOnly(['teacherPrivateNote', 'updatedAt']);
         allow delete: if isAdmin() && isValidId(submissionId) && isValidId(docId);
+      }
+
+      // Subcollection: /submissions/{submissionId}/pendingImages/{imageId}
+      // Temporary compressed handwriting photos stored only while queued for AI retry.
+      match /pendingImages/{imageId} {
+        allow get: if isValidId(submissionId) && isValidId(imageId) && isAdmin()
+          && exists(/databases/$(database)/documents/submissions/$(submissionId));
+        allow list: if isAdmin()
+          && exists(/databases/$(database)/documents/submissions/$(submissionId));
+        allow create: if isValidId(submissionId)
+          && isValidId(imageId)
+          && isValidPendingImage(incoming(), imageId)
+          && existsAfter(/databases/$(database)/documents/submissions/$(submissionId))
+          && (
+            isAdmin() ||
+            getAfter(/databases/$(database)/documents/submissions/$(submissionId)).data.aiRetryPending == true
+          );
+        allow update: if false;
+        allow delete: if isAdmin() && isValidId(submissionId) && isValidId(imageId);
       }
     }
 

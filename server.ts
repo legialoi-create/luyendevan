@@ -2256,7 +2256,29 @@ app.post('/api/ai/regrade-submission', async (req, res) => {
       encryptedRubric?: string;
       typedAnswers: Partial<Record<QuestionId, string>>;
       ocrResult?: OcrResult | null;
+      pendingImages?: Array<{
+        id: string;
+        questionId: SubmissionAttachmentScope;
+        pageOrder: number;
+        mimeType: string;
+        originalName: string;
+        base64Data: string;
+      }>;
     };
+
+    const pendingAttachments = Array.isArray(body.pendingImages)
+      ? body.pendingImages
+          .filter((img) => img && typeof img.base64Data === 'string' && img.base64Data.length > 0)
+          .slice(0, 20)
+          .map((img, idx) => ({
+            id: img.id || `pending_${idx + 1}`,
+            questionId: img.questionId || ('full_submission' as SubmissionAttachmentScope),
+            originalName: img.originalName || `trang_${idx + 1}.jpg`,
+            mimeType: img.mimeType || 'image/jpeg',
+            pageOrder: Number(img.pageOrder) || idx + 1,
+            buffer: Buffer.from(img.base64Data, 'base64'),
+          }))
+      : [];
 
     const rubricText = (body.rubricText || '').trim() || decryptRubric(body.encryptedRubric || '');
     const result = await gradeSubmissionStateless({
@@ -2268,8 +2290,8 @@ app.post('/api/ai/regrade-submission', async (req, res) => {
       examQuestions: body.exam.questions,
       rubricText,
       typedAnswers: body.typedAnswers || {},
-      attachments: [],
-      existingOcrResult: body.ocrResult || null,
+      attachments: pendingAttachments,
+      existingOcrResult: pendingAttachments.length > 0 ? null : body.ocrResult || null,
     });
 
     res.json(result);

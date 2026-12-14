@@ -478,6 +478,28 @@
           "maxLength": 1000,
           "description": "Optional error message if grading failed."
         },
+        "aiRetryPending": {
+          "type": "boolean",
+          "description": "True when the submission is queued for automatic AI retry after congestion."
+        },
+        "aiRetryCount": {
+          "type": "integer",
+          "description": "Number of automatic AI retry attempts performed (0-5)."
+        },
+        "nextAiRetryAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of the next scheduled automatic AI retry (+60 minutes)."
+        },
+        "lastAiRetryAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of the most recent AI retry attempt."
+        },
+        "pendingImageCount": {
+          "type": "integer",
+          "description": "Count of temporary compressed photos waiting in pendingImages for AI grading (0-20)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -530,6 +552,68 @@
       "required": [
         "teacherPrivateNote",
         "updatedAt"
+      ]
+    },
+    "SubmissionPendingImage": {
+      "title": "SubmissionPendingImage",
+      "description": "Temporary compressed student handwriting image kept only while a congested submission waits for AI retry; deleted automatically upon grading.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique image document ID."
+        },
+        "questionId": {
+          "type": "string",
+          "enum": [
+            "reading_1",
+            "reading_2",
+            "reading_3",
+            "reading_4",
+            "writing_paragraph",
+            "writing_essay",
+            "full_submission"
+          ],
+          "description": "Target question or whole-paper scope."
+        },
+        "pageOrder": {
+          "type": "integer",
+          "description": "1-based page ordering."
+        },
+        "mimeType": {
+          "type": "string",
+          "enum": ["image/jpeg", "image/png", "image/webp"],
+          "description": "Image MIME type."
+        },
+        "originalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180,
+          "description": "Original filename."
+        },
+        "base64Data": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 650000,
+          "description": "Compressed base64 image payload strictly bounded below Firestore 1MB limit."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        }
+      },
+      "required": [
+        "id",
+        "questionId",
+        "pageOrder",
+        "mimeType",
+        "originalName",
+        "base64Data",
+        "createdAt"
       ]
     },
     "GradeHistoryEntry": {
@@ -679,6 +763,10 @@
     "/submissions/{submissionId}/private/{docId}": {
       "schema": { "$ref": "#/entities/SubmissionPrivateNote" },
       "description": "Teacher-only private notes for a submission."
+    },
+    "/submissions/{submissionId}/pendingImages/{imageId}": {
+      "schema": { "$ref": "#/entities/SubmissionPendingImage" },
+      "description": "Temporary compressed photos for congested submissions pending AI retry; teacher-read/delete only."
     },
     "/gradeHistory/{entryId}": {
       "schema": { "$ref": "#/entities/GradeHistoryEntry" },

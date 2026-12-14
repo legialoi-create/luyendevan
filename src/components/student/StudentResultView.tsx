@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  Clock,
   Eye,
   FileText,
   Loader2,
   MessageSquareText,
+  RefreshCw,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -208,7 +210,32 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
         </div>
 
         {/* Status notice */}
-        {!isConfirmed ? (
+        {submission.aiRetryPending && !isConfirmed ? (
+          <div className="p-4 sm:p-5 rounded-xl bg-blue-50 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-sm text-blue-950">
+            <div className="flex items-start gap-3">
+              <Clock className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-bold">
+                  Bài làm của em đã được lưu an toàn vào hệ thống!
+                </p>
+                <p className="text-xs sm:text-sm text-blue-900 leading-relaxed">
+                  Hiện AI chấm bài đang tạm bận do có nhiều bạn nộp cùng lúc. Hệ thống sẽ tự động
+                  chấm lại bài của em sau khoảng 1 giờ
+                  {submission.nextAiRetryAt ? ` (dự kiến lúc ${formatVnDateTime(submission.nextAiRetryAt)})` : ''}.
+                  Em <strong>không cần nộp lại</strong> và có thể mở lại mục <em>Kết quả của em</em> để xem điểm sau.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-blue-300 text-blue-800 text-xs font-bold hover:bg-blue-100 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Kiểm tra kết quả
+            </button>
+          </div>
+        ) : !isConfirmed ? (
           <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3 text-sm text-amber-950">
             <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
             <div className="space-y-1">

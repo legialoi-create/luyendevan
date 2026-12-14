@@ -167,13 +167,31 @@ export function TeacherSubmissionReviewModal({
   async function handleRegrade() {
     setRegrading(true);
     setError(null);
+    setSaveMessage(null);
     try {
-      await apiJson(
+      const res = await apiJson<{
+        ok?: boolean;
+        outcome?: 'graded' | 'congested';
+        message?: string;
+        aiTotal?: number | null;
+      }>(
         `/api/teacher/submissions/${encodeURIComponent(submissionId)}/regrade`,
         { method: 'POST' },
         token
       );
-      setSaveMessage('Đã kích hoạt AI đọc lại ảnh và chấm lại bài. Vui lòng đợi khoảng 30 giây rồi tải lại.');
+      if (res.outcome === 'congested') {
+        setError(
+          res.message ||
+            'AI gemini-4-hydrogen vẫn đang nghẽn tạm thời. Bài vẫn được giữ trong danh sách chờ tự chấm lại sau 60 phút.'
+        );
+      } else {
+        setSaveMessage(
+          res.aiTotal !== null && res.aiTotal !== undefined
+            ? `Đã chấm lại xong bằng AI gemini-4-hydrogen (tổng điểm AI đề xuất: ${formatVnScore(res.aiTotal)}).`
+            : 'Đã chấm lại xong bằng AI gemini-4-hydrogen.'
+        );
+      }
+      await loadDetail();
       onUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Lỗi yêu cầu AI chấm lại.');
