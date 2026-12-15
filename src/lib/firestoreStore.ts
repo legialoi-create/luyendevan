@@ -131,13 +131,17 @@ function sanitizeTypedAnswers(raw: unknown): Record<QuestionId, string> {
 function sanitizeQuestions(raw: unknown): ExamQuestion[] {
   const arr = Array.isArray(raw) ? (raw as ExamQuestion[]) : [];
   if (arr.length > 0) {
-    return arr.slice(0, 10).map((q, idx) => ({
-      id: q.id || QUESTION_DEFINITIONS[idx]?.id || 'reading_1',
-      section: q.section === 'writing' ? 'writing' : 'reading',
-      label: clampStr(q.label || QUESTION_DEFINITIONS[idx]?.label || `Câu ${idx + 1}`, 200),
-      promptText: clampStr(q.promptText || '', 8000),
-      maxScore: Number(q.maxScore) || QUESTION_DEFINITIONS[idx]?.defaultMaxScore || 1,
-    }));
+    return arr.slice(0, 10).map((q, idx) => {
+      const id = q.id || QUESTION_DEFINITIONS[idx]?.id || 'reading_1';
+      const canonicalDef = QUESTION_DEFINITIONS.find((d) => d.id === id) || QUESTION_DEFINITIONS[idx];
+      return {
+        id,
+        section: q.section === 'writing' ? 'writing' : 'reading',
+        label: clampStr(q.label || canonicalDef?.label || `Câu ${idx + 1}`, 200),
+        promptText: clampStr(q.promptText || '', 8000),
+        maxScore: canonicalDef?.defaultMaxScore ?? (Number(q.maxScore) || 1),
+      };
+    });
   }
   return QUESTION_DEFINITIONS.map((def) => ({
     id: def.id,

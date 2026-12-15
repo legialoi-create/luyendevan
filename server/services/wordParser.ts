@@ -182,37 +182,14 @@ function extractQuestionsFromExamText(examText: string): {
 
   const questions: ExamQuestion[] = QUESTION_DEFINITIONS.map((def) => {
     const promptText = promptById[def.id];
-    const maxScore =
-      def.id === 'writing_paragraph'
-        ? 2.0
-        : def.id === 'writing_essay'
-          ? 4.0
-          : parseScoreFromText(promptText, def.defaultMaxScore);
     return {
       id: def.id,
       section: def.section,
       label: def.label,
       promptText,
-      maxScore,
+      maxScore: def.defaultMaxScore,
     };
   });
-
-  const readingSum = questions
-    .filter((q) => q.section === 'reading')
-    .reduce((acc, q) => acc + q.maxScore, 0);
-  if (Math.abs(readingSum - 4.0) > 0.01) {
-    const explicitCount = [1, 2, 3, 4].filter((n) =>
-      /\(\s*\d+(?:[.,]\d+)?\s*(?:điểm|đ)\s*\)/i.test(readingQuestions[n] || '')
-    ).length;
-    if (explicitCount < 4) {
-      questions.forEach((q) => {
-        if (q.section === 'reading') {
-          const def = QUESTION_DEFINITIONS.find((d) => d.id === q.id)!;
-          q.maxScore = def.defaultMaxScore;
-        }
-      });
-    }
-  }
 
   return { readingPassage, questions };
 }

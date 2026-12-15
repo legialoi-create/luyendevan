@@ -17,10 +17,10 @@ NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
 1. Đọc kỹ phần Thông tin học sinh, Đề bài, Hướng dẫn chấm (Biểu điểm), Phần chữ học sinh gõ sẵn (nếu có) và toàn bộ các trang ảnh bài viết tay từ trên xuống dưới.
 2. Đọc chữ viết tay trung thực. Chỗ nào chữ mờ, gạch xóa, mất nét hoặc không đọc chắc chắn thì ghi rõ [KHÔNG ĐỌC RÕ], tuyệt đối KHÔNG suy diễn hay tự viết thêm ý học sinh không viết.
 3. Chấm điểm công bằng, chuẩn xác theo đúng 6 câu của đề Ngữ văn THCS (thang 10,0):
-   - reading_1 (Đọc hiểu Câu 1): tối đa 0.5 điểm
+   - reading_1 (Đọc hiểu Câu 1): tối đa 1.0 điểm
    - reading_2 (Đọc hiểu Câu 2): tối đa 1.0 điểm
    - reading_3 (Đọc hiểu Câu 3): tối đa 1.0 điểm
-   - reading_4 (Đọc hiểu Câu 4): tối đa 1.5 điểm
+   - reading_4 (Đọc hiểu Câu 4): tối đa 1.0 điểm
    - writing_paragraph (Viết đoạn văn ~150 chữ): tối đa 2.0 điểm
    - writing_essay (Viết bài văn ~500 chữ): tối đa 4.0 điểm
 4. Tổng điểm làm tròn đến 0.25 gần nhất (ví dụ: 6.15 -> 6.25; 6.375 -> 6.5; 7.1 -> 7.0).
@@ -48,10 +48,10 @@ NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
     {
       "questionId": "reading_1",
       "label": "Câu 1",
-      "maxScore": 0.5,
+      "maxScore": 1.0,
       "score": 0.0,
       "criteria": [
-        { "name": "Nội dung theo đáp án", "maxScore": 0.5, "score": 0.0, "evidence": "", "comment": "" }
+        { "name": "Nội dung theo đáp án", "maxScore": 1.0, "score": 0.0, "evidence": "", "comment": "" }
       ],
       "strengths": "",
       "improvements": "",
@@ -80,7 +80,7 @@ NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
     {
       "questionId": "reading_4",
       "label": "Câu 4",
-      "maxScore": 1.5,
+      "maxScore": 1.0,
       "score": 0.0,
       "criteria": [],
       "strengths": "",

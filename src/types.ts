@@ -35,7 +35,7 @@ export const QUESTION_DEFINITIONS: QuestionMeta[] = [
     sectionLabel: 'PHẦN I. ĐỌC HIỂU (4,0 điểm)',
     label: 'Câu 1',
     shortLabel: 'ĐH Câu 1',
-    defaultMaxScore: 0.5,
+    defaultMaxScore: 1.0,
   },
   {
     id: 'reading_2',
@@ -59,7 +59,7 @@ export const QUESTION_DEFINITIONS: QuestionMeta[] = [
     sectionLabel: 'PHẦN I. ĐỌC HIỂU (4,0 điểm)',
     label: 'Câu 4',
     shortLabel: 'ĐH Câu 4',
-    defaultMaxScore: 1.5,
+    defaultMaxScore: 1.0,
   },
   {
     id: 'writing_paragraph',

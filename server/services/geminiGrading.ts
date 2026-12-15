@@ -554,13 +554,7 @@ export function verifyAndNormalizeGradingResult(
 
   const verifiedQuestions: QuestionGrade[] = [];
   for (const def of QUESTION_DEFINITIONS) {
-    const examQ = params.examQuestions.find((q) => q.id === def.id);
-    const maxScore =
-      def.id === 'writing_paragraph'
-        ? 2.0
-        : def.id === 'writing_essay'
-          ? 4.0
-          : examQ?.maxScore ?? def.defaultMaxScore;
+    const maxScore = def.defaultMaxScore;
 
     const rawQ = qMap.get(def.id);
     if (!rawQ) {
@@ -859,13 +853,7 @@ export async function processSubmissionPipeline(submissionId: string): Promise<v
     updateSubmissionProgress(submissionId, 'grading', 3, 'BƯỚC 3: AI đang chấm bài.');
 
     const questionScoreSpec = QUESTION_DEFINITIONS.map((def) => {
-      const q = examQuestions.find((x) => x.id === def.id);
-      const maxScore =
-        def.id === 'writing_paragraph'
-          ? 2.0
-          : def.id === 'writing_essay'
-            ? 4.0
-            : q?.maxScore ?? def.defaultMaxScore;
+      const maxScore = def.defaultMaxScore;
       return `- questionId: "${def.id}" | Tên: ${def.label} | Điểm tối đa: ${maxScore}`;
     }).join('\n');
 
@@ -1322,13 +1310,7 @@ export async function gradeSubmissionStateless(
 
   // Build unified single-pass prompt (OCR + 6-question grading in ONE call)
   const questionScoreSpec = QUESTION_DEFINITIONS.map((def) => {
-    const q = input.examQuestions.find((x) => x.id === def.id);
-    const maxScore =
-      def.id === 'writing_paragraph'
-        ? 2.0
-        : def.id === 'writing_essay'
-          ? 4.0
-          : q?.maxScore ?? def.defaultMaxScore;
+    const maxScore = def.defaultMaxScore;
     return `- questionId: "${def.id}" | Tên: ${def.label} | Điểm tối đa: ${maxScore}`;
   }).join('\n');
 
