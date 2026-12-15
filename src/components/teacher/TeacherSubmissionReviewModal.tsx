@@ -207,20 +207,27 @@ export function TeacherSubmissionReviewModal({
         setGeminiParseError(null);
         try {
           const parsed = parseGeminiManualResultJson(raw);
+          const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
+          const hasAiAlert = /ai|nghi vấn|vi phạm/i.test(`${warningsText} ${parsed.summary.mistakes}`);
           setEditableQuestions(parsed.questions);
           setSummaryStrengths(parsed.summary.strengths);
-          setSummaryMistakes(parsed.summary.mistakes);
+          setSummaryMistakes(
+            parsed.summary.mistakes ||
+              (warningsText ? `Cảnh báo kiểm tra ảnh: ${warningsText}` : '')
+          );
           setSummarySuggestions(parsed.summary.studySuggestions);
           setSummaryEncouragement(parsed.summary.encouragement);
           setAdjustmentReason((prev) =>
             prev.trim() ? prev : `Chấm tự động bằng Skill ${skillCommand} trên Google Gemini`
           );
           setSaveMessage(
-            `Đã tự động lấy điểm từ ${skillCommand} trên Google Gemini (Tổng: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}). Cô/thầy rà lại rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
+            `Đã tự động lấy điểm từ ${skillCommand} trên Google Gemini (Tổng: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}).${warningsText ? ` Cảnh báo: ${warningsText}` : ''} Cô/thầy rà lại rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
           );
           setBridgeFeedback({
-            tone: 'success',
-            text: `Đã nhận điểm tự động từ ${skillCommand} (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) và điền sẵn theo đúng biểu điểm của đề.`,
+            tone: hasAiAlert || warningsText ? 'warning' : 'success',
+            text: warningsText
+              ? `Đã nhận điểm (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) kèm cảnh báo từ ${skillCommand}: ${warningsText}`
+              : `Đã nhận điểm tự động từ ${skillCommand} (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) và điền sẵn theo đúng biểu điểm của đề.`,
           });
           setShowGeminiImportBox(false);
         } catch (err) {
@@ -554,17 +561,28 @@ export function TeacherSubmissionReviewModal({
     setSaveMessage(null);
     try {
       const parsed = parseGeminiManualResultJson(geminiPasteText);
+      const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
+      const hasAiAlert = /ai|nghi vấn|vi phạm/i.test(`${warningsText} ${parsed.summary.mistakes}`);
       setEditableQuestions(parsed.questions);
       setSummaryStrengths(parsed.summary.strengths);
-      setSummaryMistakes(parsed.summary.mistakes);
+      setSummaryMistakes(
+        parsed.summary.mistakes ||
+          (warningsText ? `Cảnh báo kiểm tra ảnh: ${warningsText}` : '')
+      );
       setSummarySuggestions(parsed.summary.studySuggestions);
       setSummaryEncouragement(parsed.summary.encouragement);
       if (!adjustmentReason.trim()) {
         setAdjustmentReason('Chấm qua Google Gemini (Phương án 2)');
       }
       setSaveMessage(
-        `Đã tự động điền điểm từ Google Gemini (Tổng sau làm tròn 0,25: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}). Cô/thầy có thể chỉnh sửa lại từng câu rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
+        `Đã tự động điền điểm từ Google Gemini (Tổng sau làm tròn 0,25: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}).${warningsText ? ` Cảnh báo: ${warningsText}` : ''} Cô/thầy có thể chỉnh sửa lại từng câu rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
       );
+      if (hasAiAlert || warningsText) {
+        setBridgeFeedback({
+          tone: 'warning',
+          text: `Cảnh báo từ Gemini: ${warningsText || parsed.summary.mistakes}`,
+        });
+      }
       setShowGeminiImportBox(false);
     } catch (err) {
       setGeminiParseError(

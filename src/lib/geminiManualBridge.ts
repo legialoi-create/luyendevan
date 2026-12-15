@@ -30,14 +30,23 @@ NGUYÊN TẮC CỐT LÕI (KHÔNG ÁP DỤNG CỨNG 1 THANG ĐIỂM):
    - Ví dụ: Có đề Đọc hiểu 4,0đ (1,0 - 1,0 - 1,0 - 1,0) + Viết đoạn 2,0đ + Viết bài 4,0đ; nhưng cũng có đề Đọc hiểu 3,0đ (0,5 - 0,5 - 1,0 - 1,0) hoặc Viết bài 5,0đ hoặc phân điểm khác hoàn toàn. LUÔN lấy đúng thang điểm & mức điểm từng câu của ĐÚNG ĐỀ TRONG ẢNH, tuyệt đối không áp đặt cứng thang điểm của đề khác.
    - Nếu đề trong ảnh không có phần Viết đoạn (hoặc gộp khác), ghi đúng \`maxScore: 0\` cho mã câu không xuất hiện trong đề đó.
    - Chỉ khi cả Đề bài lẫn Hướng dẫn chấm đều không ghi điểm từng câu thì mới chia tỷ lệ hợp lý theo tổng điểm của đề (thường 10,0).
-3. Đọc chữ viết tay trung thực:
+3. Kiểm tra dấu hiệu sử dụng AI trong ảnh bài làm (ĐỐI VỚI ẢNH CHỮ ĐÁNH MÁY / CHỤP MÀN HÌNH):
+   - Trước khi chấm ảnh ở Mục 4, kiểm tra xem ảnh bài làm là **chữ viết tay trên giấy** hay **chữ đánh máy / văn bản vi tính / ảnh chụp màn hình** (chụp màn hình điện thoại, máy tính, tệp Word, trang web, ứng dụng chat AI...).
+   - **Trường hợp 1 — Có dấu hiệu AI RÕ RỆT trong ảnh chữ đánh máy:**
+     * Ví dụ: chụp lộ giao diện chatbot AI (ChatGPT, Gemini, Claude, Copilot...), có khung chat/nút copy, ký tự định dạng markdown thô (\`**...**\`, \`###\`), lời chào/lời mở đầu đặc trưng của AI ("Dưới đây là...", "Chắc chắn rồi...", "Là một mô hình ngôn ngữ..."), hoặc bài văn đánh máy sáo rỗng rập khuôn hoàn toàn kiểu AI vượt xa lứa tuổi THCS.
+     * **Xử lý:** **KHÔNG CHẤM ĐIỂM NỘI DUNG — CHO 0 ĐIỂM TOÀN BÀI** (\`score: 0\` ở tất cả các câu, \`scores.reading = 0\`, \`scores.paragraph = 0\`, \`scores.essay = 0\`, \`scores.rawTotal = 0\`, \`scores.total = 0\`).
+     * Ghi rõ vào \`ocr.warnings\`, đặt \`ocr.needsTeacherImageCheck: true\`, và ghi nổi bật vào \`summary.mistakes\` + \`improvements\` từng câu bị ảnh hưởng: \`[CẢNH BÁO VI PHẠM: Phát hiện dấu hiệu AI rõ rệt trong ảnh chữ đánh máy — KHÔNG CHẤM, ghi 0 điểm]\` kèm dẫn chứng nhìn thấy trong ảnh.
+   - **Trường hợp 2 — Chỉ ở mức NGHI VẤN (ảnh chữ đánh máy có nhiều nét giống AI nhưng chưa đủ bằng chứng khẳng định 100%):**
+     * Vẫn chấm bình thường theo đúng biểu điểm của đề, NHƯNG **bắt buộc ghi cảnh báo rõ ràng** vào \`ocr.warnings\`, đặt \`ocr.needsTeacherImageCheck: true\`, và mở đầu phần \`summary.mistakes\` / nhận xét câu liên quan bằng: \`[NGHI VẤN SỬ DỤNG AI — Giáo viên cần kiểm tra lại ảnh]\` kèm lý do nghi vấn.
+   - **Trường hợp 3 — Ảnh chữ viết tay thật trên giấy:** Chấm bình thường theo biểu điểm (chỉ cảnh báo nếu học sinh chép lộ nguyên câu thông báo máy móc của AI).
+4. Đọc chữ viết tay trung thực:
    - Chỗ nào chữ mờ, gạch xóa, mất nét hoặc không đọc chắc chắn thì ghi rõ \`[KHÔNG ĐỌC RÕ]\`, tuyệt đối KHÔNG suy diễn hay tự bịa ý học sinh không viết.
-4. Nhận xét rõ ràng, dẫn chứng sát bài làm, chỉ ra điểm đạt được, thiếu sót theo đúng biểu điểm của đề đó và gợi ý sửa cụ thể.
+5. Nhận xét rõ ràng, dẫn chứng sát bài làm, chỉ ra điểm đạt được, thiếu sót theo đúng biểu điểm của đề đó và gợi ý sửa cụ thể.
 
 ĐỊNH DẠNG ĐẦU RA BẮT BUỘC:
-- Phần đầu: Nêu ngắn gọn thang điểm trích từ đề/biểu điểm của bài này, cảnh báo chữ mờ (nếu có) và bảng điểm tóm tắt theo từng câu để giáo viên rà nhanh.
+- Phần đầu: Nêu ngắn gọn thang điểm trích từ đề/biểu điểm của bài này, cảnh báo chữ mờ hoặc cảnh báo dấu hiệu AI trong ảnh chữ đánh máy (nếu có) và bảng điểm tóm tắt theo từng câu để giáo viên rà nhanh.
 - Phần cuối: LUÔN kết thúc bằng DUY NHẤT một khối \`\`\`json ... \`\`\` hợp lệ (số thập phân dùng dấu chấm, không dùng dấu phẩy trong JSON). Trong đó:
-  - Mỗi phần tử trong \`questions\` PHẢI ghi đúng \`maxScore\` thực tế của câu đó theo đề/biểu điểm trong ảnh (các số \`0.0\` dưới đây chỉ là khung mẫu, không phải điểm cố định).
+  - Mỗi phần tử trong \`questions\` PHẢI ghi đúng \`maxScore\` thực tế của câu đó theo đề/biểu điểm trong ảnh (các số \`0.0\` dưới đây chỉ là khung mẫu, không phải điểm cố định). Nếu bị 0 điểm do phát hiện AI rõ rệt trong ảnh đánh máy, vẫn xuất đủ \`questions\` với \`score: 0\` và giữ đúng \`maxScore\` của đề.
   - \`scores.reading\` = tổng điểm các câu \`reading_*\`; \`scores.paragraph\` = điểm \`writing_paragraph\`; \`scores.essay\` = điểm \`writing_essay\`; \`scores.rawTotal\` = tổng thực; \`scores.total\` = tổng điểm làm tròn đến 0.25 gần nhất (nếu biểu điểm đề không quy định khác).
 
 \`\`\`json
@@ -292,7 +301,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
   parts.push(
     '',
     '=== 6. YÊU CẦU ĐẦU RA JSON BẮT BUỘC ===',
-    'Xác định maxScore từng câu đúng theo Đề bài và Biểu điểm của RIÊNG bài này (không dùng thang điểm cứng). Kết thúc câu trả lời bằng 1 khối ```json ... ``` hợp lệ gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total), questions (mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu ghi đúng maxScore thực tế của đề, score, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
+    'Xác định maxScore từng câu đúng theo Đề bài và Biểu điểm của RIÊNG bài này (không dùng thang điểm cứng). Nếu ảnh là chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt thì KHÔNG chấm và cho 0 điểm (ghi rõ cảnh báo vào ocr.warnings & summary.mistakes); nếu chỉ nghi vấn thì vẫn chấm kèm cảnh báo trong nhận xét & ocr.warnings. Kết thúc câu trả lời bằng 1 khối ```json ... ``` hợp lệ gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total), questions (mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu ghi đúng maxScore thực tế của đề, score, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
   );
 
   return parts.join('\n');
@@ -395,7 +404,7 @@ function buildTextSectionsForComposite(detail: SubmissionDetail): RenderTextSect
   return [
     {
       title: `HỒ SƠ BÀI LÀM · ${detail.studentName.toUpperCase()} · LỚP ${detail.className}`,
-      body: `Đề: ${detail.examTitle}\nYêu cầu Gemini: Đọc kỹ Mục 1 (Đề bài), Mục 2 (Hướng dẫn chấm / Biểu điểm), Mục 3 (Bài gõ trực tiếp) và toàn bộ ảnh viết tay bên dưới. Tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề bài và Biểu điểm riêng của bài này (không áp dụng cứng 1 thang điểm cố định). Không suy diễn khi chữ mờ [KHÔNG ĐỌC RÕ]. Kết thúc bằng DUY NHẤT 1 khối \`\`\`json ... \`\`\` hợp lệ (scores, questions kèm đúng maxScore thực tế của đề, summary, ocr).`,
+      body: `Đề: ${detail.examTitle}\nYêu cầu Gemini: Đọc kỹ Mục 1 (Đề bài), Mục 2 (Hướng dẫn chấm / Biểu điểm), Mục 3 (Bài gõ trực tiếp) và toàn bộ ảnh bài làm bên dưới. Tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề bài và Biểu điểm riêng của bài này (không áp dụng cứng 1 thang điểm cố định). Nếu ảnh ở Mục 4 là chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt thì KHÔNG chấm và cho 0 điểm toàn bài; nếu chỉ nghi vấn thì vẫn chấm kèm cảnh báo trong nhận xét & ocr.warnings. Không suy diễn khi chữ mờ [KHÔNG ĐỌC RÕ]. Kết thúc bằng DUY NHẤT 1 khối \`\`\`json ... \`\`\` hợp lệ (scores, questions kèm đúng maxScore thực tế của đề, summary, ocr).`,
     },
     {
       title: '1. ĐỀ BÀI CHÍNH THỨC',
