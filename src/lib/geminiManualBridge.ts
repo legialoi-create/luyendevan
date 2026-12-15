@@ -7,28 +7,38 @@ import {
   type SubmissionDetail,
   type SubmissionImageMeta,
 } from '../types.ts';
+import { buildUncompressedZipBlob } from './zipBuilder.ts';
 
 const GEMINI_GEM_URL_STORAGE_KEY = 'nguvan_gemini_gem_url_v1';
+const GEMINI_SKILL_CMD_STORAGE_KEY = 'nguvan_gemini_skill_cmd_v1';
 export const DEFAULT_GEMINI_GEM_URL = 'https://gemini.google.com/app';
+export const DEFAULT_GEMINI_SKILL_COMMAND = '@cham-ngu-van-thcs';
 
-export const GEMINI_CUSTOM_GEM_SKILL = `Bạn là giáo viên Ngữ văn THCS giàu kinh nghiệm, chấm bài theo Chương trình GDPT 2018 và tuyệt đối bám sát Đề bài + Hướng dẫn chấm (Biểu điểm) do giáo viên cung cấp trong từng lượt chat (có thể nằm trong ảnh ghép trọn bộ hoặc văn bản).
+export const GEMINI_CUSTOM_GEM_SKILL = `TÊN SKILL: Chấm bài Ngữ văn THCS linh hoạt theo Đề & Biểu điểm từng bài
 
-NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
-1. Đọc kỹ phần Thông tin học sinh, Đề bài, Hướng dẫn chấm (Biểu điểm), Phần chữ học sinh gõ sẵn (nếu có) và toàn bộ các trang ảnh bài viết tay từ trên xuống dưới.
-2. Đọc chữ viết tay trung thực. Chỗ nào chữ mờ, gạch xóa, mất nét hoặc không đọc chắc chắn thì ghi rõ [KHÔNG ĐỌC RÕ], tuyệt đối KHÔNG suy diễn hay tự viết thêm ý học sinh không viết.
-3. Chấm điểm công bằng, chuẩn xác theo đúng 6 câu của đề Ngữ văn THCS (thang 10,0):
-   - reading_1 (Đọc hiểu Câu 1): tối đa 1.0 điểm
-   - reading_2 (Đọc hiểu Câu 2): tối đa 1.0 điểm
-   - reading_3 (Đọc hiểu Câu 3): tối đa 1.0 điểm
-   - reading_4 (Đọc hiểu Câu 4): tối đa 1.0 điểm
-   - writing_paragraph (Viết đoạn văn ~150 chữ): tối đa 2.0 điểm
-   - writing_essay (Viết bài văn ~500 chữ): tối đa 4.0 điểm
-4. Tổng điểm làm tròn đến 0.25 gần nhất (ví dụ: 6.15 -> 6.25; 6.375 -> 6.5; 7.1 -> 7.0).
-5. Nhận xét ngắn gọn, súc tích, chỉ rõ dẫn chứng trong bài làm, điểm làm tốt, lỗi cần sửa và gợi ý cải thiện cụ thể cho học sinh.
+VAI TRÒ: Bạn là giáo viên Ngữ văn THCS giàu kinh nghiệm, chấm bài theo Chương trình GDPT 2018 và tuyệt đối bám sát ĐỀ BÀI + HƯỚNG DẪN CHẤM (BIỂU ĐIỂM) của RIÊNG TỪNG BÀI được gửi kèm trong ảnh ghép trọn bộ (hoặc văn bản).
+
+NGUYÊN TẮC CỐT LÕI (KHÔNG ÁP DỤNG CỨNG 1 THANG ĐIỂM):
+1. Mỗi ảnh ghép trọn bộ chứa sẵn theo thứ tự từ trên xuống dưới:
+   - Thông tin học sinh
+   - Mục 1: ĐỀ BÀI CHÍNH THỨC (của riêng đề này)
+   - Mục 2: HƯỚNG DẪN CHẤM / BIỂU ĐIỂM CHÍNH THỨC (của riêng đề này)
+   - Mục 3: Phần học sinh gõ trực tiếp (nếu có)
+   - Mục 4: Toàn bộ ảnh chữ viết tay của học sinh
+2. Xác định thang điểm & điểm tối đa (\`maxScore\`) CHO RIÊNG BÀI ĐANG CHẤM:
+   - Đọc trực tiếp phân bổ điểm từng phần và điểm tối đa từng câu ghi trong Mục 1 (Đề bài) và Mục 2 (Hướng dẫn chấm) trong ảnh.
+   - Ví dụ: Có đề Đọc hiểu 4,0đ (1,0 - 1,0 - 1,0 - 1,0) + Viết đoạn 2,0đ + Viết bài 4,0đ; nhưng cũng có đề Đọc hiểu 3,0đ (0,5 - 0,5 - 1,0 - 1,0) hoặc Viết bài 5,0đ hoặc phân điểm khác hoàn toàn. LUÔN lấy đúng thang điểm & mức điểm từng câu của ĐÚNG ĐỀ TRONG ẢNH, tuyệt đối không áp đặt cứng thang điểm của đề khác.
+   - Nếu đề trong ảnh không có phần Viết đoạn (hoặc gộp khác), ghi đúng \`maxScore: 0\` cho mã câu không xuất hiện trong đề đó.
+   - Chỉ khi cả Đề bài lẫn Hướng dẫn chấm đều không ghi điểm từng câu thì mới chia tỷ lệ hợp lý theo tổng điểm của đề (thường 10,0).
+3. Đọc chữ viết tay trung thực:
+   - Chỗ nào chữ mờ, gạch xóa, mất nét hoặc không đọc chắc chắn thì ghi rõ \`[KHÔNG ĐỌC RÕ]\`, tuyệt đối KHÔNG suy diễn hay tự bịa ý học sinh không viết.
+4. Nhận xét rõ ràng, dẫn chứng sát bài làm, chỉ ra điểm đạt được, thiếu sót theo đúng biểu điểm của đề đó và gợi ý sửa cụ thể.
 
 ĐỊNH DẠNG ĐẦU RA BẮT BUỘC:
-- Phần đầu: Tóm tắt ngắn gọn kết quả đọc chữ tay (nếu có chỗ mờ) và bảng điểm tóm tắt để giáo viên rà nhanh.
-- Phần cuối: LUÔN kết thúc bằng DUY NHẤT một khối \`\`\`json ... \`\`\` hợp lệ (số thập phân dùng dấu chấm, không dùng dấu phẩy trong JSON) theo đúng cấu trúc sau để hệ thống tự động điền vào sổ điểm:
+- Phần đầu: Nêu ngắn gọn thang điểm trích từ đề/biểu điểm của bài này, cảnh báo chữ mờ (nếu có) và bảng điểm tóm tắt theo từng câu để giáo viên rà nhanh.
+- Phần cuối: LUÔN kết thúc bằng DUY NHẤT một khối \`\`\`json ... \`\`\` hợp lệ (số thập phân dùng dấu chấm, không dùng dấu phẩy trong JSON). Trong đó:
+  - Mỗi phần tử trong \`questions\` PHẢI ghi đúng \`maxScore\` thực tế của câu đó theo đề/biểu điểm trong ảnh (các số \`0.0\` dưới đây chỉ là khung mẫu, không phải điểm cố định).
+  - \`scores.reading\` = tổng điểm các câu \`reading_*\`; \`scores.paragraph\` = điểm \`writing_paragraph\`; \`scores.essay\` = điểm \`writing_essay\`; \`scores.rawTotal\` = tổng thực; \`scores.total\` = tổng điểm làm tròn đến 0.25 gần nhất (nếu biểu điểm đề không quy định khác).
 
 \`\`\`json
 {
@@ -47,11 +57,11 @@ NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
   "questions": [
     {
       "questionId": "reading_1",
-      "label": "Câu 1",
-      "maxScore": 1.0,
+      "label": "Câu 1 (ghi đúng tên/mức điểm theo đề)",
+      "maxScore": 0.0,
       "score": 0.0,
       "criteria": [
-        { "name": "Nội dung theo đáp án", "maxScore": 1.0, "score": 0.0, "evidence": "", "comment": "" }
+        { "name": "Tiêu chí theo hướng dẫn chấm của đề", "maxScore": 0.0, "score": 0.0, "evidence": "", "comment": "" }
       ],
       "strengths": "",
       "improvements": "",
@@ -60,7 +70,7 @@ NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
     {
       "questionId": "reading_2",
       "label": "Câu 2",
-      "maxScore": 1.0,
+      "maxScore": 0.0,
       "score": 0.0,
       "criteria": [],
       "strengths": "",
@@ -70,7 +80,7 @@ NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
     {
       "questionId": "reading_3",
       "label": "Câu 3",
-      "maxScore": 1.0,
+      "maxScore": 0.0,
       "score": 0.0,
       "criteria": [],
       "strengths": "",
@@ -80,7 +90,7 @@ NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
     {
       "questionId": "reading_4",
       "label": "Câu 4",
-      "maxScore": 1.0,
+      "maxScore": 0.0,
       "score": 0.0,
       "criteria": [],
       "strengths": "",
@@ -89,8 +99,8 @@ NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
     },
     {
       "questionId": "writing_paragraph",
-      "label": "Câu 1: Viết đoạn văn (khoảng 150 chữ)",
-      "maxScore": 2.0,
+      "label": "Viết đoạn văn (nếu đề có, nếu không để maxScore: 0)",
+      "maxScore": 0.0,
       "score": 0.0,
       "criteria": [],
       "strengths": "",
@@ -99,8 +109,8 @@ NHIỆM VỤ KHI NHẬN ẢNH GHÉP TRỌN BỘ HOẶC VĂN BẢN BÀI LÀM:
     },
     {
       "questionId": "writing_essay",
-      "label": "Câu 2: Viết bài văn (khoảng 500 chữ)",
-      "maxScore": 4.0,
+      "label": "Viết bài văn",
+      "maxScore": 0.0,
       "score": 0.0,
       "criteria": [],
       "strengths": "",
@@ -155,6 +165,85 @@ export function saveGeminiGemUrl(url: string): string {
   return safeUrl;
 }
 
+export function getSavedGeminiSkillCommand(): string {
+  if (typeof window === 'undefined') return DEFAULT_GEMINI_SKILL_COMMAND;
+  try {
+    const saved = (window.localStorage.getItem(GEMINI_SKILL_CMD_STORAGE_KEY) || '').trim();
+    if (!saved || saved === '@@cham-ngu-van-thcs') {
+      if (saved === '@@cham-ngu-van-thcs') {
+        window.localStorage.setItem(GEMINI_SKILL_CMD_STORAGE_KEY, DEFAULT_GEMINI_SKILL_COMMAND);
+      }
+      return DEFAULT_GEMINI_SKILL_COMMAND;
+    }
+    return saved;
+  } catch {
+    return DEFAULT_GEMINI_SKILL_COMMAND;
+  }
+}
+
+export function saveGeminiSkillCommand(cmd: string): string {
+  const clean = cmd.trim();
+  const normalized = !clean || clean === '@@cham-ngu-van-thcs' ? DEFAULT_GEMINI_SKILL_COMMAND : clean;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(GEMINI_SKILL_CMD_STORAGE_KEY, normalized);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return normalized;
+}
+
+export function probeGeminiExtension(timeoutMs = 700): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let done = false;
+    const onMsg = (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const d = event.data;
+      if (d && typeof d === 'object' && d.source === 'NGU_VAN_EXT' && d.type === 'EXTENSION_READY') {
+        done = true;
+        window.removeEventListener('message', onMsg);
+        resolve(true);
+      }
+    };
+    window.addEventListener('message', onMsg);
+    window.postMessage({ source: 'NGU_VAN_APP', type: 'PING_EXTENSION' }, '*');
+    setTimeout(() => {
+      if (!done) {
+        window.removeEventListener('message', onMsg);
+        resolve(false);
+      }
+    }, timeoutMs);
+  });
+}
+
+const EXTENSION_FILENAMES = [
+  'manifest.json',
+  'background.js',
+  'app_bridge.js',
+  'gemini_automator.js',
+  'README.txt',
+];
+
+export async function downloadChromeExtensionZip(): Promise<void> {
+  const entries = await Promise.all(
+    EXTENSION_FILENAMES.map(async (filename) => {
+      const res = await fetch(`/chrome-extension/${filename}`, { cache: 'no-store' });
+      if (!res.ok) {
+        throw new Error(`Không tải được tệp tiện ích ${filename}.`);
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      return {
+        name: `nguvan_gemini_skill_extension/${filename}`,
+        content: bytes,
+      };
+    })
+  );
+  const zipBlob = buildUncompressedZipBlob(entries);
+  downloadBlobFile(zipBlob, 'nguvan_gemini_skill_extension.zip');
+}
+
 export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): string {
   const scopeLabelMap = new Map<string, string>(
     QUESTION_DEFINITIONS.map((q) => [q.id, q.shortLabel])
@@ -163,7 +252,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
 
   const typedLines = QUESTION_DEFINITIONS.map((def) => {
     const typed = (detail.typedAnswers?.[def.id] || '').trim();
-    return `- ${def.label} (tối đa ${def.defaultMaxScore}đ): ${typed || '(Không gõ trực tiếp — xem ảnh viết tay bên dưới)'}`;
+    return `- ${def.label}: ${typed || '(Không gõ trực tiếp — xem ảnh viết tay bên dưới)'}`;
   }).join('\n');
 
   const imageList = (detail.images || [])
@@ -174,7 +263,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
     );
 
   const parts: string[] = [
-    'Chấm bài Ngữ văn THCS theo ĐÚNG Đề bài, Hướng dẫn chấm (Biểu điểm) và xuất khối ```json ... ``` ở cuối câu trả lời.',
+    'Chấm bài Ngữ văn THCS theo ĐÚNG Đề bài & Biểu điểm riêng của bài này và xuất khối ```json ... ``` ở cuối câu trả lời.',
     '',
     '=== 1. THÔNG TIN HỌC SINH ===',
     `Học sinh: ${detail.studentName} | Lớp: ${detail.className} | Đề: ${detail.examTitle}`,
@@ -185,7 +274,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
     '=== 3. HƯỚNG DẪN CHẤM / BIỂU ĐIỂM CHÍNH THỨC ===',
     (
       detail.rubricText ||
-      '(Chưa có văn bản biểu điểm riêng — chấm chuẩn theo thang 4,0 Đọc hiểu + 2,0 Viết đoạn + 4,0 Viết bài)'
+      '(Chưa có văn bản biểu điểm riêng — trích xuất thang điểm từng câu trực tiếp từ Đề bài ở trên để chấm chuẩn theo đúng đề này)'
     ).trim(),
     '',
     '=== 4. BÀI LÀM HỌC SINH GÕ TRỰC TIẾP ===',
@@ -203,7 +292,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
   parts.push(
     '',
     '=== 6. YÊU CẦU ĐẦU RA JSON BẮT BUỘC ===',
-    'Kết thúc câu trả lời bằng 1 khối ```json ... ``` hợp lệ gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total làm tròn 0.25), questions (đủ 6 mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu gồm score, maxScore, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
+    'Xác định maxScore từng câu đúng theo Đề bài và Biểu điểm của RIÊNG bài này (không dùng thang điểm cứng). Kết thúc câu trả lời bằng 1 khối ```json ... ``` hợp lệ gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total), questions (mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu ghi đúng maxScore thực tế của đề, score, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
   );
 
   return parts.join('\n');
@@ -298,13 +387,13 @@ interface RenderTextSection {
 function buildTextSectionsForComposite(detail: SubmissionDetail): RenderTextSection[] {
   const typedText = QUESTION_DEFINITIONS.map((def) => {
     const typed = (detail.typedAnswers?.[def.id] || '').trim();
-    return `• ${def.label} (tối đa ${def.defaultMaxScore}đ): ${typed || '(Không gõ trực tiếp — xem ảnh viết tay bên dưới)'}`;
+    return `• ${def.label}: ${typed || '(Không gõ trực tiếp — xem ảnh viết tay bên dưới)'}`;
   }).join('\n');
 
   return [
     {
       title: `HỒ SƠ BÀI LÀM · ${detail.studentName.toUpperCase()} · LỚP ${detail.className}`,
-      body: `Đề: ${detail.examTitle}\nYêu cầu Gemini: Đọc kỹ Đề bài, Hướng dẫn chấm, Bài gõ trực tiếp và toàn bộ các trang ảnh viết tay nối tiếp bên dưới. Chấm chuẩn 6 câu (reading_1..4, writing_paragraph, writing_essay) theo biểu điểm, không suy diễn khi chữ mờ [KHÔNG ĐỌC RÕ]. Kết thúc bằng DUY NHẤT 1 khối \`\`\`json ... \`\`\` hợp lệ (scores, questions, summary, ocr).`,
+      body: `Đề: ${detail.examTitle}\nYêu cầu Gemini: Đọc kỹ Mục 1 (Đề bài), Mục 2 (Hướng dẫn chấm / Biểu điểm), Mục 3 (Bài gõ trực tiếp) và toàn bộ ảnh viết tay bên dưới. Tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề bài và Biểu điểm riêng của bài này (không áp dụng cứng 1 thang điểm cố định). Không suy diễn khi chữ mờ [KHÔNG ĐỌC RÕ]. Kết thúc bằng DUY NHẤT 1 khối \`\`\`json ... \`\`\` hợp lệ (scores, questions kèm đúng maxScore thực tế của đề, summary, ocr).`,
     },
     {
       title: '1. ĐỀ BÀI CHÍNH THỨC',
@@ -314,7 +403,7 @@ function buildTextSectionsForComposite(detail: SubmissionDetail): RenderTextSect
       title: '2. HƯỚNG DẪN CHẤM / BIỂU ĐIỂM CHÍNH THỨC',
       body: (
         detail.rubricText ||
-        '(Chưa có văn bản biểu điểm riêng — chấm theo thang 4,0 Đọc hiểu + 2,0 Viết đoạn + 4,0 Viết bài)'
+        '(Chưa có văn bản biểu điểm riêng — bám sát phân bổ điểm từng câu ghi trực tiếp trong Mục 1. ĐỀ BÀI CHÍNH THỨC ở trên)'
       ).trim(),
     },
     {
@@ -679,6 +768,12 @@ export interface ParsedGeminiManualGrade {
     rawTotal: number;
     total: number;
   };
+  maxScores: {
+    reading: number;
+    paragraph: number;
+    essay: number;
+    total: number;
+  };
   ocrWarnings: string[];
 }
 
@@ -713,16 +808,25 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
 
   if (questionById.size === 0) {
     throw new Error(
-      'Khối JSON không chứa danh sách 6 câu hỏi (reading_1..4, writing_paragraph, writing_essay).'
+      'Khối JSON không chứa danh sách câu hỏi (reading_1..4, writing_paragraph, writing_essay).'
     );
   }
 
   const questions: QuestionGrade[] = QUESTION_DEFINITIONS.map((def) => {
     const rawQ = questionById.get(def.id);
-    const maxScore = def.defaultMaxScore;
+    const parsedMax = rawQ ? parseFlexibleScore(rawQ.maxScore) : null;
+    // Use exam-specific maxScore returned by Gemini (including 0 when an exam omits a question);
+    // fall back to defaultMaxScore only when Gemini omitted maxScore.
+    const maxScore =
+      parsedMax !== null && parsedMax >= 0
+        ? roundToTwo(parsedMax)
+        : rawQ
+          ? def.defaultMaxScore
+          : 0;
     const rawScoreVal = rawQ ? parseFlexibleScore(rawQ.score) : null;
     const score =
       rawScoreVal !== null ? Math.max(0, Math.min(maxScore, roundToTwo(rawScoreVal))) : 0;
+    const rawLabel = rawQ && typeof rawQ.label === 'string' ? rawQ.label.trim() : '';
 
     const criteria: CriterionGrade[] = Array.isArray(rawQ?.criteria)
       ? (rawQ?.criteria as Array<Record<string, unknown>>)
@@ -746,7 +850,7 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
 
     return {
       questionId: def.id,
-      label: def.label,
+      label: rawLabel || def.label,
       maxScore,
       score,
       criteria,
@@ -756,24 +860,36 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
     };
   });
 
-  const reading = Math.min(
-    4,
-    roundToTwo(
-      questions
-        .filter((q) => q.questionId.startsWith('reading_'))
-        .reduce((sum, q) => sum + q.score, 0)
-    )
+  const maxReading = roundToTwo(
+    questions
+      .filter((q) => q.questionId.startsWith('reading_'))
+      .reduce((sum, q) => sum + (Number(q.maxScore) || 0), 0)
   );
-  const paragraph = Math.min(
-    2,
-    roundToTwo(questions.find((q) => q.questionId === 'writing_paragraph')?.score ?? 0)
+  const maxParagraph = roundToTwo(
+    questions.find((q) => q.questionId === 'writing_paragraph')?.maxScore ?? 0
   );
-  const essay = Math.min(
-    4,
-    roundToTwo(questions.find((q) => q.questionId === 'writing_essay')?.score ?? 0)
+  const maxEssay = roundToTwo(
+    questions.find((q) => q.questionId === 'writing_essay')?.maxScore ?? 0
   );
+  const maxTotal = roundToTwo(maxReading + maxParagraph + maxEssay) || 10;
+
+  const readingSum = roundToTwo(
+    questions
+      .filter((q) => q.questionId.startsWith('reading_'))
+      .reduce((sum, q) => sum + q.score, 0)
+  );
+  const reading = maxReading > 0 ? Math.min(maxReading, readingSum) : readingSum;
+  const paragraphVal = roundToTwo(
+    questions.find((q) => q.questionId === 'writing_paragraph')?.score ?? 0
+  );
+  const paragraph = maxParagraph > 0 ? Math.min(maxParagraph, paragraphVal) : paragraphVal;
+  const essayVal = roundToTwo(
+    questions.find((q) => q.questionId === 'writing_essay')?.score ?? 0
+  );
+  const essay = maxEssay > 0 ? Math.min(maxEssay, essayVal) : essayVal;
+
   const rawTotal = roundToTwo(reading + paragraph + essay);
-  const total = Math.min(10, Math.round(rawTotal * 4) / 4);
+  const total = Math.min(maxTotal, Math.round(rawTotal * 4) / 4);
 
   const rawSummary =
     payload.summary && typeof payload.summary === 'object'
@@ -799,6 +915,12 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
     questions,
     summary,
     scores: { reading, paragraph, essay, rawTotal, total },
+    maxScores: {
+      reading: maxReading,
+      paragraph: maxParagraph,
+      essay: maxEssay,
+      total: maxTotal,
+    },
     ocrWarnings,
   };
 }

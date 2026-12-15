@@ -11,10 +11,12 @@ import {
   History,
   Image as ImageIcon,
   Loader2,
+  Puzzle,
   RefreshCw,
   Sparkles,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   GradeHistoryEntry,
@@ -29,8 +31,11 @@ import {
   copyImageBlobToClipboard,
   copyTextToClipboard,
   downloadBlobFile,
+  downloadChromeExtensionZip,
   getSavedGeminiGemUrl,
+  getSavedGeminiSkillCommand,
   parseGeminiManualResultJson,
+  probeGeminiExtension,
   stitchSubmissionPackageToComposite,
   type StitchedCompositeResult,
 } from '../../lib/geminiManualBridge.ts';
@@ -68,8 +73,13 @@ export function TeacherSubmissionReviewModal({
   const [deleting, setDeleting] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
-  // Method 2: Manual Google Gemini (Custom Gem) bridge state
+  // Method 2: Google Gemini Skill + 1-click Chrome Extension bridge state
   const [gemUrl] = useState(() => getSavedGeminiGemUrl());
+  const [skillCommand] = useState(() => getSavedGeminiSkillCommand());
+  const [extensionReady, setExtensionReady] = useState(false);
+  const [skillAutoPending, setSkillAutoPending] = useState(false);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [downloadingExt, setDownloadingExt] = useState(false);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [stitchingImage, setStitchingImage] = useState(false);
   const [stitchedComposite, setStitchedComposite] = useState<StitchedCompositeResult | null>(null);
@@ -131,32 +141,135 @@ export function TeacherSubmissionReviewModal({
     void loadDetail();
   }, [submissionId, token]);
 
+  useEffect(() => {
+    let mounted = true;
+    void probeGeminiExtension(800).then((ok) => {
+      if (mounted) setExtensionReady(ok);
+    });
+
+    const onExtMessage = (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const d = event.data;
+      if (!d || typeof d !== 'object' || d.source !== 'NGU_VAN_EXT') return;
+
+      if (d.type === 'EXTENSION_READY') {
+        setExtensionReady(true);
+        return;
+      }
+
+      if (d.type === 'JOB_START_FAILED') {
+        if (!activeJobId || d.jobId === activeJobId) {
+          setSkillAutoPending(false);
+          setBridgeFeedback({
+            tone: 'warning',
+            text: d.error || 'Không khởi động được tiện ích Chrome.',
+          });
+        }
+        return;
+      }
+
+      if (d.type === 'GEMINI_SKILL_ERROR') {
+        if (d.submissionId === submissionId || (activeJobId && d.jobId === activeJobId)) {
+          setSkillAutoPending(false);
+          setBridgeFeedback({
+            tone: 'warning',
+            text: d.error || 'Tác vụ tự động trên Gemini đã dừng.',
+          });
+        }
+        return;
+      }
+
+      if (d.type === 'GEMINI_SKILL_RESULT') {
+        if (d.submissionId !== submissionId && (!activeJobId || d.jobId !== activeJobId)) {
+          return;
+        }
+        setSkillAutoPending(false);
+        const raw = String(d.rawText || '');
+        setGeminiPasteText(raw);
+        setGeminiParseError(null);
+        try {
+          const parsed = parseGeminiManualResultJson(raw);
+          setEditableQuestions(parsed.questions);
+          setSummaryStrengths(parsed.summary.strengths);
+          setSummaryMistakes(parsed.summary.mistakes);
+          setSummarySuggestions(parsed.summary.studySuggestions);
+          setSummaryEncouragement(parsed.summary.encouragement);
+          setAdjustmentReason((prev) =>
+            prev.trim() ? prev : `Chấm tự động bằng Skill ${skillCommand} trên Google Gemini`
+          );
+          setSaveMessage(
+            `Đã tự động lấy điểm từ ${skillCommand} trên Google Gemini (Tổng: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}). Cô/thầy rà lại rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
+          );
+          setBridgeFeedback({
+            tone: 'success',
+            text: `Đã nhận điểm tự động từ ${skillCommand} (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) và điền sẵn theo đúng biểu điểm của đề.`,
+          });
+          setShowGeminiImportBox(false);
+        } catch (err) {
+          setShowGeminiImportBox(true);
+          setGeminiParseError(
+            err instanceof Error
+              ? err.message
+              : 'Đã nhận phản hồi từ Gemini nhưng chưa trích được JSON điểm.'
+          );
+        }
+      }
+    };
+
+    window.addEventListener('message', onExtMessage);
+    return () => {
+      mounted = false;
+      window.removeEventListener('message', onExtMessage);
+    };
+  }, [submissionId, activeJobId, skillCommand]);
+
   const imageAttachmentCount = useMemo(
     () => (detail?.images || []).filter((i) => i.mimeType.startsWith('image/') && Boolean(i.url)).length,
     [detail]
   );
 
-  // Live auto-recalculated section & total scores (Section L3 + Section I rounding)
+  // Live auto-recalculated section & total scores using each exam's dynamic maxScore
   const calculatedScores = useMemo(() => {
-    const reading = Math.min(
-      4.0,
-      Math.round(
-        editableQuestions
-          .filter((q) => q.questionId.startsWith('reading_'))
-          .reduce((acc, q) => acc + (Number(q.score) || 0), 0) * 100
-      ) / 100
-    );
-    const paragraph = Math.min(
-      2.0,
-      Number(editableQuestions.find((q) => q.questionId === 'writing_paragraph')?.score) || 0
-    );
-    const essay = Math.min(
-      4.0,
-      Number(editableQuestions.find((q) => q.questionId === 'writing_essay')?.score) || 0
-    );
+    const readingQuestions = editableQuestions.filter((q) => q.questionId.startsWith('reading_'));
+    const paragraphQuestion = editableQuestions.find((q) => q.questionId === 'writing_paragraph');
+    const essayQuestion = editableQuestions.find((q) => q.questionId === 'writing_essay');
+
+    const maxReading =
+      Math.round(readingQuestions.reduce((acc, q) => acc + (Number(q.maxScore) || 0), 0) * 100) /
+      100;
+    const maxParagraph = paragraphQuestion
+      ? Math.round((Number(paragraphQuestion.maxScore) || 0) * 100) / 100
+      : 2.0;
+    const maxEssay = essayQuestion
+      ? Math.round((Number(essayQuestion.maxScore) || 0) * 100) / 100
+      : 4.0;
+    const maxTotal =
+      Math.round((maxReading + maxParagraph + maxEssay) * 100) / 100 || 10.0;
+
+    const rawReading =
+      Math.round(readingQuestions.reduce((acc, q) => acc + (Number(q.score) || 0), 0) * 100) /
+      100;
+    const reading = maxReading > 0 ? Math.min(maxReading, rawReading) : rawReading;
+
+    const rawParagraph = Number(paragraphQuestion?.score) || 0;
+    const paragraph = maxParagraph > 0 ? Math.min(maxParagraph, rawParagraph) : rawParagraph;
+
+    const rawEssay = Number(essayQuestion?.score) || 0;
+    const essay = maxEssay > 0 ? Math.min(maxEssay, rawEssay) : rawEssay;
+
     const rawTotal = Math.round((reading + paragraph + essay) * 100) / 100;
-    const total = Math.min(10, Math.round(rawTotal * 4) / 4);
-    return { reading, paragraph, essay, rawTotal, total };
+    const total = Math.min(maxTotal, Math.round(rawTotal * 4) / 4);
+    return {
+      reading,
+      paragraph,
+      essay,
+      rawTotal,
+      total,
+      maxReading: maxReading || 4.0,
+      maxParagraph,
+      maxEssay: maxEssay || 4.0,
+      maxTotal,
+    };
   }, [editableQuestions]);
 
   function updateQuestionField(
@@ -329,6 +442,75 @@ export function TeacherSubmissionReviewModal({
     }
   }
 
+  async function handleOneClickAutoGradeViaExtension() {
+    if (!detail) return;
+    setStitchingImage(true);
+    setBridgeFeedback(null);
+    setSaveMessage(null);
+    try {
+      const result =
+        stitchedComposite || (await stitchSubmissionPackageToComposite(detail, token));
+      setStitchedComposite(result);
+      try {
+        await copyImageBlobToClipboard(result.blob);
+      } catch {
+        // Non-fatal: Chrome extension delivers imageDataUrl directly
+      }
+
+      const jobId = `job_${submissionId}_${Date.now()}`;
+      const safeStudent = detail.studentName.replace(/\s+/g, '_');
+      setActiveJobId(jobId);
+      setSkillAutoPending(true);
+
+      window.postMessage(
+        {
+          source: 'NGU_VAN_APP',
+          type: 'START_GEMINI_SKILL_GRADE',
+          jobId,
+          submissionId,
+          studentName: detail.studentName,
+          geminiUrl: gemUrl,
+          skillCommand,
+          imageDataUrl: result.dataUrl,
+          imageFileName: `${detail.className}_${safeStudent}_tron_bo_bai_lam.png`,
+        },
+        '*'
+      );
+
+      setBridgeFeedback({
+        tone: 'info',
+        text: `Đang mở Google Gemini, dán ảnh trọn bộ và gọi ${skillCommand}... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
+      });
+    } catch (err) {
+      setSkillAutoPending(false);
+      setBridgeFeedback({
+        tone: 'warning',
+        text: err instanceof Error ? err.message : 'Không thể gửi bài sang tiện ích Gemini.',
+      });
+    } finally {
+      setStitchingImage(false);
+    }
+  }
+
+  async function handleDownloadExtensionFromModal() {
+    setDownloadingExt(true);
+    setBridgeFeedback(null);
+    try {
+      await downloadChromeExtensionZip();
+      setBridgeFeedback({
+        tone: 'info',
+        text: 'Đã tải nguvan_gemini_skill_extension.zip. Giải nén -> mở chrome://extensions -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
+      });
+    } catch (err) {
+      setBridgeFeedback({
+        tone: 'warning',
+        text: err instanceof Error ? err.message : 'Không thể tải gói tiện ích Chrome.',
+      });
+    } finally {
+      setDownloadingExt(false);
+    }
+  }
+
   function handleApplyGeminiJson() {
     setGeminiParseError(null);
     setSaveMessage(null);
@@ -343,7 +525,7 @@ export function TeacherSubmissionReviewModal({
         setAdjustmentReason('Chấm qua Google Gemini (Phương án 2)');
       }
       setSaveMessage(
-        `Đã tự động điền điểm từ Google Gemini (Tổng sau làm tròn 0,25: ${formatVnScore(parsed.scores.total)}/10,0). Cô/thầy có thể chỉnh sửa lại từng câu rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
+        `Đã tự động điền điểm từ Google Gemini (Tổng sau làm tròn 0,25: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}). Cô/thầy có thể chỉnh sửa lại từng câu rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
       );
       setShowGeminiImportBox(false);
     } catch (err) {
@@ -445,23 +627,61 @@ export function TeacherSubmissionReviewModal({
                 </div>
               </div>
 
-              {/* Method 2: Manual Google Gemini (Custom Gem) 1-Click Export Bar */}
+              {/* Method 2: Google Gemini Skill 1-Click Export & Auto-Grade Bar */}
               <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
                     <Sparkles className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                    <span>Phương án 2 · Chấm qua Google Gemini (1 lần chép)</span>
+                    <span>Phương án 2 · Skill {skillCommand} trên Google Gemini</span>
                   </div>
                   <span className="text-[11px] text-slate-500">
-                    {detail.status === 'confirmed'
-                      ? 'Bài đã chốt (ảnh tạm đã tự xóa)'
-                      : imageAttachmentCount > 0
-                        ? `Đề + Đáp án + ${imageAttachmentCount} ảnh bài làm`
-                        : 'Đề + Đáp án + Bài gõ sẵn'}
+                    {extensionReady
+                      ? 'Tiện ích 1 chạm đang bật'
+                      : detail.status === 'confirmed'
+                        ? 'Bài đã chốt (ảnh tạm đã tự xóa)'
+                        : imageAttachmentCount > 0
+                          ? `Đề + Đáp án + ${imageAttachmentCount} ảnh bài làm`
+                          : 'Đề + Đáp án + Bài gõ sẵn'}
                   </span>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {extensionReady ? (
+                    <button
+                      type="button"
+                      disabled={stitchingImage || skillAutoPending}
+                      onClick={() => void handleOneClickAutoGradeViaExtension()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60 cursor-pointer"
+                    >
+                      {stitchingImage || skillAutoPending ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Zap className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {stitchingImage
+                          ? 'Đang ghép ảnh...'
+                          : skillAutoPending
+                            ? `Đang chờ ${skillCommand} trả điểm...`
+                            : `1 chạm: Mở Gemini, dán ảnh & chấm (${skillCommand})`}
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={downloadingExt}
+                      onClick={() => void handleDownloadExtensionFromModal()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blue-50 border border-blue-200 hover:bg-blue-100 text-blue-900 text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                    >
+                      {downloadingExt ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Puzzle className="w-3.5 h-3.5 text-blue-700" />
+                      )}
+                      <span>Cài Tiện ích 1 chạm (Chrome)</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     disabled={stitchingImage}
@@ -474,21 +694,23 @@ export function TeacherSubmissionReviewModal({
                       <ImageIcon className="w-3.5 h-3.5" />
                     )}
                     <span>
-                      {stitchingImage
-                        ? 'Đang ghép trọn bộ...'
+                      {extensionReady
+                        ? 'Chép ảnh (thủ công)'
                         : '1. Chép trọn bộ (1 ảnh: Đề + Đáp án + Bài)'}
                     </span>
                   </button>
 
-                  <a
-                    href={gemUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap"
-                  >
-                    <span>2. Mở Google Gemini</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
+                  {!extensionReady && (
+                    <a
+                      href={gemUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap"
+                    >
+                      <span>2. Mở Google Gemini</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
 
                   <button
                     type="button"
@@ -519,7 +741,9 @@ export function TeacherSubmissionReviewModal({
                     className={`text-xs leading-relaxed px-2.5 py-1.5 rounded-lg border ${
                       bridgeFeedback.tone === 'success'
                         ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                        : bridgeFeedback.tone === 'info'
+                          ? 'bg-blue-50 border-blue-200 text-blue-950'
+                          : 'bg-amber-50 border-amber-200 text-amber-900'
                     }`}
                   >
                     {bridgeFeedback.text}
@@ -685,25 +909,25 @@ export function TeacherSubmissionReviewModal({
                 <div>
                   <p className="text-xs text-slate-600">Đọc hiểu</p>
                   <p className="text-base font-bold font-mono tabular-nums text-slate-900">
-                    {formatVnScore(calculatedScores.reading)}/4,0
+                    {formatVnScore(calculatedScores.reading)}/{formatVnScore(calculatedScores.maxReading)}
                   </p>
                 </div>
                 <div>
                   <p className="text-xs text-slate-600">Viết đoạn</p>
                   <p className="text-base font-bold font-mono tabular-nums text-slate-900">
-                    {formatVnScore(calculatedScores.paragraph)}/2,0
+                    {formatVnScore(calculatedScores.paragraph)}/{formatVnScore(calculatedScores.maxParagraph)}
                   </p>
                 </div>
                 <div>
                   <p className="text-xs text-slate-600">Viết bài</p>
                   <p className="text-base font-bold font-mono tabular-nums text-slate-900">
-                    {formatVnScore(calculatedScores.essay)}/4,0
+                    {formatVnScore(calculatedScores.essay)}/{formatVnScore(calculatedScores.maxEssay)}
                   </p>
                 </div>
                 <div>
                   <p className="text-xs text-blue-800 font-semibold">Tổng (0,25)</p>
                   <p className="text-lg font-bold font-mono tabular-nums text-blue-900">
-                    {formatVnScore(calculatedScores.total)}/10,0
+                    {formatVnScore(calculatedScores.total)}/{formatVnScore(calculatedScores.maxTotal)}
                   </p>
                 </div>
               </div>

@@ -9,6 +9,7 @@ import {
   CloudUpload,
   Copy,
   Database,
+  Download,
   ExternalLink,
   Eye,
   FileCheck2,
@@ -19,6 +20,7 @@ import {
   Pause,
   Play,
   Plus,
+  Puzzle,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -41,9 +43,14 @@ import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
 import {
   copyTextToClipboard,
   DEFAULT_GEMINI_GEM_URL,
+  DEFAULT_GEMINI_SKILL_COMMAND,
+  downloadChromeExtensionZip,
   GEMINI_CUSTOM_GEM_SKILL,
   getSavedGeminiGemUrl,
+  getSavedGeminiSkillCommand,
+  probeGeminiExtension,
   saveGeminiGemUrl,
+  saveGeminiSkillCommand,
 } from '../../lib/geminiManualBridge.ts';
 import { TeacherDataImportTab } from './TeacherDataImportTab.tsx';
 import { TeacherGradebookTab } from './TeacherGradebookTab.tsx';
@@ -231,9 +238,12 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [deletingClass, setDeletingClass] = useState(false);
   const [deleteClassErr, setDeleteClassErr] = useState<string | null>(null);
 
-  // Method 2: Custom Gem Skill modal & saved Gemini URL state
+  // Method 2: Skill setup modal, saved Gemini URL, Skill command & Chrome extension status
   const [showGemSkillModal, setShowGemSkillModal] = useState(false);
   const [gemUrlInput, setGemUrlInput] = useState(() => getSavedGeminiGemUrl());
+  const [skillCmdInput, setSkillCmdInput] = useState(() => getSavedGeminiSkillCommand());
+  const [extensionReady, setExtensionReady] = useState(false);
+  const [downloadingExtZip, setDownloadingExtZip] = useState(false);
   const [copiedGemSkill, setCopiedGemSkill] = useState(false);
   const [gemSetupFeedback, setGemSetupFeedback] = useState<string | null>(null);
 
@@ -306,6 +316,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     checkLocalSeedAvailable()
       .then((info) => setLocalSeedInfo(info))
       .catch(() => setLocalSeedInfo(null));
+    void probeGeminiExtension(800).then((ok) => setExtensionReady(ok));
   }, [refreshCore]);
 
   useEffect(() => {
@@ -781,7 +792,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-blue-300 bg-white hover:bg-blue-50 text-blue-900 text-xs font-semibold whitespace-nowrap cursor-pointer"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-blue-700" />
-                    <span>Chấm qua Gem (PA 2)</span>
+                    <span>Skill Gemini (PA 2)</span>
                   </button>
 
                   <button
@@ -1491,40 +1502,62 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             <div className="space-y-1">
               <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-blue-700" />
-                Phương án 2 · Chấm qua Google Gemini (Gem)
+                Phương án 2 · Chấm bằng Skill trên Google Gemini
               </h2>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Phương án 1 (API tự động) luôn chạy trước. Khi API hết lượt, cô/thầy mở từng bài để ghép 1 ảnh dọc, dán sang Gem trên Google Gemini rồi dán kết quả về lại sổ điểm.
+                Phương án 1 (API tự động) luôn chạy trước. Khi API hết lượt, dùng Tiện ích Chrome 1 chạm để tự mở Gemini, dán ảnh trọn bộ, gọi <strong>{skillCmdInput}</strong> và tự kéo điểm JSON về sổ điểm.
               </p>
             </div>
 
             <div className="space-y-2">
               <label className="block text-xs font-bold text-slate-700">
-                Link Google Gemini / Custom Gem của giáo viên (lưu trên trình duyệt này)
+                Lệnh gọi Skill trong khung chat Gemini
               </label>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
-                  type="url"
-                  value={gemUrlInput}
-                  onChange={(e) => setGemUrlInput(e.target.value)}
-                  placeholder={DEFAULT_GEMINI_GEM_URL}
-                  className="flex-1 px-3 py-2 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  type="text"
+                  value={skillCmdInput}
+                  onChange={(e) => setSkillCmdInput(e.target.value)}
+                  placeholder={DEFAULT_GEMINI_SKILL_COMMAND}
+                  className="flex-1 px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
                 <button
                   type="button"
                   onClick={() => {
-                    const saved = saveGeminiGemUrl(gemUrlInput);
-                    setGemUrlInput(saved);
-                    setGemSetupFeedback(`Đã lưu link mở Google Gemini: ${saved}`);
+                    const saved = saveGeminiSkillCommand(skillCmdInput);
+                    setSkillCmdInput(saved);
+                    setPortalNotice(`Đã lưu lệnh gọi Skill: ${saved}`);
                   }}
-                  className="px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
                 >
-                  Lưu link
+                  Lưu lệnh
                 </button>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={downloadingExtZip}
+                onClick={() => {
+                  setDownloadingExtZip(true);
+                  void downloadChromeExtensionZip()
+                    .then(() =>
+                      setPortalNotice(
+                        'Đã tải gói nguvan_gemini_skill_extension.zip. Giải nén rồi tải vào chrome://extensions để bật nút 1 chạm.'
+                      )
+                    )
+                    .finally(() => setDownloadingExtZip(false));
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {downloadingExtZip ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Puzzle className="w-4 h-4" />
+                )}
+                <span>Tải Tiện ích Chrome (.zip)</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1534,15 +1567,15 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs sm:text-sm font-semibold cursor-pointer"
               >
                 <Copy className="w-4 h-4" />
-                Xem & chép Skill tạo Gem
+                Cấu hình &amp; hướng dẫn cài
               </button>
               <a
-                href="https://gemini.google.com/gems/create"
+                href={DEFAULT_GEMINI_GEM_URL}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs sm:text-sm font-semibold"
               >
-                <span>Mở trang tạo Gem</span>
+                <span>Mở Google Gemini</span>
                 <ExternalLink className="w-4 h-4" />
               </a>
             </div>
@@ -1748,7 +1781,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
         </div>
       )}
 
-      {/* Method 2: Custom Gem Skill Setup Modal */}
+      {/* Method 2: Skill Setup Modal */}
       {showGemSkillModal && (
         <div
           className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
@@ -1763,10 +1796,10 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 <Sparkles className="w-5 h-5 text-blue-700 shrink-0" />
                 <div>
                   <h3 className="text-base sm:text-lg font-bold text-slate-900">
-                    Thiết lập Google Gemini Gem (Phương án 2)
+                    Thiết lập Skill chấm trên Google Gemini (Phương án 2)
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Phương án 1 (API tự động) vẫn chạy ưu tiên; dùng Gem khi API chạm giới hạn.
+                    Phương án 1 (API tự động) vẫn chạy ưu tiên; dùng Skill trên Gemini chat khi API chạm giới hạn.
                   </p>
                 </div>
               </div>
@@ -1781,50 +1814,111 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-slate-700">
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <p className="font-bold text-slate-900">Bước 1 · Tạo Gem 1 lần</p>
-                  <p className="mt-1 leading-relaxed">
-                    Sao chép nội dung Skill bên dưới, dán vào phần <strong>Instructions</strong> khi tạo Gem mới trên Google Gemini.
-                  </p>
-                </div>
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <p className="font-bold text-slate-900">Bước 2 · Chép 1 lần sang Gemini</p>
-                  <p className="mt-1 leading-relaxed">
-                    Mở bài nộp của học sinh, bấm <strong>1. Chép trọn bộ (1 ảnh)</strong> (tự ghép cả Đề + Đáp án + Bài gõ + Ảnh viết tay) rồi bấm <strong>Ctrl+V</strong> vào Gem.
-                  </p>
-                </div>
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <p className="font-bold text-slate-900">Bước 3 · Nhận điểm về lại</p>
-                  <p className="mt-1 leading-relaxed">
-                    Chép câu trả lời của Gemini dán vào ô <strong>Nhận kết quả</strong> để tự điền điểm, sửa tay nếu cần rồi xác nhận (ảnh tạm sẽ tự xóa).
-                  </p>
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-slate-700">
-                  Link Gem riêng của cô/thầy (không bắt buộc — mặc định mở gemini.google.com/app)
-                </label>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="url"
-                    value={gemUrlInput}
-                    onChange={(e) => setGemUrlInput(e.target.value)}
-                    placeholder="https://gemini.google.com/gem/..."
-                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
+              <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-blue-950 flex items-center gap-1.5">
+                      <Puzzle className="w-4 h-4 text-blue-700" />
+                      <span>Tiện ích Google Chrome 1 chạm (Cài 1 lần trên máy tính)</span>
+                    </p>
+                    <p className="text-xs text-blue-900 mt-0.5">
+                      {extensionReady
+                        ? `Trạng thái: Đã cài và đang hoạt động! Khi chấm bài sẽ tự mở Gemini, dán ảnh, gõ ${skillCmdInput} và kéo điểm về.`
+                        : 'Trạng thái: Chưa phát hiện tiện ích trên trình duyệt này. Tải về để bấm 1 nút tự mở Gemini, dán ảnh và lấy điểm về.'}
+                    </p>
+                  </div>
                   <button
                     type="button"
+                    disabled={downloadingExtZip}
                     onClick={() => {
-                      const saved = saveGeminiGemUrl(gemUrlInput);
-                      setGemUrlInput(saved);
-                      setGemSetupFeedback(`Đã lưu link Google Gemini: ${saved}`);
+                      setDownloadingExtZip(true);
+                      setGemSetupFeedback(null);
+                      void downloadChromeExtensionZip()
+                        .then(() =>
+                          setGemSetupFeedback(
+                            'Đã tải nguvan_gemini_skill_extension.zip! Làm theo 3 bước: (1) Giải nén ZIP -> (2) Mở chrome://extensions bật Developer mode -> (3) Bấm Load unpacked chọn thư mục vừa giải nén rồi F5 trang này.'
+                          )
+                        )
+                        .catch((err) =>
+                          setGemSetupFeedback(
+                            err instanceof Error ? err.message : 'Không thể tải gói tiện ích.'
+                          )
+                        )
+                        .finally(() => setDownloadingExtZip(false));
                     }}
-                    className="px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
                   >
-                    Lưu link Gem
+                    {downloadingExtZip ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>Tải Tiện ích Chrome (.zip)</span>
                   </button>
+                </div>
+
+                <ol className="text-xs text-blue-950 space-y-1 list-decimal list-inside">
+                  <li>Giải nén tệp <strong>nguvan_gemini_skill_extension.zip</strong> thành một thư mục.</li>
+                  <li>
+                    Mở tab Chrome mới vào <code className="px-1 py-0.5 bg-white rounded border border-blue-200">chrome://extensions</code>, bật <strong>Chế độ dành cho nhà phát triển (Developer mode)</strong> ở góc phải.
+                  </li>
+                  <li>
+                    Bấm <strong>Tải tiện ích đã giải nén (Load unpacked)</strong> chọn thư mục vừa giải nén, rồi bấm <strong>F5</strong> tải lại trang quản trị này.
+                  </li>
+                </ol>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Lệnh gọi Skill trong chat Gemini
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={skillCmdInput}
+                      onChange={(e) => setSkillCmdInput(e.target.value)}
+                      placeholder={DEFAULT_GEMINI_SKILL_COMMAND}
+                      className="flex-1 px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const saved = saveGeminiSkillCommand(skillCmdInput);
+                        setSkillCmdInput(saved);
+                        setGemSetupFeedback(`Đã lưu lệnh gọi Skill: ${saved}`);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                    >
+                      Lưu lệnh
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Link Google Gemini (mặc định https://gemini.google.com/app)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="url"
+                      value={gemUrlInput}
+                      onChange={(e) => setGemUrlInput(e.target.value)}
+                      placeholder={DEFAULT_GEMINI_GEM_URL}
+                      className="flex-1 px-3 py-2 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const saved = saveGeminiGemUrl(gemUrlInput);
+                        setGemUrlInput(saved);
+                        setGemSetupFeedback(`Đã lưu link Google Gemini: ${saved}`);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                    >
+                      Lưu link
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1837,7 +1931,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-800">
-                    Nội dung Skill (Instructions) để tạo Gem chấm Ngữ văn THCS
+                    Nội dung Skill chấm Ngữ văn THCS (tự động bám theo thang điểm &amp; biểu điểm của từng đề trong ảnh)
                   </span>
                   <div className="flex items-center gap-2">
                     <button
@@ -1846,7 +1940,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                         void copyTextToClipboard(GEMINI_CUSTOM_GEM_SKILL)
                           .then(() => {
                             setCopiedGemSkill(true);
-                            setGemSetupFeedback('Đã sao chép toàn bộ nội dung Skill tạo Gem.');
+                            setGemSetupFeedback('Đã sao chép toàn bộ nội dung Skill.');
                             setTimeout(() => setCopiedGemSkill(false), 2500);
                           })
                           .catch((err) =>
@@ -1865,12 +1959,12 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       <span>{copiedGemSkill ? 'Đã sao chép Skill' : 'Sao chép Skill'}</span>
                     </button>
                     <a
-                      href="https://gemini.google.com/gems/create"
+                      href={DEFAULT_GEMINI_GEM_URL}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold whitespace-nowrap"
                     >
-                      <span>Tạo Gem mới</span>
+                      <span>Mở Google Gemini</span>
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
                   </div>

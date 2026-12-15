@@ -1940,19 +1940,34 @@ export async function confirmSubmissionAdminFirestore(
 
   if (Array.isArray(body.questions) && body.questions.length > 0) {
     let reading = 0;
+    let maxReading = 0;
     let paragraph = 0;
+    let maxParagraph = 0;
     let essay = 0;
+    let maxEssay = 0;
     for (const q of body.questions) {
-      const val = Math.max(0, Math.min(Number(q.maxScore) || 10, Number(q.score) || 0));
-      if (q.questionId.startsWith('reading_')) reading += val;
-      else if (q.questionId === 'writing_paragraph') paragraph = val;
-      else if (q.questionId === 'writing_essay') essay = val;
+      const qMax = Math.max(0, Number(q.maxScore) || 0);
+      const val = Math.max(0, Math.min(qMax || 10, Number(q.score) || 0));
+      if (q.questionId.startsWith('reading_')) {
+        reading += val;
+        maxReading += qMax;
+      } else if (q.questionId === 'writing_paragraph') {
+        paragraph = val;
+        maxParagraph = qMax;
+      } else if (q.questionId === 'writing_essay') {
+        essay = val;
+        maxEssay = qMax;
+      }
     }
-    reading = Math.min(4, Math.round(reading * 100) / 100);
-    paragraph = Math.min(2, Math.round(paragraph * 100) / 100);
-    essay = Math.min(4, Math.round(essay * 100) / 100);
+    reading = Math.round(reading * 100) / 100;
+    if (maxReading > 0) reading = Math.min(Math.round(maxReading * 100) / 100, reading);
+    paragraph = Math.round(paragraph * 100) / 100;
+    if (maxParagraph > 0) paragraph = Math.min(Math.round(maxParagraph * 100) / 100, paragraph);
+    essay = Math.round(essay * 100) / 100;
+    if (maxEssay > 0) essay = Math.min(Math.round(maxEssay * 100) / 100, essay);
+    const maxTotal = Math.round((maxReading + maxParagraph + maxEssay) * 100) / 100 || 10;
     const rawTotal = Math.round((reading + paragraph + essay) * 100) / 100;
-    const total = Math.min(10, Math.round(rawTotal * 4) / 4);
+    const total = Math.min(maxTotal, Math.round(rawTotal * 4) / 4);
 
     officialScores = { reading, paragraph, essay, total };
     const baseResult = current.teacherAdjustedResult || current.aiResult;
