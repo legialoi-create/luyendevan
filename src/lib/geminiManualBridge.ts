@@ -322,6 +322,8 @@ export async function copyTextToClipboard(text: string): Promise<void> {
 export interface StitchedCompositeResult {
   blob: Blob;
   dataUrl: string;
+  extensionDataUrl: string;
+  extensionFileExt: 'jpg' | 'png';
   pageCount: number;
   width: number;
   height: number;
@@ -642,11 +644,21 @@ export async function stitchSubmissionPackageToComposite(
     if (!blob) {
       throw new Error('Không thể xuất ảnh ghép trọn bộ PNG.');
     }
-    const dataUrl = canvas.toDataURL('image/png');
+
+    // Use compact JPEG for Chrome extension IPC/storage (8-12x smaller than lossless PNG, crisp dark-on-white text)
+    let extensionDataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    if (extensionDataUrl.length > 3_200_000) {
+      extensionDataUrl = canvas.toDataURL('image/jpeg', 0.78);
+    }
+    const extensionFileExt: 'jpg' | 'png' = extensionDataUrl.startsWith('data:image/jpeg')
+      ? 'jpg'
+      : 'png';
 
     return {
       blob,
-      dataUrl,
+      dataUrl: extensionDataUrl,
+      extensionDataUrl,
+      extensionFileExt,
       pageCount: drawnPhotos.length,
       width: canvasWidth,
       height: canvasHeight,
@@ -709,12 +721,16 @@ function normalizeQuestionId(rawId: unknown, idx: number): QuestionId | null {
   ) {
     return s;
   }
-  if (/^(cau[_\s-]?1|c1|đọc hiểu.*1|doc hieu.*1)$/.test(s)) return 'reading_1';
-  if (/^(cau[_\s-]?2|c2|đọc hiểu.*2|doc hieu.*2)$/.test(s)) return 'reading_2';
-  if (/^(cau[_\s-]?3|c3|đọc hiểu.*3|doc hieu.*3)$/.test(s)) return 'reading_3';
-  if (/^(cau[_\s-]?4|c4|đọc hiểu.*4|doc hieu.*4)$/.test(s)) return 'reading_4';
-  if (/(paragraph|doan[_\s-]?van|viết đoạn)/.test(s)) return 'writing_paragraph';
-  if (/(essay|bai[_\s-]?van|viết bài)/.test(s)) return 'writing_essay';
+  if (/^(?:cau|câu)[_\s.-]*1\b|^c1\b|(?:đọc hiểu|doc hieu)[^\d]*1\b/.test(s)) return 'reading_1';
+  if (/^(?:cau|câu)[_\s.-]*2\b|^c2\b|(?:đọc hiểu|doc hieu)[^\d]*2\b/.test(s)) return 'reading_2';
+  if (/^(?:cau|câu)[_\s.-]*3\b|^c3\b|(?:đọc hiểu|doc hieu)[^\d]*3\b/.test(s)) return 'reading_3';
+  if (/^(?:cau|câu)[_\s.-]*4\b|^c4\b|(?:đọc hiểu|doc hieu)[^\d]*4\b/.test(s)) return 'reading_4';
+  if (/(paragraph|doan[_\s-]?van|đoạn[_\s-]?văn|viết đoạn|viet doan)/.test(s)) {
+    return 'writing_paragraph';
+  }
+  if (/(essay|bai[_\s-]?van|bài[_\s-]?văn|viết bài|viet bai)/.test(s)) {
+    return 'writing_essay';
+  }
   return QUESTION_DEFINITIONS[idx]?.id ?? null;
 }
 
@@ -822,9 +838,10 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
   }
 
   const objects = extractCandidateJsonObjects(trimmed);
-  const payload = objects.find(
-    (obj) => Array.isArray(obj.questions) || (obj.scores && typeof obj.scores === 'object')
-  );
+  const payload =
+    objects.find(
+      (obj) => Array.isArray(obj.questions) || (obj.scores && typeof obj.scores === 'object')
+    ) || objects[0];
 
   if (!payload) {
     throw new Error(
@@ -832,25 +849,43 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
     );
   }
 
-  const rawQuestions = Array.isArray(payload.questions) ? payload.questions : [];
   const questionById = new Map<QuestionId, Record<string, unknown>>();
-
-  rawQuestions.forEach((item, idx) => {
-    if (!item || typeof item !== 'object') return;
-    const rec = item as Record<string, unknown>;
-    const qId = normalizeQuestionId(rec.questionId ?? rec.id ?? rec.label, idx);
-    if (qId && !questionById.has(qId)) {
-      questionById.set(qId, rec);
-    }
-  });
-
-  if (questionById.size === 0) {
-    throw new Error(
-      'Khối JSON không chứa danh sách câu hỏi (reading_1..4, writing_paragraph, writing_essay).'
-    );
+  if (Array.isArray(payload.questions)) {
+    payload.questions.forEach((item, idx) => {
+      if (!item || typeof item !== 'object') return;
+      const rec = item as Record<string, unknown>;
+      const qId = normalizeQuestionId(rec.questionId ?? rec.id ?? rec.label, idx);
+      if (qId && !questionById.has(qId)) {
+        questionById.set(qId, rec);
+      }
+    });
+  } else if (payload.questions && typeof payload.questions === 'object') {
+    Object.entries(payload.questions as Record<string, unknown>).forEach(([key, val], idx) => {
+      if (!val || typeof val !== 'object') return;
+      const rec = val as Record<string, unknown>;
+      const qId = normalizeQuestionId(rec.questionId ?? rec.id ?? key, idx);
+      if (qId && !questionById.has(qId)) {
+        questionById.set(qId, rec);
+      }
+    });
   }
 
+  const hasQuestionList = questionById.size > 0;
+
   const questions: QuestionGrade[] = QUESTION_DEFINITIONS.map((def) => {
+    if (!hasQuestionList) {
+      return {
+        questionId: def.id,
+        label: def.label,
+        maxScore: def.defaultMaxScore,
+        score: 0,
+        criteria: [],
+        strengths: '',
+        improvements: '',
+        suggestion: '',
+      };
+    }
+
     const rawQ = questionById.get(def.id);
     const parsedMax = rawQ ? parseFlexibleScore(rawQ.maxScore) : null;
     // Use exam-specific maxScore returned by Gemini (including 0 when an exam omits a question);

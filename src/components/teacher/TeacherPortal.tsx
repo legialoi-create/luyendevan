@@ -33,10 +33,14 @@ import type { AnalyticsSummary, ClassInfo, IntegrityReport, TeacherExam } from '
 import { GRADE_LEVELS } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
 import {
+  autoPurgeExpiredPendingImagesFirestore,
   checkLocalSeedAvailable,
+  getExamImageStorageStatsFirestore,
   MAX_AUTO_AI_RETRIES,
+  purgeExamPendingImagesAdminFirestore,
   regradeSubmissionAdminFirestore,
   syncLocalSqliteSeedToFirestore,
+  type ExamImageStorageSummary,
   type LocalSeedCheckResult,
 } from '../../lib/firestoreStore.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
@@ -247,6 +251,12 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [copiedGemSkill, setCopiedGemSkill] = useState(false);
   const [gemSetupFeedback, setGemSetupFeedback] = useState<string | null>(null);
 
+  // Per-exam image storage cleanup ("Kết thúc thi & Xóa ảnh của đề")
+  const [examImageStats, setExamImageStats] = useState<ExamImageStorageSummary[]>([]);
+  const [examToEndImages, setExamToEndImages] = useState<ExamImageStorageSummary | null>(null);
+  const [purgingExamImages, setPurgingExamImages] = useState(false);
+  const [purgeExamImagesErr, setPurgeExamImagesErr] = useState<string | null>(null);
+
   // Congested AI retry queue state (60-minute auto-retry while Teacher Portal is open)
   const [autoRetryPaused, setAutoRetryPaused] = useState(false);
   const [retryingQueue, setRetryingQueue] = useState(false);
@@ -311,21 +321,45 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     setAnalytics(res.analytics);
   }, [token]);
 
+  const loadExamImageStats = useCallback(async () => {
+    try {
+      const stats = await getExamImageStorageStatsFirestore();
+      setExamImageStats(stats);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     void refreshCore();
     checkLocalSeedAvailable()
       .then((info) => setLocalSeedInfo(info))
       .catch(() => setLocalSeedInfo(null));
     void probeGeminiExtension(800).then((ok) => setExtensionReady(ok));
-  }, [refreshCore]);
+    void autoPurgeExpiredPendingImagesFirestore(30)
+      .then((res) => {
+        if (res.clearedImages > 0 && !unmountedRef.current) {
+          setPortalNotice(
+            `Hệ thống đã tự động dọn ${res.clearedImages} ảnh bài làm quá hạn 30 ngày (${res.clearedSubmissions} bài). Điểm số, bài gõ và nhận xét vẫn được giữ nguyên.`
+          );
+          void loadExamImageStats();
+        }
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+  }, [refreshCore, loadExamImageStats]);
 
   useEffect(() => {
     if (activeTab === 'submissions') {
       void loadSubmissions();
+      void loadExamImageStats();
+    } else if (activeTab === 'security') {
+      void loadExamImageStats();
     } else if (activeTab === 'analytics') {
       void loadAnalytics();
     }
-  }, [activeTab, loadSubmissions, loadAnalytics]);
+  }, [activeTab, loadSubmissions, loadAnalytics, loadExamImageStats]);
 
   const congestedSubmissions = dashboard?.congestedSubmissions || [];
   useEffect(() => {
@@ -1191,6 +1225,48 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             </div>
           </div>
 
+          {examImageStats.length > 0 && (
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-bold text-slate-900">
+                    Kết thúc kỳ thi &amp; Dọn ảnh bài làm theo từng đề
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Ảnh bài làm được giữ nguyên sau khi xác nhận để tránh mất ảnh nếu chấm lại, và sẽ <strong>tự động xóa sau 30 ngày</strong> nếu giáo viên quên dọn. Khi đã hoàn tất cả đề, có thể bấm xóa ngay bên dưới (điểm, bài gõ và nhận xét vẫn giữ nguyên).
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {examImageStats
+                  .filter((st) => !subExamFilter || st.examId === subExamFilter)
+                  .map((st) => (
+                    <div
+                      key={st.examId}
+                      className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs"
+                    >
+                      <span className="font-bold text-slate-900">{st.examTitle}</span>
+                      <span className="text-slate-600 tabular-nums">
+                        {st.totalImages} ảnh ({st.submissionCount} bài
+                        {st.unconfirmedCount > 0 ? ` · ${st.unconfirmedCount} bài chưa chốt` : ''})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPurgeExamImagesErr(null);
+                          setExamToEndImages(st);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Kết thúc thi &amp; Dọn ảnh đề này</span>
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
           <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-sm border-collapse">
@@ -1449,10 +1525,46 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               <p>
                 Toàn bộ đề thi, hướng dẫn chấm (bảo mật riêng cho giáo viên), lớp học, danh sách học
                 sinh, bài làm và điểm số đều được lưu trực tiếp trên Firebase Firestore, đồng bộ giữa
-                mọi thiết bị và bản triển khai Vercel. Ảnh nén bài làm chưa chốt được giữ tạm để giáo viên
-                xem hoặc gửi sang Google Gemini và tự động xóa sạch sau khi xác nhận điểm chính thức.
+                mọi thiết bị và bản triển khai Vercel. Ảnh nén bài làm được giữ nguyên ngay cả sau
+                khi xác nhận điểm (tránh mất ảnh nếu lỡ bấm chấm lại), chỉ xóa khi giáo viên bấm{' '}
+                <strong>Kết thúc thi &amp; Dọn ảnh đề này</strong> hoặc{' '}
+                <strong>tự động dọn sau 30 ngày</strong> kể từ lúc nộp bài khi giáo viên mở cổng quản trị.
               </p>
             </div>
+
+            {examImageStats.length > 0 && (
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                <p className="text-sm font-bold text-slate-900">
+                  Dung lượng ảnh đang lưu theo từng đề ({examImageStats.reduce((s, x) => s + x.totalImages, 0)} ảnh)
+                </p>
+                <div className="space-y-2">
+                  {examImageStats.map((st) => (
+                    <div
+                      key={st.examId}
+                      className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-white border border-slate-200 text-xs"
+                    >
+                      <div>
+                        <p className="font-bold text-slate-900">{st.examTitle}</p>
+                        <p className="text-slate-600 tabular-nums mt-0.5">
+                          {st.totalImages} ảnh · {st.submissionCount} bài (Đã chốt: {st.confirmedCount}, Chưa chốt: {st.unconfirmedCount})
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPurgeExamImagesErr(null);
+                          setExamToEndImages(st);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Kết thúc thi &amp; Dọn ảnh</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {localSeedInfo?.available && (
               <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 space-y-3">
@@ -1982,6 +2094,109 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
         </div>
       )}
 
+      {/* Confirm End Exam & Purge Photos Modal */}
+      {examToEndImages && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => !purgingExamImages && setExamToEndImages(null)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <h3 className="text-lg font-bold text-slate-900">
+                Kết thúc thi &amp; Xóa ảnh bài làm
+              </h3>
+              <button
+                type="button"
+                disabled={purgingExamImages}
+                onClick={() => setExamToEndImages(null)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-sm text-slate-700 leading-relaxed">
+              <p>
+                Xác nhận kết thúc kỳ thi cho đề{' '}
+                <strong className="text-slate-900">{examToEndImages.examTitle}</strong> và xóa sạch{' '}
+                <strong className="text-red-700 tabular-nums">
+                  {examToEndImages.totalImages} ảnh chữ viết tay ({examToEndImages.submissionCount} bài nộp)
+                </strong>
+                ?
+              </p>
+              {examToEndImages.unconfirmedCount > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950">
+                  <strong>Lưu ý:</strong> Đề này vẫn còn{' '}
+                  <strong className="tabular-nums">{examToEndImages.unconfirmedCount} bài chưa xác nhận điểm chính thức</strong>. Nên chấm xong hết trước khi xóa ảnh.
+                </div>
+              )}
+              <p className="text-xs text-slate-600">
+                Điểm số, phần bài làm gõ chữ, văn bản OCR và toàn bộ nhận xét của giáo viên/AI vẫn được giữ nguyên lâu dài; chỉ xóa tệp ảnh để giải phóng dung lượng Firebase.
+              </p>
+            </div>
+
+            {purgeExamImagesErr && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
+                {purgeExamImagesErr}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={purgingExamImages}
+                onClick={() => setExamToEndImages(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={purgingExamImages}
+                onClick={() => {
+                  const target = examToEndImages;
+                  setPurgingExamImages(true);
+                  setPurgeExamImagesErr(null);
+                  void purgeExamPendingImagesAdminFirestore(target.examId)
+                    .then(async (res) => {
+                      setExamToEndImages(null);
+                      setPortalNotice(
+                        `Đã kết thúc thi & dọn sạch ${res.clearedImages} ảnh (${res.clearedSubmissions} bài) của đề "${target.examTitle}". Điểm số, bài gõ và nhận xét vẫn giữ nguyên.`
+                      );
+                      await Promise.all([
+                        loadExamImageStats(),
+                        activeTab === 'submissions' ? loadSubmissions() : Promise.resolve(),
+                      ]);
+                    })
+                    .catch((err) => {
+                      setPurgeExamImagesErr(
+                        err instanceof Error ? err.message : 'Không thể dọn ảnh của đề thi.'
+                      );
+                    })
+                    .finally(() => setPurgingExamImages(false));
+                }}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {purgingExamImages ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Đang dọn ảnh...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-4 h-4" />
+                    <span>Kết thúc thi &amp; Xóa ảnh</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Submission Review Modal */}
       {reviewingSubmissionId && (
         <TeacherSubmissionReviewModal
@@ -1990,6 +2205,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
           onClose={() => setReviewingSubmissionId(null)}
           onUpdated={() => {
             void refreshCore();
+            void loadExamImageStats();
             if (activeTab === 'submissions') void loadSubmissions();
           }}
         />

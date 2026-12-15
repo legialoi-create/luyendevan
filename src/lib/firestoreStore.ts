@@ -2004,10 +2004,7 @@ export async function confirmSubmissionAdminFirestore(
 
   const histId = `gh_${Date.now()}_${generateRandomHex(4)}`;
   const noteRef = doc(db, 'submissions', submissionId, 'private', 'teacher');
-  const [noteSnap, pendingImgSnap] = await Promise.all([
-    getDoc(noteRef),
-    getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))),
-  ]);
+  const noteSnap = await getDoc(noteRef);
 
   try {
     const batch = writeBatch(db);
@@ -2020,13 +2017,8 @@ export async function confirmSubmissionAdminFirestore(
       adjustmentReason: reason,
       aiRetryPending: false,
       nextAiRetryAt: null,
-      pendingImageCount: 0,
       updatedAt: serverTimestamp(),
     });
-
-    for (const pDoc of pendingImgSnap.docs) {
-      batch.delete(pDoc.ref);
-    }
 
     if (noteSnap.exists()) {
       batch.update(noteRef, {
@@ -2059,10 +2051,238 @@ export async function confirmSubmissionAdminFirestore(
 
   await writeAuditLog('teacher', actor, 'submission_confirmed', 'submission', submissionId, {
     officialTotal: officialScores.total,
-    clearedPendingImages: pendingImgSnap.docs.length,
+    keptPendingImages: Number(current.pendingImageCount) || 0,
   });
 
   return { ok: true };
+}
+
+export interface ExamImageStorageSummary {
+  examId: string;
+  examTitle: string;
+  submissionCount: number;
+  totalImages: number;
+  confirmedCount: number;
+  unconfirmedCount: number;
+  expired30dCount: number;
+}
+
+const IMAGE_RETENTION_DAYS = 30;
+const AUTO_PURGE_THROTTLE_KEY = 'nguvan_last_30d_image_purge_at';
+const AUTO_PURGE_THROTTLE_MS = 12 * 60 * 60 * 1000;
+
+function isOlderThanDays(submittedAtIso: string | undefined, createdAtTs: unknown, days: number): boolean {
+  const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+  if (submittedAtIso) {
+    const ms = Date.parse(submittedAtIso);
+    if (Number.isFinite(ms)) return ms <= cutoff;
+  }
+  const tsIso = timestampToIso(createdAtTs);
+  if (tsIso) {
+    const ms = Date.parse(tsIso);
+    if (Number.isFinite(ms)) return ms <= cutoff;
+  }
+  return false;
+}
+
+export async function getExamImageStorageStatsFirestore(): Promise<ExamImageStorageSummary[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'submissions'), where('pendingImageCount', '>', 0), limit(500))
+    );
+    const byExam = new Map<string, ExamImageStorageSummary>();
+    for (const d of snap.docs) {
+      const s = d.data() as FirestoreSubmissionDoc;
+      const imgCount = Number(s.pendingImageCount) || 0;
+      if (imgCount <= 0) continue;
+      const existing = byExam.get(s.examId) || {
+        examId: s.examId,
+        examTitle: s.examTitle || s.examId,
+        submissionCount: 0,
+        totalImages: 0,
+        confirmedCount: 0,
+        unconfirmedCount: 0,
+        expired30dCount: 0,
+      };
+      existing.submissionCount += 1;
+      existing.totalImages += imgCount;
+      if (s.status === 'confirmed') existing.confirmedCount += 1;
+      else existing.unconfirmedCount += 1;
+      if (isOlderThanDays(s.submittedAt, s.createdAt, IMAGE_RETENTION_DAYS)) {
+        existing.expired30dCount += 1;
+      }
+      byExam.set(s.examId, existing);
+    }
+    return Array.from(byExam.values()).sort((a, b) => b.totalImages - a.totalImages);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'submissions');
+  }
+}
+
+export async function autoPurgeExpiredPendingImagesFirestore(
+  maxAgeDays = IMAGE_RETENTION_DAYS
+): Promise<{ ran: boolean; clearedSubmissions: number; clearedImages: number }> {
+  if (typeof window !== 'undefined') {
+    try {
+      const lastRun = Number(window.localStorage.getItem(AUTO_PURGE_THROTTLE_KEY) || '0');
+      if (lastRun > 0 && Date.now() - lastRun < AUTO_PURGE_THROTTLE_MS) {
+        return { ran: false, clearedSubmissions: 0, clearedImages: 0 };
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
+  let expiredSubs: Array<{ id: string; data: FirestoreSubmissionDoc }> = [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'submissions'), where('pendingImageCount', '>', 0), limit(500))
+    );
+    expiredSubs = snap.docs
+      .map((d) => ({ id: d.id, data: d.data() as FirestoreSubmissionDoc }))
+      .filter(
+        (item) =>
+          (Number(item.data.pendingImageCount) || 0) > 0 &&
+          isOlderThanDays(item.data.submittedAt, item.data.createdAt, maxAgeDays)
+      );
+  } catch {
+    return { ran: false, clearedSubmissions: 0, clearedImages: 0 };
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(AUTO_PURGE_THROTTLE_KEY, String(Date.now()));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  if (expiredSubs.length === 0) {
+    return { ran: true, clearedSubmissions: 0, clearedImages: 0 };
+  }
+
+  let clearedSubmissions = 0;
+  let clearedImages = 0;
+  let batch = writeBatch(db);
+  let opsInBatch = 0;
+
+  const flushBatch = async () => {
+    if (opsInBatch === 0) return;
+    await batch.commit();
+    batch = writeBatch(db);
+    opsInBatch = 0;
+  };
+
+  try {
+    for (const item of expiredSubs) {
+      const pendingSnap = await getDocs(
+        query(collection(db, 'submissions', item.id, 'pendingImages'), limit(30))
+      );
+      for (const pDoc of pendingSnap.docs) {
+        batch.delete(pDoc.ref);
+        opsInBatch += 1;
+        clearedImages += 1;
+        if (opsInBatch >= 420) await flushBatch();
+      }
+      batch.update(doc(db, 'submissions', item.id), {
+        pendingImageCount: 0,
+        updatedAt: serverTimestamp(),
+      });
+      opsInBatch += 1;
+      clearedSubmissions += 1;
+      if (opsInBatch >= 420) await flushBatch();
+    }
+    await flushBatch();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, 'submissions/expired/pendingImages');
+  }
+
+  if (clearedSubmissions > 0) {
+    await writeAuditLog(
+      'system',
+      getCurrentTeacherLabel(),
+      'auto_purged_30d_images',
+      'submissions',
+      'retention_30d',
+      {
+        maxAgeDays,
+        clearedSubmissions,
+        clearedImages,
+      }
+    );
+  }
+
+  return { ran: true, clearedSubmissions, clearedImages };
+}
+
+export async function purgeExamPendingImagesAdminFirestore(
+  examId: string
+): Promise<{ ok: boolean; clearedSubmissions: number; clearedImages: number }> {
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanExamId) {
+    throw new Error('Thiếu mã đề thi để dọn ảnh.');
+  }
+
+  let subDocs: Array<{ id: string; data: FirestoreSubmissionDoc }> = [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'submissions'), where('examId', '==', cleanExamId), limit(300))
+    );
+    subDocs = snap.docs
+      .map((d) => ({ id: d.id, data: d.data() as FirestoreSubmissionDoc }))
+      .filter((item) => (Number(item.data.pendingImageCount) || 0) > 0 || (item.data.images?.length ?? 0) > 0);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'submissions');
+  }
+
+  let clearedSubmissions = 0;
+  let clearedImages = 0;
+  let batch = writeBatch(db);
+  let opsInBatch = 0;
+
+  const flushBatch = async () => {
+    if (opsInBatch === 0) return;
+    await batch.commit();
+    batch = writeBatch(db);
+    opsInBatch = 0;
+  };
+
+  try {
+    for (const item of subDocs) {
+      const pendingSnap = await getDocs(
+        query(collection(db, 'submissions', item.id, 'pendingImages'), limit(30))
+      );
+      if (pendingSnap.empty && (Number(item.data.pendingImageCount) || 0) === 0) {
+        continue;
+      }
+
+      for (const pDoc of pendingSnap.docs) {
+        batch.delete(pDoc.ref);
+        opsInBatch += 1;
+        clearedImages += 1;
+        if (opsInBatch >= 420) await flushBatch();
+      }
+
+      batch.update(doc(db, 'submissions', item.id), {
+        pendingImageCount: 0,
+        updatedAt: serverTimestamp(),
+      });
+      opsInBatch += 1;
+      clearedSubmissions += 1;
+      if (opsInBatch >= 420) await flushBatch();
+    }
+
+    await flushBatch();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `submissions/exam/${cleanExamId}/pendingImages`);
+  }
+
+  await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exam_images_purged', 'exam', cleanExamId, {
+    clearedSubmissions,
+    clearedImages,
+  });
+
+  return { ok: true, clearedSubmissions, clearedImages };
 }
 
 export async function regradeSubmissionAdminFirestore(
@@ -2088,6 +2308,15 @@ export async function regradeSubmissionAdminFirestore(
   const pendingImages: PendingImageDoc[] = pendingImgSnap.docs
     .map((d) => d.data() as PendingImageDoc)
     .sort((a, b) => (a.pageOrder || 1) - (b.pageOrder || 1));
+
+  const hasTypedText = Object.values(sub.typedAnswers || {}).some(
+    (v) => typeof v === 'string' && v.trim().length > 0
+  );
+  if (pendingImages.length === 0 && !hasTypedText) {
+    throw new Error(
+      'Ảnh bài làm của kỳ thi này đã được dọn sau khi kết thúc thi và bài không có phần gõ chữ, nên hệ thống chặn chấm lại để tránh ghi 0 điểm.'
+    );
+  }
 
   type RegradeServerResponse = {
     status: 'awaiting_confirmation' | 'needs_teacher_review' | 'error';
@@ -2183,7 +2412,7 @@ export async function regradeSubmissionAdminFirestore(
     return { ok: false, outcome: 'congested', message: reasonMsg };
   }
 
-  // Graded successfully! Keep temporary pendingImages until teacher confirms official scores.
+  // Graded successfully! Keep pendingImages until teacher finishes the exam and clears its images.
   try {
     await updateDoc(subRef, {
       status: aiOutcome.status,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -79,6 +79,7 @@ export function TeacherSubmissionReviewModal({
   const [extensionReady, setExtensionReady] = useState(false);
   const [skillAutoPending, setSkillAutoPending] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const jobStartTimeoutRef = useRef<number | null>(null);
   const [downloadingExt, setDownloadingExt] = useState(false);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [stitchingImage, setStitchingImage] = useState(false);
@@ -157,7 +158,24 @@ export function TeacherSubmissionReviewModal({
         return;
       }
 
+      if (d.type === 'EXTENSION_STALE') {
+        setExtensionReady(false);
+        return;
+      }
+
+      if (d.type === 'JOB_STARTED') {
+        if (jobStartTimeoutRef.current !== null) {
+          window.clearTimeout(jobStartTimeoutRef.current);
+          jobStartTimeoutRef.current = null;
+        }
+        return;
+      }
+
       if (d.type === 'JOB_START_FAILED') {
+        if (jobStartTimeoutRef.current !== null) {
+          window.clearTimeout(jobStartTimeoutRef.current);
+          jobStartTimeoutRef.current = null;
+        }
         if (!activeJobId || d.jobId === activeJobId) {
           setSkillAutoPending(false);
           setBridgeFeedback({
@@ -219,6 +237,10 @@ export function TeacherSubmissionReviewModal({
     window.addEventListener('message', onExtMessage);
     return () => {
       mounted = false;
+      if (jobStartTimeoutRef.current !== null) {
+        window.clearTimeout(jobStartTimeoutRef.current);
+        jobStartTimeoutRef.current = null;
+      }
       window.removeEventListener('message', onExtMessage);
     };
   }, [submissionId, activeJobId, skillCommand]);
@@ -462,6 +484,18 @@ export function TeacherSubmissionReviewModal({
       setActiveJobId(jobId);
       setSkillAutoPending(true);
 
+      if (jobStartTimeoutRef.current !== null) {
+        window.clearTimeout(jobStartTimeoutRef.current);
+      }
+      jobStartTimeoutRef.current = window.setTimeout(() => {
+        jobStartTimeoutRef.current = null;
+        setSkillAutoPending(false);
+        setBridgeFeedback({
+          tone: 'warning',
+          text: 'Tiện ích chưa phản hồi để mở tab Gemini (thường do vừa cập nhật/tải lại tiện ích). Cô/thầy bấm F5 tải lại trang web này rồi thử bấm lại nhé!',
+        });
+      }, 3500);
+
       window.postMessage(
         {
           source: 'NGU_VAN_APP',
@@ -471,8 +505,8 @@ export function TeacherSubmissionReviewModal({
           studentName: detail.studentName,
           geminiUrl: gemUrl,
           skillCommand,
-          imageDataUrl: result.dataUrl,
-          imageFileName: `${detail.className}_${safeStudent}_tron_bo_bai_lam.png`,
+          imageDataUrl: result.extensionDataUrl,
+          imageFileName: `${detail.className}_${safeStudent}_tron_bo_bai_lam.${result.extensionFileExt}`,
         },
         '*'
       );
@@ -482,6 +516,10 @@ export function TeacherSubmissionReviewModal({
         text: `Đang mở Google Gemini, dán ảnh trọn bộ và gọi ${skillCommand}... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
       });
     } catch (err) {
+      if (jobStartTimeoutRef.current !== null) {
+        window.clearTimeout(jobStartTimeoutRef.current);
+        jobStartTimeoutRef.current = null;
+      }
       setSkillAutoPending(false);
       setBridgeFeedback({
         tone: 'warning',
@@ -637,10 +675,10 @@ export function TeacherSubmissionReviewModal({
                   <span className="text-[11px] text-slate-500">
                     {extensionReady
                       ? 'Tiện ích 1 chạm đang bật'
-                      : detail.status === 'confirmed'
-                        ? 'Bài đã chốt (ảnh tạm đã tự xóa)'
-                        : imageAttachmentCount > 0
-                          ? `Đề + Đáp án + ${imageAttachmentCount} ảnh bài làm`
+                      : imageAttachmentCount > 0
+                        ? `Đề + Đáp án + ${imageAttachmentCount} ảnh bài làm`
+                        : detail.status === 'confirmed'
+                          ? 'Bài đã chốt (ảnh đã dọn sau kỳ thi)'
                           : 'Đề + Đáp án + Bài gõ sẵn'}
                   </span>
                 </div>

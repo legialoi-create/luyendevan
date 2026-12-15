@@ -1,15 +1,42 @@
 const JOB_STORAGE_KEY = 'nguvan_active_gemini_job';
 const JOB_TTL_MS = 10 * 60 * 1000;
+let inMemoryJob = null;
+
+async function saveActiveJob(job) {
+  inMemoryJob = job;
+  try {
+    await chrome.storage.local.set({ [JOB_STORAGE_KEY]: job });
+  } catch (err) {
+    console.warn('Could not persist job to chrome.storage.local, using in-memory job:', err);
+  }
+}
+
+async function clearActiveJob() {
+  inMemoryJob = null;
+  try {
+    await chrome.storage.local.remove(JOB_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
 
 async function getActiveJob() {
-  const data = await chrome.storage.local.get(JOB_STORAGE_KEY);
-  const job = data[JOB_STORAGE_KEY];
-  if (!job) return null;
-  if (Date.now() - (job.createdAt || 0) > JOB_TTL_MS) {
-    await chrome.storage.local.remove(JOB_STORAGE_KEY);
-    return null;
+  if (inMemoryJob && Date.now() - (inMemoryJob.createdAt || 0) <= JOB_TTL_MS) {
+    return inMemoryJob;
   }
-  return job;
+  try {
+    const data = await chrome.storage.local.get(JOB_STORAGE_KEY);
+    const job = data[JOB_STORAGE_KEY];
+    if (!job) return null;
+    if (Date.now() - (job.createdAt || 0) > JOB_TTL_MS) {
+      await clearActiveJob();
+      return null;
+    }
+    inMemoryJob = job;
+    return job;
+  } catch {
+    return inMemoryJob;
+  }
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -25,11 +52,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ? payload.geminiUrl
           : 'https://gemini.google.com/app';
 
-      const createdTab = await chrome.tabs.create({
-        url: targetUrl,
-        active: true,
-      });
-
       const job = {
         jobId: payload.jobId,
         submissionId: payload.submissionId,
@@ -40,15 +62,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             : '@cham-ngu-van-thcs',
         promptText: payload.promptText || '',
         imageDataUrl: payload.imageDataUrl || '',
-        imageFileName: payload.imageFileName || 'bai_lam_tron_bo.png',
+        imageFileName: payload.imageFileName || 'bai_lam_tron_bo.jpg',
         sourceTabId,
         sourceFrameId,
-        geminiTabId: createdTab.id,
-        stage: 'awaiting_automation',
+        geminiTabId: null,
+        stage: 'opening_tab',
         createdAt: Date.now(),
       };
 
-      await chrome.storage.local.set({ [JOB_STORAGE_KEY]: job });
+      // Cache in memory immediately before creating the tab so fast-loading Gemini tab finds it immediately
+      inMemoryJob = job;
+
+      const createdTab = await chrome.tabs.create({
+        url: targetUrl,
+        active: true,
+      });
+
+      job.geminiTabId = createdTab.id;
+      job.stage = 'awaiting_automation';
+      await saveActiveJob(job);
+
       sendResponse({ ok: true, geminiTabId: createdTab.id });
     })().catch((err) => {
       sendResponse({ ok: false, error: err?.message || 'Không thể mở tab Gemini.' });
@@ -60,7 +93,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const job = await getActiveJob();
       const tabId = sender.tab?.id;
-      if (!job || !tabId || job.geminiTabId !== tabId) {
+      if (!job || !tabId || (job.geminiTabId !== null && job.geminiTabId !== tabId)) {
         sendResponse({ ok: false, job: null });
         return;
       }
@@ -73,9 +106,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const job = await getActiveJob();
       if (job && job.jobId === message.jobId) {
-        await chrome.storage.local.set({
-          [JOB_STORAGE_KEY]: { ...job, stage: message.stage },
-        });
+        await saveActiveJob({ ...job, stage: message.stage });
       }
       sendResponse({ ok: true });
     })();
@@ -108,7 +139,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       }
 
-      await chrome.storage.local.remove(JOB_STORAGE_KEY);
+      await clearActiveJob();
       sendResponse({ ok: true });
     })();
     return true;
@@ -134,7 +165,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             // Ignore closed source tab
           }
         }
-        await chrome.storage.local.remove(JOB_STORAGE_KEY);
+        await clearActiveJob();
       }
       sendResponse({ ok: true });
     })();
