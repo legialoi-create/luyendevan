@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Ngữ Văn THCS – Trợ lý chấm Skill Gemini",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Tự động mở Google Gemini, dán ảnh trọn bộ bài làm, gọi skill @cham-ngu-van-thcs và gửi điểm JSON về lại ứng dụng Luyện tập Ngữ văn.",
   "permissions": ["tabs", "storage"],
   "host_permissions": [

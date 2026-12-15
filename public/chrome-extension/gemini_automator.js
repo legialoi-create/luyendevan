@@ -28,13 +28,13 @@
         'right:20px',
         'bottom:20px',
         'z-index:2147483647',
-        'max-width:360px',
+        'max-width:390px',
         'background:#0f172a',
         'color:#f8fafc',
         'border:1px solid #334155',
         'border-radius:14px',
         'padding:14px 16px',
-        'box-shadow:0 12px 32px rgba(15,23,42,0.35)',
+        'box-shadow:0 12px 32px rgba(15,23,42,0.38)',
         'font-family:system-ui,-apple-system,sans-serif',
         'font-size:13px',
         'line-height:1.45',
@@ -52,23 +52,33 @@
     body.textContent = text;
     box.appendChild(body);
 
-    if (opts.onCancel) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.textContent = opts.cancelLabel || 'Hủy tự động';
-      btn.style.cssText = [
-        'margin-top:10px',
-        'padding:5px 10px',
-        'border-radius:8px',
-        'border:1px solid #475569',
-        'background:#1e293b',
-        'color:#f8fafc',
-        'font-size:12px',
-        'font-weight:600',
-        'cursor:pointer',
-      ].join(';');
-      btn.onclick = opts.onCancel;
-      box.appendChild(btn);
+    const actions = Array.isArray(opts.actions) ? opts.actions : [];
+    if (actions.length > 0 || opts.onCancel) {
+      const btnRow = document.createElement('div');
+      btnRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;';
+
+      for (const act of actions) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = act.label;
+        b.style.cssText = act.primary
+          ? 'padding:6px 11px;border-radius:8px;border:1px solid #2563eb;background:#2563eb;color:#ffffff;font-size:12px;font-weight:700;cursor:pointer;'
+          : 'padding:6px 11px;border-radius:8px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer;';
+        b.onclick = act.onClick;
+        btnRow.appendChild(b);
+      }
+
+      if (opts.onCancel) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = opts.cancelLabel || 'Hủy tự động';
+        btn.style.cssText =
+          'padding:6px 11px;border-radius:8px;border:1px solid #475569;background:#1e293b;color:#cbd5e1;font-size:12px;font-weight:600;cursor:pointer;';
+        btn.onclick = opts.onCancel;
+        btnRow.appendChild(btn);
+      }
+
+      box.appendChild(btnRow);
     }
   }
 
@@ -142,14 +152,24 @@
       if (!isElementVisible(btn)) continue;
       const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
       const matTooltip = (btn.getAttribute('mattooltip') || '').toLowerCase();
+      const testId = (btn.getAttribute('data-test-id') || '').toLowerCase();
+      const cls = (btn.className || '').toLowerCase();
+      const iconText = (btn.textContent || '').trim().toLowerCase();
       if (
         aria.includes('stop') ||
         aria.includes('dừng') ||
         matTooltip.includes('stop') ||
-        matTooltip.includes('dừng')
+        matTooltip.includes('dừng') ||
+        testId.includes('stop') ||
+        cls.includes('stop-button') ||
+        iconText === 'stop' ||
+        iconText === 'stop_circle'
       ) {
         return true;
       }
+    }
+    if (document.querySelector('[aria-busy="true"][role="progressbar"], .loading-spinner, mat-spinner')) {
+      return true;
     }
     return false;
   }
@@ -168,37 +188,216 @@
     return [];
   }
 
-  function hasValidResultJson(text) {
-    if (!text || text.length < 40) return false;
-    const hasQuestionsKey = text.includes('"questions"') || text.includes('"scores"');
-    if (!hasQuestionsKey) return false;
+  function collectTextDeep(root) {
+    if (!root) return '';
+    const chunks = [];
 
+    function walk(node) {
+      if (!node) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const val = node.nodeValue || '';
+        if (val) chunks.push(val);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) {
+        return;
+      }
+
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const tag = (node.tagName || '').toLowerCase();
+        const cls = typeof node.className === 'string' ? node.className.toLowerCase() : '';
+        if (
+          tag === 'script' ||
+          tag === 'style' ||
+          tag === 'svg' ||
+          tag === 'mat-icon' ||
+          tag === 'button' ||
+          tag === 'model-thoughts' ||
+          cls.includes('thoughts-container') ||
+          cls.includes('thought-process')
+        ) {
+          return;
+        }
+      }
+
+      if (node.shadowRoot) {
+        walk(node.shadowRoot);
+      }
+
+      const children = node.childNodes;
+      for (let i = 0; i < children.length; i++) {
+        walk(children[i]);
+      }
+
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const tag = (node.tagName || '').toLowerCase();
+        if (tag === 'p' || tag === 'div' || tag === 'li' || tag === 'br' || tag === 'pre' || tag === 'tr') {
+          chunks.push('\n');
+        }
+      }
+    }
+
+    walk(root);
+    return chunks.join('');
+  }
+
+  function tryParseGradeJsonSnippet(snippet) {
+    if (!snippet || snippet.length < 20) return null;
+    const cleaned = snippet
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
+      .trim();
+
+    const attempts = [
+      cleaned,
+      cleaned.replace(/,\s*([}\]])/g, '$1'),
+      cleaned
+        .replace(/:\s*(\d+),(\d+)(\s*[,}\]])/g, ': $1.$2$3')
+        .replace(/,\s*([}\]])/g, '$1'),
+    ];
+
+    for (const attempt of attempts) {
+      try {
+        const parsed = JSON.parse(attempt);
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          !Array.isArray(parsed) &&
+          (Array.isArray(parsed.questions) ||
+            (parsed.scores && typeof parsed.scores === 'object'))
+        ) {
+          return parsed;
+        }
+      } catch {
+        // Try next normalization
+      }
+    }
+    return null;
+  }
+
+  function extractBalancedBraceSpans(text) {
+    const spans = [];
+    const len = text.length;
+    const stack = [];
+    let inString = false;
+    let escaped = false;
+
+    for (let i = 0; i < len; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        stack.push(i);
+      } else if (ch === '}' && stack.length > 0) {
+        const start = stack.pop();
+        if (i - start >= 30) {
+          spans.push(text.slice(start, i + 1));
+        }
+      }
+    }
+    return spans;
+  }
+
+  function extractValidResultJsonObject(text) {
+    if (!text || text.length < 30) return null;
+    if (!text.includes('"questions"') && !text.includes('"scores"')) return null;
+
+    // 1. Check fenced markdown code blocks (from last to first)
+    const fenceMatches = [];
     const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
     let m;
     while ((m = fenceRegex.exec(text)) !== null) {
-      try {
-        const parsed = JSON.parse((m[1] || '').trim());
-        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.questions)) {
-          return true;
-        }
-      } catch {
-        // Still streaming or malformed block
+      if (m[1]) fenceMatches.push(m[1].trim());
+    }
+    for (let i = fenceMatches.length - 1; i >= 0; i--) {
+      const parsed = tryParseGradeJsonSnippet(fenceMatches[i]);
+      if (parsed) return parsed;
+    }
+
+    // 2. Check all balanced { ... } JSON spans (from last/innermost or outer end backwards)
+    const spans = extractBalancedBraceSpans(text);
+    for (let i = spans.length - 1; i >= 0; i--) {
+      if (!spans[i].includes('"questions"') && !spans[i].includes('"scores"')) continue;
+      const parsed = tryParseGradeJsonSnippet(spans[i]);
+      if (parsed) return parsed;
+    }
+
+    return null;
+  }
+
+  function gatherCandidateTextsFromRoot(root) {
+    const texts = [];
+    if (!root) return texts;
+
+    // First priority: explicit code blocks inside response (skip Copy/language UI noise)
+    const codeNodes = root.querySelectorAll(
+      'code-block, pre, code, .code-container, .cm-content, [data-test-id*="code"]'
+    );
+    for (let i = codeNodes.length - 1; i >= 0; i--) {
+      const node = codeNodes[i];
+      const deep = collectTextDeep(node).trim();
+      if (deep) texts.push(deep);
+      const tc = (node.textContent || '').trim();
+      if (tc && tc !== deep) texts.push(tc);
+    }
+
+    // Second priority: message body containers (excluding thoughts)
+    const bodyNodes = root.querySelectorAll('message-content, .model-response-text, .markdown');
+    for (let i = bodyNodes.length - 1; i >= 0; i--) {
+      const node = bodyNodes[i];
+      const deep = collectTextDeep(node).trim();
+      if (deep) texts.push(deep);
+      const it = (node.innerText || '').trim();
+      if (it && it !== deep) texts.push(it);
+    }
+
+    // Third priority: root itself
+    const rootDeep = collectTextDeep(root).trim();
+    if (rootDeep) texts.push(rootDeep);
+    const rootInner = (root.innerText || '').trim();
+    if (rootInner && rootInner !== rootDeep) texts.push(rootInner);
+    const rootTc = (root.textContent || '').trim();
+    if (rootTc && rootTc !== rootDeep && rootTc !== rootInner) texts.push(rootTc);
+
+    return texts;
+  }
+
+  function findValidGradeFromResponseOrPage(latestEl) {
+    if (latestEl) {
+      const localTexts = gatherCandidateTextsFromRoot(latestEl);
+      for (const txt of localTexts) {
+        const parsed = extractValidResultJsonObject(txt);
+        if (parsed) return { parsed, rawSourceText: txt };
       }
     }
 
-    const first = text.indexOf('{');
-    const last = text.lastIndexOf('}');
-    if (first >= 0 && last > first) {
-      try {
-        const parsed = JSON.parse(text.slice(first, last + 1));
-        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.questions)) {
-          return true;
-        }
-      } catch {
-        // Still streaming
-      }
+    // Fallback: check Canvas / side editor / any code-block across the page
+    const pageCodeNodes = document.querySelectorAll(
+      'immersive-editor, [class*="canvas"], code-block, pre, .cm-content'
+    );
+    for (let i = pageCodeNodes.length - 1; i >= 0; i--) {
+      const node = pageCodeNodes[i];
+      const deep = collectTextDeep(node).trim();
+      const parsedDeep = extractValidResultJsonObject(deep);
+      if (parsedDeep) return { parsed: parsedDeep, rawSourceText: deep };
+
+      const tc = (node.textContent || '').trim();
+      const parsedTc = extractValidResultJsonObject(tc);
+      if (parsedTc) return { parsed: parsedTc, rawSourceText: tc };
     }
-    return false;
+
+    return null;
   }
 
   function insertTextIntoComposer(composer, text) {
@@ -230,6 +429,29 @@
         })
       );
     }
+  }
+
+  async function submitFollowUpMessage(text) {
+    const composer = findComposer();
+    if (!composer) return false;
+    insertTextIntoComposer(composer, text);
+    await sleep(300);
+    const sendBtn = findSendButton();
+    if (sendBtn && isButtonEnabled(sendBtn)) {
+      sendBtn.click();
+      return true;
+    }
+    composer.focus();
+    composer.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+      })
+    );
+    return true;
   }
 
   async function tryAttachImage(composer, file) {
@@ -316,6 +538,19 @@
       removeOverlay();
     };
 
+    const deliverParsedResult = async (parsedObj) => {
+      const normalizedFencedPayload = `\`\`\`json\n${JSON.stringify(parsedObj, null, 2)}\n\`\`\``;
+      showOverlay('Đã nhận đủ điểm JSON! Đang tự động đổ về sổ điểm...', {
+        title: 'Hoàn tất chấm bài',
+      });
+      await chrome.runtime.sendMessage({
+        type: 'GEMINI_RESULT_READY',
+        jobId: job.jobId,
+        rawText: normalizedFencedPayload,
+      });
+      removeOverlay(2500);
+    };
+
     try {
       showOverlay(
         `Đang chờ khung chat Gemini sẵn sàng cho bài của ${job.studentName || 'học sinh'}...`,
@@ -366,7 +601,6 @@
         });
       }
 
-      // Wait briefly for image upload / send button readiness, then click Send
       if (attached) {
         let sendBtn = null;
         for (let i = 0; i < 20 && !cancelled; i++) {
@@ -402,11 +636,12 @@
         { onCancel }
       );
 
-      // Watch for Gemini's response to complete and contain valid JSON
       let settledTicks = 0;
+      let lastSnapshot = '';
+      let stableTextTicks = 0;
       let noJsonWarningShown = false;
 
-      for (let tick = 0; tick < 200 && !cancelled; tick++) {
+      for (let tick = 0; tick < 240 && !cancelled; tick++) {
         await sleep(900);
 
         const responses = getModelResponseElements();
@@ -415,31 +650,70 @@
         }
 
         const latestEl = responses[responses.length - 1];
-        const latestText = (latestEl?.innerText || latestEl?.textContent || '').trim();
+        const latestText = (collectTextDeep(latestEl) || latestEl?.innerText || '').trim();
         const streaming = isGeminiStreaming();
 
-        if (!streaming && latestText.length > 30) {
-          if (hasValidResultJson(latestText)) {
+        if (latestText && latestText === lastSnapshot) {
+          stableTextTicks += 1;
+        } else {
+          lastSnapshot = latestText;
+          stableTextTicks = 0;
+        }
+
+        if (!streaming && latestText.length > 30 && stableTextTicks >= 1) {
+          const found = findValidGradeFromResponseOrPage(latestEl);
+          if (found) {
             settledTicks += 1;
             if (settledTicks >= 2) {
-              showOverlay('Đã nhận đủ điểm JSON! Đang tự động đổ về sổ điểm...', {
-                title: 'Hoàn tất chấm bài',
-              });
-              await chrome.runtime.sendMessage({
-                type: 'GEMINI_RESULT_READY',
-                jobId: job.jobId,
-                rawText: latestText,
-              });
-              removeOverlay(2500);
+              await deliverParsedResult(found.parsed);
               return;
             }
           } else {
             settledTicks = 0;
-            if (!noJsonWarningShown && tick > 5) {
+            // Wait until Gemini has stopped generating & text has been stable for ~7 seconds
+            if (!noJsonWarningShown && stableTextTicks >= 7) {
               noJsonWarningShown = true;
               showOverlay(
-                'Gemini đã trả lời nhưng chưa thấy khối ```json ... ```. Cô/thầy có thể nhắn thêm "Xuất khối json theo skill" — tiện ích vẫn đang chờ để tự kéo điểm về.',
-                { onCancel }
+                'Gemini đã trả lời xong nhưng chưa thấy khối ```json ... ```. Cô/thầy có thể bấm nút dưới để tự nhắc Gemini xuất khối JSON theo đúng skill:',
+                {
+                  onCancel,
+                  actions: [
+                    {
+                      label: 'Tự nhắc Gemini xuất JSON',
+                      primary: true,
+                      onClick: async () => {
+                        noJsonWarningShown = false;
+                        stableTextTicks = 0;
+                        settledTicks = 0;
+                        showOverlay(
+                          'Đang gửi yêu cầu xuất khối JSON theo đúng biểu điểm bài này...',
+                          { onCancel }
+                        );
+                        await submitFollowUpMessage(
+                          'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối ```json ... ``` đúng mẫu của skill (gồm ocr, scores, questions có đúng maxScore thực tế & score từng câu, summary) để hệ thống lấy điểm về.'
+                        );
+                      },
+                    },
+                    {
+                      label: 'Quét lại JSON ngay',
+                      primary: false,
+                      onClick: async () => {
+                        const res = getModelResponseElements();
+                        const latest = res[res.length - 1];
+                        const retryFound = findValidGradeFromResponseOrPage(latest);
+                        if (retryFound) {
+                          cancelled = true;
+                          await deliverParsedResult(retryFound.parsed);
+                        } else {
+                          showOverlay(
+                            'Vẫn chưa tìm thấy khối JSON hợp lệ trên trang. Hãy bấm "Tự nhắc Gemini xuất JSON" hoặc copy khối JSON dán tay vào ô nhận điểm trên web.',
+                            { onCancel }
+                          );
+                        }
+                      },
+                    },
+                  ],
+                }
               );
             }
           }

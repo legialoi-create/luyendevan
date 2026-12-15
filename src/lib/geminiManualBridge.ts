@@ -718,6 +718,39 @@ function normalizeQuestionId(rawId: unknown, idx: number): QuestionId | null {
   return QUESTION_DEFINITIONS[idx]?.id ?? null;
 }
 
+function extractBalancedBraceSpans(text: string): string[] {
+  const spans: string[] = [];
+  const stack: number[] = [];
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      stack.push(i);
+    } else if (ch === '}' && stack.length > 0) {
+      const start = stack.pop()!;
+      if (i - start >= 30) {
+        spans.push(text.slice(start, i + 1));
+      }
+    }
+  }
+  return spans;
+}
+
 function extractCandidateJsonObjects(rawText: string): Record<string, unknown>[] {
   const candidates: string[] = [];
 
@@ -730,17 +763,22 @@ function extractCandidateJsonObjects(rawText: string): Record<string, unknown>[]
   }
   candidates.reverse();
 
-  const firstBrace = rawText.indexOf('{');
-  const lastBrace = rawText.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    candidates.push(rawText.slice(firstBrace, lastBrace + 1).trim());
+  const braceSpans = extractBalancedBraceSpans(rawText);
+  for (let i = braceSpans.length - 1; i >= 0; i--) {
+    candidates.push(braceSpans[i].trim());
   }
 
   const parsedObjects: Record<string, unknown>[] = [];
   for (const snippet of candidates) {
+    const cleaned = snippet
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/[\u00A0\u200B\uFEFF]/g, ' ');
     const attempts = [
-      snippet,
-      snippet.replace(/:\s*(\d+),(\d+)(\s*[,}\]])/g, ': $1.$2$3'),
+      cleaned,
+      cleaned.replace(/,\s*([}\]])/g, '$1'),
+      cleaned
+        .replace(/:\s*(\d+),(\d+)(\s*[,}\]])/g, ': $1.$2$3')
+        .replace(/,\s*([}\]])/g, '$1'),
     ];
     for (const textAttempt of attempts) {
       try {
