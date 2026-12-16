@@ -458,7 +458,21 @@
     return true;
   }
 
-  async function tryAttachImage(composer, file) {
+  async function tryAttachImage(composer, file, rawDataUrl, fileName) {
+    // Prefer MAIN-world injection via background scripting (bypasses Chrome isolated-world DataTransfer stripping)
+    try {
+      const mainRes = await chrome.runtime.sendMessage({
+        type: 'ATTACH_IMAGE_MAIN_WORLD',
+        imageDataUrl: rawDataUrl,
+        fileName: fileName || file.name,
+      });
+      if (mainRes?.ok && mainRes?.attached) {
+        return true;
+      }
+    } catch {
+      // Fall back to isolated-world strategies below
+    }
+
     const dt = new DataTransfer();
     dt.items.add(file);
 
@@ -585,7 +599,7 @@
 
       showOverlay('Đang tự động dán ảnh trọn bộ bài làm vào Gemini...', { onCancel });
       const imageFile = dataUrlToFile(job.imageDataUrl, job.imageFileName);
-      const attached = await tryAttachImage(composer, imageFile);
+      const attached = await tryAttachImage(composer, imageFile, job.imageDataUrl, job.imageFileName);
 
       if (cancelled) return;
 
@@ -743,7 +757,7 @@
       if (res?.ok && res.job) {
         clearInterval(probeTimer);
         void runAutomation(res.job);
-      } else if (attempts >= 10) {
+      } else if (attempts >= 24) {
         clearInterval(probeTimer);
       }
     });

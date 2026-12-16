@@ -489,7 +489,7 @@ export function TeacherSubmissionReviewModal({
           needsExtensionHelp: true,
           text: 'Tiện ích chưa phản hồi để mở tab Gemini (thường do vừa cập nhật/tải lại tiện ích). Cô/thầy bấm F5 tải lại trang web này rồi bấm lại "AI chấm" nhé!',
         });
-      }, 3500);
+      }, 5000);
 
       window.postMessage(
         {

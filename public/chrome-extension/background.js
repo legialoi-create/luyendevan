@@ -190,4 +190,131 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })();
     return true;
   }
+
+  if (message.type === 'ATTACH_IMAGE_MAIN_WORLD') {
+    (async () => {
+      const tabId = sender.tab?.id;
+      if (!tabId || !message.imageDataUrl) {
+        sendResponse({ ok: false, attached: false });
+        return;
+      }
+
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        args: [message.imageDataUrl, message.fileName || 'bai_lam_tron_bo.jpg'],
+        func: async (dataUrl, fileName) => {
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const queryAllDeep = (selector, root = document) => {
+            const out = [];
+            const visit = (node) => {
+              if (!node || !node.querySelectorAll) return;
+              try {
+                out.push(...node.querySelectorAll(selector));
+              } catch {
+                // ignore invalid selector in shadow root
+              }
+              const all = node.querySelectorAll('*');
+              for (const el of all) {
+                if (el.shadowRoot) visit(el.shadowRoot);
+              }
+            };
+            visit(root);
+            return out;
+          };
+
+          const countPreviews = () =>
+            queryAllDeep(
+              'uploader-file-preview, [data-test-id*="file-preview"], .file-preview, img[src^="blob:"], [data-test-id*="image-preview"], .attachment-preview'
+            ).length;
+
+          const findComposer = () => {
+            const sels = [
+              'rich-textarea div[contenteditable="true"]',
+              'div.ql-editor[contenteditable="true"]',
+              'div[role="textbox"][contenteditable="true"]',
+              'textarea[aria-label]',
+            ];
+            for (const sel of sels) {
+              for (const el of queryAllDeep(sel)) {
+                const rect = el.getBoundingClientRect();
+                if (rect.width > 40 && rect.height > 15) return el;
+              }
+            }
+            return null;
+          };
+
+          const composer = findComposer();
+          if (!composer) return { attached: false, reason: 'no_composer' };
+
+          const parts = String(dataUrl).split(',');
+          const mimeMatch = (parts[0] || '').match(/:(.*?);/);
+          const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+          const bstr = atob(parts[1] || '');
+          const u8 = new Uint8Array(bstr.length);
+          for (let i = 0; i < bstr.length; i++) u8[i] = bstr.charCodeAt(i);
+          const file = new File([u8], fileName, { type: mime });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+
+          const before = countPreviews();
+
+          // 1. MAIN-world Paste event on composer
+          composer.focus();
+          const pasteEvt = new ClipboardEvent('paste', {
+            bubbles: true,
+            cancelable: true,
+            clipboardData: dt,
+          });
+          composer.dispatchEvent(pasteEvt);
+          await sleep(1100);
+          if (countPreviews() > before) return { attached: true, via: 'main_paste' };
+
+          // 2. MAIN-world Drop event on composer wrapper
+          const dropTarget = composer.closest('rich-textarea') || composer.parentElement || composer;
+          const dropEvt = new DragEvent('drop', {
+            bubbles: true,
+            cancelable: true,
+            dataTransfer: dt,
+          });
+          dropTarget.dispatchEvent(dropEvt);
+          await sleep(1000);
+          if (countPreviews() > before) return { attached: true, via: 'main_drop' };
+
+          // 3. Deep file input search (existing or revealed via upload button)
+          let inputs = queryAllDeep('input[type="file"]');
+          if (inputs.length === 0) {
+            const uploadBtns = queryAllDeep(
+              'button[aria-label*="Upload"], button[aria-label*="Tải"], button[aria-label*="Add file"], button[aria-label*="Thêm"], [data-test-id*="upload"], [data-test-id*="add-file"]'
+            );
+            for (const btn of uploadBtns) {
+              const rect = btn.getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) {
+                btn.click();
+                await sleep(350);
+                inputs = queryAllDeep('input[type="file"]');
+                if (inputs.length > 0) break;
+              }
+            }
+          }
+          if (inputs.length > 0) {
+            const input = inputs[inputs.length - 1];
+            input.files = dt.files;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            await sleep(900);
+            if (countPreviews() > before) return { attached: true, via: 'main_input' };
+            return { attached: true, via: 'main_input_assumed' };
+          }
+
+          return { attached: false, reason: 'no_preview' };
+        },
+      });
+
+      const outcome = results?.[0]?.result || { attached: false };
+      sendResponse({ ok: true, ...outcome });
+    })().catch((err) => {
+      sendResponse({ ok: false, attached: false, error: err?.message || 'exec_failed' });
+    });
+    return true;
+  }
 });
