@@ -294,7 +294,7 @@ export function StudentHome({
         </h1>
         <p className="text-base sm:text-[17px] text-slate-700 leading-relaxed max-w-2xl">
           Chào mừng em đến với hệ thống luyện tập Ngữ văn THCS. Hãy chọn đúng khối, lớp, họ tên và đề
-          ôn luyện để làm bài và nhận góp ý từ AI nhé!
+          ôn luyện để làm bài và nộp cho giáo viên chấm nhé!
         </p>
       </section>
 
@@ -612,7 +612,7 @@ export function StudentHome({
               <ol className="space-y-1.5 text-xs sm:text-sm text-slate-600 leading-relaxed">
                 <li>1. Đọc nguyên văn đề bài và viết bài làm vào vở hoặc tệp Word/PDF.</li>
                 <li>2. Bấm nút Nộp bài ngay dưới đề để chụp ảnh từng trang hoặc đính kèm tệp.</li>
-                <li>3. AI nhận diện chữ viết, chấm theo biểu điểm và gửi giáo viên xác nhận.</li>
+                <li>3. Bài làm được lưu an toàn và chuyển đến giáo viên chấm điểm, nhận xét.</li>
               </ol>
             </div>
           </div>

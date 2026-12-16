@@ -1,10 +1,42 @@
-import { ThinkingLevel, Type } from '@google/genai';
 import mammoth from 'mammoth';
 import type { ExamQuestion, QuestionId } from '../../src/types.js';
 import { QUESTION_DEFINITIONS } from '../../src/types.js';
 import { createAiClientForKey, getGeminiApiKeys } from './geminiGrading.js';
 
 const GEMINI_DOC_MODEL = 'gemini-4-hydrogen';
+
+export interface AiQuotaCooldownInfo {
+  quotaExhausted: boolean;
+  isAuthOrKeyError: boolean;
+  httpStatus: number;
+  retryAtIso: string | null;
+  retryAtDisplay: string | null;
+  retryAfterText: string | null;
+  reason: string;
+}
+
+export class DocSplitterAiError extends Error {
+  readonly cooldown: AiQuotaCooldownInfo;
+  constructor(cooldown: AiQuotaCooldownInfo) {
+    super(cooldown.reason);
+    this.name = 'DocSplitterAiError';
+    this.cooldown = cooldown;
+  }
+}
+
+let cachedDocSplitterCooldown: AiQuotaCooldownInfo | null = null;
+
+export function getDocSplitterAiCooldown(): AiQuotaCooldownInfo | null {
+  if (!cachedDocSplitterCooldown) return null;
+  if (cachedDocSplitterCooldown.retryAtIso) {
+    const retryMs = Date.parse(cachedDocSplitterCooldown.retryAtIso);
+    if (Number.isFinite(retryMs) && Date.now() >= retryMs) {
+      cachedDocSplitterCooldown = null;
+      return null;
+    }
+  }
+  return cachedDocSplitterCooldown;
+}
 
 export interface ParsedExamEntry {
   examNumber: number;
@@ -209,9 +241,211 @@ interface AiDocSplitResponse {
   }>;
 }
 
+function formatVnDateOnly(ms: number): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(ms));
+}
+
+function formatVnClockDisplay(targetMs: number, nowMs: number): string {
+  const timeStr = new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(targetMs));
+  const dateStr = new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(new Date(targetMs));
+
+  const todayVn = formatVnDateOnly(nowMs);
+  const tomorrowVn = formatVnDateOnly(nowMs + 24 * 60 * 60 * 1000);
+  const targetVn = formatVnDateOnly(targetMs);
+
+  if (targetVn === todayVn) {
+    return `${timeStr} hôm nay (${dateStr}, giờ VN)`;
+  }
+  if (targetVn === tomorrowVn) {
+    return `${timeStr} ngày mai (${dateStr}, giờ VN)`;
+  }
+  return `${timeStr} ngày ${dateStr} (giờ VN)`;
+}
+
+function formatDurationVi(ms: number): string {
+  const totalSec = Math.max(1, Math.ceil(ms / 1000));
+  if (totalSec < 60) {
+    return `khoảng ${totalSec} giây`;
+  }
+  const totalMin = Math.ceil(totalSec / 60);
+  if (totalMin < 60) {
+    return `khoảng ${totalMin} phút`;
+  }
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  return mins > 0 ? `khoảng ${hours} giờ ${mins} phút` : `khoảng ${hours} giờ`;
+}
+
+function getNextPacificMidnightMs(nowMs: number): number {
+  const pacDateStr = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(nowMs));
+  const [yStr, mStr, dStr] = pacDateStr.split('-');
+  const nextUtcMidnight = new Date(Date.UTC(Number(yStr), Number(mStr) - 1, Number(dStr) + 1));
+  const ny = nextUtcMidnight.getUTCFullYear();
+  const nm = nextUtcMidnight.getUTCMonth();
+  const nd = nextUtcMidnight.getUTCDate();
+
+  // Guess 08:01 UTC (00:01 PST) and adjust by -1h if Pacific is in PDT (UTC-7)
+  let candidate = Date.UTC(ny, nm, nd, 8, 1, 0);
+  const pacHourStr = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    hour: '2-digit',
+    hour12: false,
+  }).format(new Date(candidate));
+  if (Number(pacHourStr) === 1) {
+    candidate -= 60 * 60 * 1000;
+  }
+  if (candidate <= nowMs) {
+    candidate += 24 * 60 * 60 * 1000;
+  }
+  return candidate;
+}
+
+function extractRetryDelayMs(rawErrorText: string): number | null {
+  const minSecMatch = rawErrorText.match(/retry\s+in\s+(\d+)\s*m(?:in(?:ute)?s?)?\s*(?:(\d+(?:\.\d+)?)\s*s)?/i);
+  if (minSecMatch) {
+    const mins = parseInt(minSecMatch[1], 10);
+    const secs = minSecMatch[2] ? parseFloat(minSecMatch[2]) : 0;
+    const total = (mins * 60 + secs) * 1000;
+    if (Number.isFinite(total) && total > 0) return Math.ceil(total);
+  }
+  const secMatch =
+    rawErrorText.match(/retry\s+in\s+(\d+(?:\.\d+)?)\s*s/i) ||
+    rawErrorText.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (secMatch) {
+    const secs = parseFloat(secMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
+  }
+  return null;
+}
+
+export function classifyDocSplitterError(err: unknown): AiQuotaCooldownInfo {
+  const nowMs = Date.now();
+  const msg = err instanceof Error ? err.message : String(err || '');
+  let serialized = msg;
+  try {
+    serialized = `${msg} ${JSON.stringify(err)}`;
+  } catch {
+    // ignore circular error object
+  }
+
+  if (/API_KEY_INVALID|PERMISSION_DENIED|Chưa cấu hình GEMINI_API_KEY|401|403/i.test(serialized)) {
+    return {
+      quotaExhausted: false,
+      isAuthOrKeyError: true,
+      httpStatus: 400,
+      retryAtIso: null,
+      retryAtDisplay: null,
+      retryAfterText: null,
+      reason:
+        'Chưa có khóa GEMINI_API_KEY hợp lệ trên máy chủ để AI tách đề. Vui lòng kiểm tra Settings > Secrets.',
+    };
+  }
+
+  const explicitDelayMs = extractRetryDelayMs(serialized);
+
+  if (/503|UNAVAILABLE|high demand|overloaded|service unavailable/i.test(serialized)) {
+    const delayMs = explicitDelayMs ?? 3 * 60 * 1000;
+    const retryAtMs = nowMs + delayMs;
+    const retryAtDisplay = formatVnClockDisplay(retryAtMs, nowMs);
+    const retryAfterText = formatDurationVi(delayMs);
+    return {
+      quotaExhausted: true,
+      isAuthOrKeyError: false,
+      httpStatus: 503,
+      retryAtIso: new Date(retryAtMs).toISOString(),
+      retryAtDisplay,
+      retryAfterText,
+      reason: `AI gemini-4-hydrogen đang quá tải tạm thời (503). Có thể dùng AI tách đề lại sau ${retryAfterText} (vào lúc ${retryAtDisplay}).`,
+    };
+  }
+
+  const isDailyQuota = /PerDay|RPD|GenerateRequestsPerDay|RequestsPerDay|limit:\s*0|free_tier/i.test(
+    serialized
+  );
+  if (isDailyQuota) {
+    const retryAtMs = getNextPacificMidnightMs(nowMs);
+    const retryAtDisplay = formatVnClockDisplay(retryAtMs, nowMs);
+    const retryAfterText = formatDurationVi(retryAtMs - nowMs);
+    return {
+      quotaExhausted: true,
+      isAuthOrKeyError: false,
+      httpStatus: 429,
+      retryAtIso: new Date(retryAtMs).toISOString(),
+      retryAtDisplay,
+      retryAfterText,
+      reason: `AI đã hết lượt tách đề miễn phí trong ngày (429). Hệ thống sẽ mở lại lượt AI vào lúc ${retryAtDisplay} (${retryAfterText} nữa).`,
+    };
+  }
+
+  if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests/i.test(serialized)) {
+    const isPerMinute = /TokensPerMinute|TPM|InputTokensPerMinute|OutputTokensPerMinute|RequestsPerMinute|RPM/i.test(
+      serialized
+    );
+    const delayMs = explicitDelayMs ?? (isPerMinute ? 65 * 1000 : 2 * 60 * 1000);
+    const retryAtMs = nowMs + delayMs;
+    const retryAtDisplay = formatVnClockDisplay(retryAtMs, nowMs);
+    const retryAfterText = formatDurationVi(delayMs);
+    const dailyResetMs = getNextPacificMidnightMs(nowMs);
+    const dailyResetDisplay = formatVnClockDisplay(dailyResetMs, nowMs);
+    const suffix = explicitDelayMs || isPerMinute
+      ? ''
+      : ` Nếu sau giờ trên vẫn báo hết lượt thì tài khoản đã chạm hạn mức ngày và sẽ mở lại lúc ${dailyResetDisplay}.`;
+
+    return {
+      quotaExhausted: true,
+      isAuthOrKeyError: false,
+      httpStatus: 429,
+      retryAtIso: new Date(retryAtMs).toISOString(),
+      retryAtDisplay,
+      retryAfterText,
+      reason: `AI tạm hết lượt gọi để tách đề (429). Có thể dùng AI tách lại sau ${retryAfterText} (từ ${retryAtDisplay}).${suffix}`,
+    };
+  }
+
+  const fallbackDelayMs = 60 * 1000;
+  const retryAtMs = nowMs + fallbackDelayMs;
+  const retryAtDisplay = formatVnClockDisplay(retryAtMs, nowMs);
+  const retryAfterText = formatDurationVi(fallbackDelayMs);
+  return {
+    quotaExhausted: true,
+    isAuthOrKeyError: false,
+    httpStatus: 503,
+    retryAtIso: new Date(retryAtMs).toISOString(),
+    retryAtDisplay,
+    retryAfterText,
+    reason: `AI tạm thời gián đoạn khi tách đề (${msg.slice(0, 120) || 'lỗi kết nối'}). Có thể thử tách lại sau ${retryAfterText} (lúc ${retryAtDisplay}).`,
+  };
+}
+
+function stripJsonCodeFence(rawText: string): string {
+  const trimmed = rawText.trim();
+  const fenceMatch = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenceMatch ? fenceMatch[1].trim() : trimmed;
+}
+
 /**
- * Use Gemini AI to analyze the numbered Word document lines and return exact
- * line boundaries for every exam and its corresponding rubric/answer key.
+ * Use Gemini AI (Interactions API) to analyze the numbered Word document lines
+ * and return exact line boundaries for every exam and its corresponding rubric/answer key.
  * Slicing the original lines guarantees 100% verbatim preservation with zero paraphrasing.
  */
 async function analyzeDocxWithGemini(
@@ -221,8 +455,8 @@ async function analyzeDocxWithGemini(
   let apiKeys: string[];
   try {
     apiKeys = getGeminiApiKeys();
-  } catch {
-    return null;
+  } catch (err) {
+    throw new DocSplitterAiError(classifyDocSplitterError(err));
   }
 
   const numberedDoc = lines.map((line, idx) => `L${idx + 1}: ${line}`).join('\n');
@@ -236,55 +470,57 @@ Hãy đọc toàn bộ tài liệu và XÁC ĐỊNH CHÍNH XÁC PHẠM VI DÒNG 
 QUY TẮC NGHIÊM NGẶT:
 1. Bỏ qua phần lý thuyết / đề cương ôn tập chung ở đầu tài liệu (nếu có); chỉ tách các ĐỀ THỰC TẾ.
 2. Không tự bịa thêm đề hoặc đáp án không có trong tài liệu.
-3. Đề và Hướng dẫn chấm có thể nằm xen kẽ (Đề 1 -> Đáp án/Hướng dẫn chấm 1 -> Đề 2 -> Đáp án 2...) HOẶC nằm tách riêng (tất cả Đề 1..N trước, sau đó mới tới phần Hướng dẫn chấm cho Đề 1..N). Hãy ghép ĐÚNG Hướng dẫn chấm với ĐÚNG số đề tương ứng!
-4. examStartLine..examEndLine phải bao trọn NGUYÊN VĂN đề thi (tiêu đề đề, Phần I Đọc hiểu, ngữ liệu/đoạn trích/khổ thơ, chú thích tác giả, nguồn trích dẫn, tất cả câu hỏi, thang điểm, Phần II Viết) và KHÔNG lẫn phần Hướng dẫn chấm vào đề thi.
-5. rubricStartLine..rubricEndLine phải bao trọn NGUYÊN VĂN Hướng dẫn chấm / Đáp án / Biểu điểm của đề đó (kể cả các dòng bảng biểu có dấu |). Nếu một đề KHÔNG có hướng dẫn chấm trong tệp, đặt rubricStartLine = 0 và rubricEndLine = 0.
+3. Đề và Đáp án / Hướng dẫn chấm có thể nằm xen kẽ (Đề 1 -> Đáp án/Hướng dẫn chấm 1 -> Đề 2 -> Đáp án 2...) HOẶC nằm tách riêng (tất cả Đề 1..N trước, sau đó mới tới phần Đáp án / Hướng dẫn chấm cho Đề 1..N), hoặc chỉ có 1 đề kèm 1 đáp án. Hãy ghép ĐÚNG Đáp án / Hướng dẫn chấm với ĐÚNG số đề tương ứng!
+4. examStartLine..examEndLine phải bao trọn NGUYÊN VĂN đề thi (tiêu đề đề, Phần I Đọc hiểu, ngữ liệu/đoạn trích/khổ thơ, chú thích tác giả, nguồn trích dẫn, tất cả câu hỏi, thang điểm, Phần II Viết) và KHÔNG lẫn phần Hướng dẫn chấm / Đáp án vào đề thi.
+5. rubricStartLine..rubricEndLine phải bao trọn NGUYÊN VĂN Hướng dẫn chấm / Đáp án / Biểu điểm / Gợi ý làm bài của đề đó (kể cả các dòng bảng biểu có dấu |). Nếu một đề KHÔNG có hướng dẫn chấm trong tệp, đặt rubricStartLine = 0 và rubricEndLine = 0.
 6. Nếu tiêu đề hoặc lời giới thiệu tài liệu ghi số lượng đề (ví dụ "Bộ 8 đề ôn luyện...") hãy ghi vào declaredExamCountInTitle (nếu không ghi thì đặt 0). Nếu số lượng ghi ở tiêu đề khác với số đề thực tế, ghi rõ cảnh báo vào mảng warnings.
 7. Đánh số examNumber theo đúng thứ tự thực tế trong tài liệu (1, 2, 3...).
 
 === NỘI DUNG TỆP WORD ĐÃ ĐÁNH SỐ DÒNG (TỔNG ${lines.length} DÒNG) ===
 ${numberedDoc}`;
 
-  let response: { text?: string } | undefined;
+  let rawOutputText = '';
   let lastDocErr: unknown;
   for (const key of apiKeys) {
     const ai = createAiClientForKey(key);
     try {
-      response = await ai.models.generateContent({
+      const interaction = await ai.interactions.create({
         model: GEMINI_DOC_MODEL,
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
+        input: prompt,
+        store: false,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
               declaredExamCountInTitle: {
-                type: Type.INTEGER,
+                type: 'integer',
                 description: 'Số lượng đề ghi trên tiêu đề tài liệu (0 nếu không nêu rõ).',
               },
               summary: {
-                type: Type.STRING,
+                type: 'string',
                 description: 'Tóm tắt ngắn gọn bằng tiếng Việt về cấu trúc tài liệu và kết quả tách.',
               },
               warnings: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
+                type: 'array',
+                items: { type: 'string' },
               },
               exams: {
-                type: Type.ARRAY,
+                type: 'array',
                 items: {
-                  type: Type.OBJECT,
+                  type: 'object',
                   properties: {
-                    examNumber: { type: Type.INTEGER },
-                    title: { type: Type.STRING },
-                    examStartLine: { type: Type.INTEGER },
-                    examEndLine: { type: Type.INTEGER },
-                    rubricStartLine: { type: Type.INTEGER },
-                    rubricEndLine: { type: Type.INTEGER },
+                    examNumber: { type: 'integer' },
+                    title: { type: 'string' },
+                    examStartLine: { type: 'integer' },
+                    examEndLine: { type: 'integer' },
+                    rubricStartLine: { type: 'integer' },
+                    rubricEndLine: { type: 'integer' },
                     warnings: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
+                      type: 'array',
+                      items: { type: 'string' },
                     },
                   },
                   required: [
@@ -303,21 +539,33 @@ ${numberedDoc}`;
           },
         },
       });
+      rawOutputText = (interaction.output_text || '').trim();
       lastDocErr = undefined;
       break;
     } catch (err) {
       lastDocErr = err;
       const msg = err instanceof Error ? err.message : String(err || '');
-      if (!/429|503|RESOURCE_EXHAUSTED|UNAVAILABLE|quota|rate.?limit/i.test(msg)) {
-        throw err;
+      if (!/429|503|RESOURCE_EXHAUSTED|UNAVAILABLE|quota|rate.?limit|too many requests/i.test(msg)) {
+        const cooldown = classifyDocSplitterError(err);
+        cachedDocSplitterCooldown = cooldown;
+        throw new DocSplitterAiError(cooldown);
       }
     }
   }
-  if (lastDocErr || !response) {
-    throw lastDocErr instanceof Error ? lastDocErr : new Error('Không thể gọi AI tách đề từ tệp Word.');
+  if (lastDocErr) {
+    const cooldown = classifyDocSplitterError(lastDocErr);
+    cachedDocSplitterCooldown = cooldown;
+    throw new DocSplitterAiError(cooldown);
   }
 
-  const parsed = JSON.parse((response.text || '{}').trim()) as AiDocSplitResponse;
+  cachedDocSplitterCooldown = null;
+
+  let parsed: AiDocSplitResponse;
+  try {
+    parsed = JSON.parse(stripJsonCodeFence(rawOutputText || '{}')) as AiDocSplitResponse;
+  } catch {
+    return null;
+  }
   if (!Array.isArray(parsed.exams) || parsed.exams.length === 0) {
     return null;
   }
@@ -598,20 +846,13 @@ export async function parseExamsFromDocx(buffer: Buffer): Promise<WordParseResul
 
   const lines = structuredText.split('\n');
 
-  // Step 1: Try AI-powered verbatim splitting first
-  try {
-    const aiResult = await analyzeDocxWithGemini(lines, declaredCount);
-    if (aiResult && aiResult.exams.length > 0) {
-      aiResult.warnings = [...baseWarnings, ...aiResult.warnings];
-      return aiResult;
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    baseWarnings.push(
-      `Không thể dùng AI phân tích tự động (${msg.slice(0, 120)}); đã chuyển sang bộ tách theo tiêu đề.`
-    );
+  // Step 1: Run AI-powered verbatim splitting; surface quota/cooldown error instead of silently masking it
+  const aiResult = await analyzeDocxWithGemini(lines, declaredCount);
+  if (aiResult && aiResult.exams.length > 0) {
+    aiResult.warnings = [...baseWarnings, ...aiResult.warnings];
+    return aiResult;
   }
 
-  // Step 2: Deterministic regex fallback
+  // Step 2: Only if AI returned empty structure without error, fall back to regex structure detection
   return parseExamsWithRegexFallback(lines, declaredCount !== null ? [declaredCount] : [], baseWarnings);
 }

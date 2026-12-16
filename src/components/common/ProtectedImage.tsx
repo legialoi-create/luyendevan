@@ -60,7 +60,7 @@ export function ProtectedImage({ src, token, alt, className, onClick }: Protecte
       <div className="flex flex-col items-center justify-center gap-1.5 bg-slate-50 text-slate-600 p-4 rounded-lg border border-slate-200 min-h-[110px]">
         <FileCheck2 className="w-5 h-5 text-blue-700" />
         <span className="text-xs text-center leading-relaxed">
-          {alt} — Nội dung đã được AI trích xuất OCR và lưu trữ lâu dài trên Firestore.
+          {alt} — Ảnh bài làm đã được lưu an toàn trên hệ thống.
         </span>
       </div>
     );

@@ -10,7 +10,6 @@ import {
   Image as ImageIcon,
   Loader2,
   Puzzle,
-  RefreshCw,
   Sparkles,
   Trash2,
   X,
@@ -66,7 +65,6 @@ export function TeacherSubmissionReviewModal({
   const [adjustmentReason, setAdjustmentReason] = useState('');
 
   const [saving, setSaving] = useState(false);
-  const [regrading, setRegrading] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
@@ -355,42 +353,6 @@ export function TeacherSubmissionReviewModal({
     }
   }
 
-  async function handleRegrade() {
-    setRegrading(true);
-    setError(null);
-    setSaveMessage(null);
-    try {
-      const res = await apiJson<{
-        ok?: boolean;
-        outcome?: 'graded' | 'congested';
-        message?: string;
-        aiTotal?: number | null;
-      }>(
-        `/api/teacher/submissions/${encodeURIComponent(submissionId)}/regrade`,
-        { method: 'POST' },
-        token
-      );
-      if (res.outcome === 'congested') {
-        setError(
-          res.message ||
-            'AI gemini-4-hydrogen vẫn đang nghẽn tạm thời. Bài vẫn được giữ trong danh sách chờ tự chấm lại sau 60 phút.'
-        );
-      } else {
-        setSaveMessage(
-          res.aiTotal !== null && res.aiTotal !== undefined
-            ? `Đã chấm lại xong bằng AI gemini-4-hydrogen (tổng điểm AI đề xuất: ${formatVnScore(res.aiTotal)}).`
-            : 'Đã chấm lại xong bằng AI gemini-4-hydrogen.'
-        );
-      }
-      await loadDetail();
-      onUpdated();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Lỗi yêu cầu AI chấm lại.');
-    } finally {
-      setRegrading(false);
-    }
-  }
-
   async function handleDeleteSubmission() {
     setDeleting(true);
     setError(null);
@@ -616,15 +578,6 @@ export function TeacherSubmissionReviewModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={regrading}
-              onClick={() => void handleRegrade()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${regrading ? 'animate-spin' : ''}`} />
-              Chấm lại AI
-            </button>
-            <button
-              type="button"
               disabled={deleting}
               onClick={() => void handleDeleteSubmission()}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
@@ -683,7 +636,7 @@ export function TeacherSubmissionReviewModal({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
                     <Sparkles className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                    <span>Chấm tự động qua Google Gemini ({skillCommand})</span>
+                    <span>Hỗ trợ chấm qua Google Gemini ({skillCommand})</span>
                   </div>
                   <span className="text-[11px] text-slate-500">
                     {imageAttachmentCount > 0

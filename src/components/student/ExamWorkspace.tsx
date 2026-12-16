@@ -589,6 +589,7 @@ export function ExamWorkspace({
         photos: fullPaperImages,
         docs: fullPaperDocuments,
         questionId: null as QuestionId | null,
+        isWritingHandwrittenOnly: false,
       };
     }
     const allParsed = [...structuredExam.readingQuestions, ...structuredExam.writingQuestions];
@@ -602,6 +603,7 @@ export function ExamWorkspace({
       photos: imagesByQuestion[activeSheetScope] || [],
       docs: documentsByQuestion[activeSheetScope] || [],
       questionId: activeSheetScope,
+      isWritingHandwrittenOnly: def.section === 'writing',
     };
   }, [
     activeSheetScope,
@@ -743,9 +745,15 @@ export function ExamWorkspace({
             )}
           </button>
 
-          <span className="text-xs sm:text-sm italic text-slate-500">
-            Chụp ảnh · Đính kèm Word, PDF hoặc gõ chữ
-          </span>
+          {q.section === 'writing' ? (
+            <span className="text-xs sm:text-sm italic font-medium text-red-600">
+              Bắt buộc chụp ảnh bài viết tay (đánh máy sẽ 0 điểm)
+            </span>
+          ) : (
+            <span className="text-xs sm:text-sm italic text-slate-500">
+              Chụp ảnh · Đính kèm Word, PDF hoặc gõ chữ
+            </span>
+          )}
         </div>
       </div>
     );
@@ -946,9 +954,6 @@ export function ExamWorkspace({
         <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
-              <h3 className="text-lg font-bold text-slate-950">
-                Hoàn tất và gửi bài để AI chấm điểm
-              </h3>
               <p className="text-[15px] text-slate-600">
                 Đã có bài làm ở{' '}
                 <strong className="tabular-nums text-slate-900">
@@ -970,30 +975,12 @@ export function ExamWorkspace({
               className="w-full sm:w-auto min-h-[52px] inline-flex items-center justify-center gap-2 px-7 py-3 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-base font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
             >
               <Send className="w-5 h-5" />
-              <span>Nộp toàn bài để AI chấm</span>
+              <span>Nộp bài chờ GV chấm</span>
             </button>
           </div>
 
-          {/* Optional whole-paper file upload + quick draft save */}
-          <div className="pt-3.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5">
-            <button
-              type="button"
-              onClick={() => {
-                setAttachmentError(null);
-                setSubmitError(null);
-                setActiveSheetScope('full_submission');
-              }}
-              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-50 border border-slate-300 text-[15px] font-bold text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer"
-            >
-              <FileUp className="w-4 h-4 text-blue-800" />
-              <span>
-                Đính kèm trọn bài Word / PDF
-                {fullPaperImages.length + fullPaperDocuments.length > 0
-                  ? ` (${fullPaperImages.length + fullPaperDocuments.length} tệp)`
-                  : ''}
-              </span>
-            </button>
-
+          {/* Quick draft save and switch exam */}
+          <div className="pt-3.5 border-t border-slate-100 flex flex-wrap items-center justify-end gap-2.5">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -1066,10 +1053,20 @@ export function ExamWorkspace({
                 </div>
               )}
 
+              {activeSheetMeta.isWritingHandwrittenOnly && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-300 text-xs sm:text-sm text-red-700 font-medium leading-relaxed">
+                  Lưu ý bắt buộc: Câu 1 và Câu 2 phần Viết phải viết tay ra giấy rồi chụp ảnh bài viết tay để nộp. Nếu đánh máy hoặc nộp văn bản đánh máy sẽ không được chấm (0 điểm).
+                </div>
+              )}
+
               {/* 1. CAMERA / PHOTOS */}
               <section className="space-y-3">
                 <div className="flex items-baseline justify-between">
-                  <h3 className="text-sm font-bold text-slate-900">1. Chụp ảnh bài làm</h3>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {activeSheetMeta.isWritingHandwrittenOnly
+                      ? 'Chụp ảnh bài viết tay'
+                      : '1. Chụp ảnh bài làm'}
+                  </h3>
                   <span className="text-xs text-slate-500 tabular-nums">
                     {activeSheetMeta.photos.length} ảnh
                   </span>
@@ -1212,85 +1209,93 @@ export function ExamWorkspace({
                 )}
               </section>
 
-              <hr className="border-slate-100" />
+              {(!activeSheetMeta.isWritingHandwrittenOnly || activeSheetMeta.docs.length > 0) && (
+                <>
+                  <hr className="border-slate-100" />
 
-              {/* 2. ATTACH WORD / PDF */}
-              <section className="space-y-3">
-                <div className="flex items-baseline justify-between">
-                  <h3 className="text-sm font-bold text-slate-900">
-                    2. Đính kèm tệp Word (.docx) hoặc PDF (.pdf)
-                  </h3>
-                  <span className="text-xs text-slate-500 tabular-nums">
-                    {activeSheetMeta.docs.length} tệp
-                  </span>
-                </div>
+                  {/* 2. ATTACH WORD / PDF */}
+                  <section className="space-y-3">
+                    <div className="flex items-baseline justify-between">
+                      <h3 className="text-sm font-bold text-slate-900">
+                        2. Đính kèm tệp Word (.docx) hoặc PDF (.pdf)
+                      </h3>
+                      <span className="text-xs text-slate-500 tabular-nums">
+                        {activeSheetMeta.docs.length} tệp
+                      </span>
+                    </div>
 
-                <input
-                  ref={docInputRef}
-                  type="file"
-                  accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    const list = e.target.files ? Array.from(e.target.files) : [];
-                    if (list.length > 0) addDocsToScope(activeSheetScope, list);
-                    e.target.value = '';
-                  }}
-                />
+                    {!activeSheetMeta.isWritingHandwrittenOnly && (
+                      <>
+                        <input
+                          ref={docInputRef}
+                          type="file"
+                          accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                          multiple
+                          className="hidden"
+                          onChange={(e) => {
+                            const list = e.target.files ? Array.from(e.target.files) : [];
+                            if (list.length > 0) addDocsToScope(activeSheetScope, list);
+                            e.target.value = '';
+                          }}
+                        />
 
-                <button
-                  type="button"
-                  onClick={() => docInputRef.current?.click()}
-                  className="w-full min-h-[60px] px-4 py-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 hover:bg-blue-50/50 hover:border-blue-400 transition-colors flex items-center justify-center gap-3 text-left cursor-pointer"
-                >
-                  <FileUp className="w-5 h-5 text-blue-700 shrink-0" />
-                  <div>
-                    <p className="text-sm font-semibold text-slate-900">
-                      Chọn tệp Word hoặc PDF từ thiết bị
-                    </p>
-                    <p className="text-xs text-slate-500">Hỗ trợ .docx, .doc, .pdf (tối đa 15MB)</p>
-                  </div>
-                </button>
-
-                {activeSheetMeta.docs.length > 0 && (
-                  <div className="space-y-2">
-                    {activeSheetMeta.docs.map((doc) => (
-                      <div
-                        key={doc.id}
-                        className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <FileText
-                            className={`w-5 h-5 shrink-0 ${
-                              doc.kind === 'pdf' ? 'text-red-600' : 'text-blue-700'
-                            }`}
-                          />
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold text-slate-900 truncate">
-                              {doc.name}
-                            </p>
-                            <p className="text-xs text-slate-500 tabular-nums">
-                              {doc.kind === 'pdf' ? 'Tệp PDF' : 'Tệp Word'} ·{' '}
-                              {formatFileSize(doc.sizeBytes)}
-                            </p>
-                          </div>
-                        </div>
                         <button
                           type="button"
-                          aria-label={`Xóa tệp ${doc.name}`}
-                          onClick={() => removeDocFromScope(activeSheetScope, doc.id)}
-                          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-red-600 hover:bg-red-50 shrink-0 cursor-pointer"
+                          onClick={() => docInputRef.current?.click()}
+                          className="w-full min-h-[60px] px-4 py-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 hover:bg-blue-50/50 hover:border-blue-400 transition-colors flex items-center justify-center gap-3 text-left cursor-pointer"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          <FileUp className="w-5 h-5 text-blue-700 shrink-0" />
+                          <div>
+                            <p className="text-sm font-semibold text-slate-900">
+                              Chọn tệp Word hoặc PDF từ thiết bị
+                            </p>
+                            <p className="text-xs text-slate-500">Hỗ trợ .docx, .doc, .pdf (tối đa 15MB)</p>
+                          </div>
                         </button>
+                      </>
+                    )}
+
+                    {activeSheetMeta.docs.length > 0 && (
+                      <div className="space-y-2">
+                        {activeSheetMeta.docs.map((doc) => (
+                          <div
+                            key={doc.id}
+                            className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <FileText
+                                className={`w-5 h-5 shrink-0 ${
+                                  doc.kind === 'pdf' ? 'text-red-600' : 'text-blue-700'
+                                }`}
+                              />
+                              <div className="min-w-0">
+                                <p className="text-sm font-semibold text-slate-900 truncate">
+                                  {doc.name}
+                                </p>
+                                <p className="text-xs text-slate-500 tabular-nums">
+                                  {doc.kind === 'pdf' ? 'Tệp PDF' : 'Tệp Word'} ·{' '}
+                                  {formatFileSize(doc.sizeBytes)}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label={`Xóa tệp ${doc.name}`}
+                              onClick={() => removeDocFromScope(activeSheetScope, doc.id)}
+                              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-white border border-slate-200 text-red-600 hover:bg-red-50 shrink-0 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                )}
-              </section>
+                    )}
+                  </section>
+                </>
+              )}
 
               {/* 3. DIRECT TEXT INPUT FOR THIS QUESTION */}
-              {activeSheetMeta.questionId && (
+              {activeSheetMeta.questionId && !activeSheetMeta.isWritingHandwrittenOnly && (
                 <>
                   <hr className="border-slate-100" />
                   <section className="space-y-2">
@@ -1302,13 +1307,7 @@ export function ExamWorkspace({
                     </label>
                     <textarea
                       id="sheet-typed-answer"
-                      rows={
-                        activeSheetMeta.questionId === 'writing_essay'
-                          ? 6
-                          : activeSheetMeta.questionId === 'writing_paragraph'
-                            ? 4
-                            : 3
-                      }
+                      rows={3}
                       value={typedAnswers[activeSheetMeta.questionId] || ''}
                       onChange={(e) => {
                         const qId = activeSheetMeta.questionId!;
@@ -1357,8 +1356,8 @@ export function ExamWorkspace({
             <h3 className="text-lg font-bold text-slate-900">Xác nhận nộp toàn bài</h3>
             <p className="text-sm text-slate-600 leading-relaxed">
               Sau khi nộp, bài làm của em (<strong>{student.fullName}</strong> – Lớp{' '}
-              <strong>{className}</strong>) sẽ được khóa chỉnh sửa và gửi cho AI đọc bài, chấm điểm
-              theo biểu điểm.
+              <strong>{className}</strong>) sẽ được khóa chỉnh sửa và chuyển đến giáo viên để chấm
+              điểm, nhận xét.
             </p>
 
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-sm space-y-1.5">
@@ -1430,7 +1429,7 @@ export function ExamWorkspace({
                 ) : (
                   <>
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>Xác nhận gửi AI chấm</span>
+                    <span>Xác nhận nộp bài</span>
                   </>
                 )}
               </button>

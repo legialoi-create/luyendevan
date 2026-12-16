@@ -61,7 +61,11 @@ import {
   setImportWarnings,
 } from './server/services/integrityService.js';
 import { decryptRubric, encryptRubric } from './server/services/rubricCrypto.js';
-import { parseExamsFromDocx } from './server/services/wordParser.js';
+import {
+  DocSplitterAiError,
+  getDocSplitterAiCooldown,
+  parseExamsFromDocx,
+} from './server/services/wordParser.js';
 
 dotenv.config();
 
@@ -1423,6 +1427,13 @@ app.post(
         report: buildIntegrityReport(),
       });
     } catch (err) {
+      if (err instanceof DocSplitterAiError) {
+        res.status(err.cooldown.httpStatus).json({
+          error: err.cooldown.reason,
+          aiStatus: err.cooldown,
+        });
+        return;
+      }
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Lỗi đọc tệp Word (.docx).',
       });
@@ -2074,6 +2085,10 @@ const statelessSubmissionUpload = multer({
   },
 });
 
+app.get('/api/ai/parse-exams/status', (_req, res) => {
+  res.json({ cooldown: getDocSplitterAiCooldown() });
+});
+
 app.post('/api/ai/parse-exams', memoryDocUpload.single('file'), async (req, res) => {
   if (!req.file) {
     res.status(400).json({ error: 'Vui lòng chọn tệp Word (.docx).' });
@@ -2123,8 +2138,17 @@ app.post('/api/ai/parse-exams', memoryDocUpload.single('file'), async (req, res)
       declaredExamCountInTitle: parsed.declaredExamCountInTitle,
       warnings: parsed.warnings,
       wordFilename: sourceFilename,
+      analysisMode: parsed.analysisMode,
+      aiSummary: parsed.aiSummary,
     });
   } catch (err) {
+    if (err instanceof DocSplitterAiError) {
+      res.status(err.cooldown.httpStatus).json({
+        error: err.cooldown.reason,
+        aiStatus: err.cooldown,
+      });
+      return;
+    }
     const msg = err instanceof Error ? err.message : 'Lỗi đọc tệp Word.';
     res.status(500).json({ error: msg });
   }

@@ -173,6 +173,27 @@ function sanitizeScoreSummary(raw: unknown): {
   };
 }
 
+export interface DocSplitterAiStatus {
+  quotaExhausted: boolean;
+  isAuthOrKeyError: boolean;
+  httpStatus?: number;
+  retryAtIso: string | null;
+  retryAtDisplay: string | null;
+  retryAfterText: string | null;
+  reason: string;
+}
+
+export class ServerJsonError extends Error {
+  readonly status: number;
+  readonly aiStatus?: DocSplitterAiStatus | null;
+  constructor(message: string, status: number, aiStatus?: DocSplitterAiStatus | null) {
+    super(message);
+    this.name = 'ServerJsonError';
+    this.status = status;
+    this.aiStatus = aiStatus;
+  }
+}
+
 async function rawServerJson<T>(
   url: string,
   options: RequestInit & { timeoutMs?: number } = {}
@@ -200,9 +221,25 @@ async function rawServerJson<T>(
     const errMsg =
       (data && typeof data.error === 'string' && data.error) ||
       `Yêu cầu thất bại (mã ${response.status}).`;
-    throw new Error(errMsg);
+    const aiStatus =
+      data && typeof data.aiStatus === 'object' && data.aiStatus
+        ? (data.aiStatus as DocSplitterAiStatus)
+        : null;
+    throw new ServerJsonError(errMsg, response.status, aiStatus);
   }
   return data as T;
+}
+
+export async function getDocSplitterAiStatusFirestore(): Promise<DocSplitterAiStatus | null> {
+  try {
+    const res = await rawServerJson<{ cooldown: DocSplitterAiStatus | null }>(
+      '/api/ai/parse-exams/status',
+      { method: 'GET', timeoutMs: 8000 }
+    );
+    return res.cooldown || null;
+  } catch {
+    return null;
+  }
 }
 
 async function writeAuditLog(
@@ -773,9 +810,8 @@ export async function submitStudentExamFirestore(
   }
   const studentData = matchedStudentDoc.data() as FirestoreStudentDoc;
 
-  // 2. Compress large mobile photos to stay well under Vercel's 4.5MB payload limit,
-  //    then send to the stateless single-pass AI grading server.
-  const aiForm = new FormData();
+  // 2. Compress large mobile photos to stay compact for Firestore pendingImages storage.
+  //    Every student submission goes directly to "needs_teacher_review" (no automatic AI grading).
   const uploadedFiles = formData
     .getAll('images')
     .filter((f): f is File => typeof f !== 'string' && f instanceof Blob)
@@ -788,7 +824,6 @@ export async function submitStudentExamFirestore(
     1,
     uploadedFiles.filter((f) => (f.type || '').startsWith('image/')).length
   );
-  // Keep combined multipart payload compact (lower visual tokens + faster mobile upload)
   const remainingImageBudget = Math.max(700 * 1024, Math.floor(2.2 * 1024 * 1024 - nonImageBytes));
   const perImageMaxBytes = Math.max(
     95 * 1024,
@@ -821,99 +856,25 @@ export async function submitStudentExamFirestore(
       scope: safeScope,
       pageOrder: Math.max(1, Math.min(30, Number(meta.pageOrder) || fileIndex + 1)),
     });
-    aiForm.append('images', uploadBlob, safeName);
     fileIndex++;
   }
-  const safeManifest = uploadedFileBlobs.map((item) => ({
-    questionId: item.scope,
-    pageOrder: item.pageOrder,
+
+  const imagesMeta: SubmissionImageMeta[] = uploadedFileBlobs.slice(0, 20).map((f, idx) => ({
+    id: `img_${idx + 1}`,
+    questionId: f.scope,
+    pageOrder: f.pageOrder,
+    mimeType: f.blob.type || 'image/jpeg',
+    sizeBytes: f.blob.size,
+    originalName: f.name,
+    url: '',
   }));
-  aiForm.append(
-    'payload',
-    JSON.stringify({
-      className,
-      studentName: studentData.fullName,
-      exam: {
-        id: examData.id,
-        title: examData.title,
-        fullText: examData.fullText,
-        questions: sanitizeQuestions(examData.questions),
-      },
-      encryptedRubric: examData.encryptedRubric || '',
-      typedAnswers,
-      manifest: safeManifest,
-    })
-  );
 
-  type GradeServerResponse = {
-    status: 'awaiting_confirmation' | 'needs_teacher_review' | 'error';
-    progressStep: number;
-    progressMessage: string;
-    ocrResult: OcrResult | null;
-    aiResult: GradingResult | null;
-    aiScores: {
-      reading: number | null;
-      paragraph: number | null;
-      essay: number | null;
-      total: number | null;
-    };
-    images: SubmissionImageMeta[];
-    errorMessage: string | null;
-    queuedForRetry?: boolean;
-    retryReason?: string | null;
-  };
-
-  let aiOutcome: GradeServerResponse;
-  try {
-    aiOutcome = await rawServerJson<GradeServerResponse>('/api/ai/grade-submission', {
-      method: 'POST',
-      body: aiForm,
-      timeoutMs: 52000,
-    });
-  } catch (serverErr) {
-    const rawMsg = serverErr instanceof Error ? serverErr.message : String(serverErr || '');
-    if (/API_KEY_INVALID|PERMISSION_DENIED|GEMINI_API_KEY/i.test(rawMsg)) {
-      throw serverErr;
-    }
-    const friendlyReason =
-      'AI gemini-4-hydrogen đang tạm bận hoặc kết nối máy chủ bị nghẽn. Bài làm đã lưu an toàn và hẹn tự động chấm lại sau 60 phút.';
-    aiOutcome = {
-      status: 'needs_teacher_review',
-      progressStep: 2,
-      progressMessage: friendlyReason,
-      ocrResult: null,
-      aiResult: null,
-      aiScores: { reading: null, paragraph: null, essay: null, total: null },
-      images: uploadedFileBlobs.slice(0, 20).map((f, idx) => ({
-        id: `img_${idx + 1}`,
-        questionId: f.scope,
-        pageOrder: f.pageOrder,
-        mimeType: f.blob.type || 'image/jpeg',
-        sizeBytes: f.blob.size,
-        originalName: f.name,
-        url: '',
-      })),
-      errorMessage: friendlyReason,
-      queuedForRetry: true,
-      retryReason: friendlyReason,
-    };
-  }
-
-  // 3. Persist completed (or safely queued) submission permanently to Firebase Firestore
+  // 3. Persist submission permanently to Firebase Firestore awaiting teacher grading
   const submissionId = `sub_${generateRandomHex(12)}`; // 28 chars >= 20
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const isQueuedForRetry = Boolean(aiOutcome.queuedForRetry);
-  const nextRetryIso = isQueuedForRetry
-    ? new Date(nowMs + AI_RETRY_INTERVAL_MS).toISOString()
-    : null;
-  const safeStatus: 'awaiting_confirmation' | 'needs_teacher_review' =
-    !isQueuedForRetry && aiOutcome.status === 'awaiting_confirmation'
-      ? 'awaiting_confirmation'
-      : 'needs_teacher_review';
 
-  // Compress & store compressed photos for ALL unconfirmed submissions so teachers can inspect
-  // or send them to Google Gemini (Method 2), and automatically delete them when confirmed.
+  // Compress & store photos in pendingImages so teachers can view and grade them
   const pendingImagesToSave: Array<{
     id: string;
     questionId: SubmissionAttachmentScope;
@@ -953,28 +914,25 @@ export async function submitStudentExamFirestore(
     studentName: clampStr(studentData.fullName, 170),
     examId: examSnap.id,
     examTitle: clampStr(examData.title, 380),
-    status: safeStatus,
-    progressStep: isQueuedForRetry ? 2 : 5,
-    progressMessage: clampStr(
-      aiOutcome.progressMessage || (isQueuedForRetry ? 'Bài đã lưu an toàn, chờ AI chấm lại sau 60 phút.' : 'BƯỚC 5: Hoàn thành.'),
-      480
-    ),
+    status: 'needs_teacher_review' as const,
+    progressStep: 5,
+    progressMessage: 'Đã nộp bài thành công, đang chờ giáo viên chấm điểm.',
     submittedAt: nowIso,
     durationUsedSec,
     typedAnswers,
-    images: (aiOutcome.images || []).slice(0, 20),
-    ocrResult: aiOutcome.ocrResult ?? null,
-    aiResult: aiOutcome.aiResult ?? null,
+    images: imagesMeta,
+    ocrResult: null,
+    aiResult: null,
     teacherAdjustedResult: null,
-    aiScores: sanitizeScoreSummary(aiOutcome.aiScores),
+    aiScores: { reading: null, paragraph: null, essay: null, total: null },
     officialScores: { reading: null, paragraph: null, essay: null, total: null },
     confirmedBy: null,
     confirmedAt: null,
     adjustmentReason: null,
-    errorMessage: clampOptStr(aiOutcome.retryReason || aiOutcome.errorMessage, 1400),
-    aiRetryPending: isQueuedForRetry,
+    errorMessage: null,
+    aiRetryPending: false,
     aiRetryCount: 0,
-    nextAiRetryAt: nextRetryIso,
+    nextAiRetryAt: null,
     lastAiRetryAt: null,
     pendingImageCount: pendingImagesToSave.length,
     createdAt: serverTimestamp(),
@@ -1151,13 +1109,11 @@ export async function getTeacherDashboardFirestore() {
 
   const totalStudents = integrity.classes.reduce((sum, c) => sum + c.studentCount, 0);
   const confirmedCount = submissions.filter((s) => s.status === 'confirmed').length;
-  const congestedList = submissions
-    .filter((s) => Boolean(s.aiRetryPending))
-    .sort((a, b) => (a.nextAiRetryAt || a.submittedAt).localeCompare(b.nextAiRetryAt || b.submittedAt));
-  const awaitingConfirmationCount = submissions.filter(
-    (s) => s.status === 'awaiting_confirmation' || s.status === 'needs_teacher_review'
+  const ungradedList = submissions.filter((s) => s.status !== 'confirmed');
+  const awaitingConfirmationCount = ungradedList.length;
+  const aiGradedCount = submissions.filter(
+    (s) => s.aiScores?.total !== null && s.aiScores?.total !== undefined
   ).length;
-  const aiGradedCount = submissions.filter((s) => s.aiScores?.total !== null && s.aiScores?.total !== undefined).length;
 
   return {
     integrity,
@@ -1166,29 +1122,40 @@ export async function getTeacherDashboardFirestore() {
       students7A6: integrity.students7A6,
       totalStudents,
       totalSubmissions: submissions.length,
-      gradingCount: congestedList.length,
+      gradingCount: 0,
       aiGradedCount,
       awaitingConfirmationCount,
       confirmedCount,
+      ungradedCount: ungradedList.length,
     },
-    congestedSubmissions: congestedList.map((s) => ({
-      id: s.id,
-      student_name: s.studentName,
-      class_name: s.className,
-      exam_id: s.examId,
-      exam_title: s.examTitle,
-      status: s.status,
-      ai_score_total: s.aiScores?.total ?? null,
-      official_score_total: s.officialScores?.total ?? null,
-      submitted_at: s.submittedAt,
-      confirmed_at: s.confirmedAt ?? null,
-      ai_retry_pending: Boolean(s.aiRetryPending),
-      ai_retry_count: Number(s.aiRetryCount) || 0,
-      next_ai_retry_at: s.nextAiRetryAt ?? null,
-      last_ai_retry_at: s.lastAiRetryAt ?? null,
-      pending_image_count: Number(s.pendingImageCount) || 0,
-      error_message: s.errorMessage ?? null,
-    })),
+    congestedSubmissions: [],
+    ungradedSubmissions: ungradedList.map((s) => {
+      const activeRes = s.teacherAdjustedResult || s.aiResult;
+      const alertInfo = extractIntegrityAlert({
+        ocrWarnings: [
+          ...(s.ocrResult?.warnings || []),
+          ...(activeRes?.ocr?.warnings || []),
+        ],
+        mistakes: activeRes?.summary?.mistakes,
+        questionImprovements: activeRes?.questions?.map((q) => q.improvements),
+      });
+      return {
+        id: s.id,
+        student_name: s.studentName,
+        class_name: s.className,
+        exam_id: s.examId,
+        exam_title: s.examTitle,
+        status: s.status,
+        ai_score_total: s.aiScores?.total ?? null,
+        official_score_total: s.officialScores?.total ?? null,
+        submitted_at: s.submittedAt,
+        confirmed_at: s.confirmedAt ?? null,
+        pending_image_count: Number(s.pendingImageCount) || 0,
+        error_message: s.errorMessage ?? null,
+        has_ai_alert: alertInfo.hasAlert,
+        integrity_alert_label: alertInfo.hasAlert ? alertInfo.shortLabel : null,
+      };
+    }),
     recentSubmissions: submissions.slice(0, 20).map((s) => {
       const activeRes = s.teacherAdjustedResult || s.aiResult;
       const alertInfo = extractIntegrityAlert({
@@ -1210,9 +1177,9 @@ export async function getTeacherDashboardFirestore() {
         official_score_total: s.officialScores?.total ?? null,
         submitted_at: s.submittedAt,
         confirmed_at: s.confirmedAt ?? null,
-        ai_retry_pending: Boolean(s.aiRetryPending),
-        ai_retry_count: Number(s.aiRetryCount) || 0,
-        next_ai_retry_at: s.nextAiRetryAt ?? null,
+        ai_retry_pending: false,
+        ai_retry_count: 0,
+        next_ai_retry_at: null,
         pending_image_count: Number(s.pendingImageCount) || 0,
         error_message: s.errorMessage ?? null,
         has_ai_alert: alertInfo.hasAlert,
@@ -1522,6 +1489,8 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     declaredExamCountInTitle: number | null;
     warnings: string[];
     wordFilename: string;
+    analysisMode?: 'ai' | 'fallback';
+    aiSummary?: string;
   }>('/api/ai/parse-exams', {
     method: 'POST',
     body: formData,
@@ -1620,8 +1589,10 @@ export async function importExamsDocxFirestore(formData: FormData): Promise<{
     gradeLevel,
     extractedCount: parsed.exams.length,
     rubricsCount,
-    analysisMode: 'ai',
-    aiSummary: `Đã lưu ${parsed.exams.length} đề và ${rubricsCount} hướng dẫn chấm của Khối ${gradeLevel} lên Firebase Firestore.`,
+    analysisMode: parsed.analysisMode || 'ai',
+    aiSummary:
+      parsed.aiSummary ||
+      `Đã lưu ${parsed.exams.length} đề và ${rubricsCount} hướng dẫn chấm của Khối ${gradeLevel} lên Firebase Firestore.`,
     warnings: parsed.warnings || [],
   };
 }
@@ -1786,7 +1757,9 @@ export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
   const filtered = all.filter((s) => {
     if (className && s.className !== className) return false;
     if (examId && s.examId !== examId) return false;
-    if (status === 'congested') {
+    if (status === 'ungraded') {
+      if (s.status === 'confirmed') return false;
+    } else if (status === 'congested') {
       if (!s.aiRetryPending) return false;
     } else if (status && s.status !== status) {
       return false;

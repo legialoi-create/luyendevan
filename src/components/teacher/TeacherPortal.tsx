@@ -17,11 +17,8 @@ import {
   LayoutDashboard,
   Loader2,
   LogOut,
-  Pause,
-  Play,
   Plus,
   Puzzle,
-  RefreshCw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -36,9 +33,7 @@ import {
   autoPurgeExpiredPendingImagesFirestore,
   checkLocalSeedAvailable,
   getExamImageStorageStatsFirestore,
-  MAX_AUTO_AI_RETRIES,
   purgeExamPendingImagesAdminFirestore,
-  regradeSubmissionAdminFirestore,
   syncLocalSqliteSeedToFirestore,
   type ExamImageStorageSummary,
   type LocalSeedCheckResult,
@@ -60,7 +55,7 @@ import { TeacherDataImportTab } from './TeacherDataImportTab.tsx';
 import { TeacherGradebookTab } from './TeacherGradebookTab.tsx';
 import { TeacherSubmissionReviewModal } from './TeacherSubmissionReviewModal.tsx';
 
-interface CongestedSubmissionRow {
+interface UngradedSubmissionRow {
   id: string;
   student_name: string;
   class_name: string;
@@ -71,12 +66,10 @@ interface CongestedSubmissionRow {
   official_score_total: number | null;
   submitted_at: string;
   confirmed_at: string | null;
-  ai_retry_pending: boolean;
-  ai_retry_count: number;
-  next_ai_retry_at: string | null;
-  last_ai_retry_at: string | null;
   pending_image_count: number;
   error_message: string | null;
+  has_ai_alert?: boolean;
+  integrity_alert_label?: string | null;
 }
 
 interface DashboardData {
@@ -90,8 +83,9 @@ interface DashboardData {
     aiGradedCount: number;
     awaitingConfirmationCount: number;
     confirmedCount: number;
+    ungradedCount?: number;
   };
-  congestedSubmissions?: CongestedSubmissionRow[];
+  ungradedSubmissions?: UngradedSubmissionRow[];
   recentSubmissions: Array<{
     id: string;
     student_name: string;
@@ -147,66 +141,16 @@ type TeacherTab =
   | 'data'
   | 'security';
 
-function formatVnShortTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  const now = new Date();
-  const sameDay =
-    d.getDate() === now.getDate() &&
-    d.getMonth() === now.getMonth() &&
-    d.getFullYear() === now.getFullYear();
-  if (sameDay) {
-    return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
-  }
-  return d.toLocaleString('vi-VN', {
-    day: '2-digit',
-    month: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-function getRetryScheduleText(
-  item: { ai_retry_count?: number; next_ai_retry_at?: string | null },
-  nowMs: number,
-  isProcessing: boolean
-): string {
-  if (isProcessing) return 'Đang chấm bằng AI 4.hydrogen...';
-  const attempts = Number(item.ai_retry_count) || 0;
-  if (attempts >= MAX_AUTO_AI_RETRIES && !item.next_ai_retry_at) {
-    return `Đã tự thử ${attempts}/${MAX_AUTO_AI_RETRIES} lần · Chờ GV chấm lại thủ công`;
-  }
-  if (item.next_ai_retry_at) {
-    const dueMs = Date.parse(item.next_ai_retry_at);
-    if (!Number.isNaN(dueMs) && dueMs <= nowMs) {
-      return `Lần ${attempts}/${MAX_AUTO_AI_RETRIES} · Đã đến hạn chấm lại`;
-    }
-    return `Lần ${attempts}/${MAX_AUTO_AI_RETRIES} · Hẹn ${formatVnShortTime(item.next_ai_retry_at)}`;
-  }
-  return `Lần ${attempts}/${MAX_AUTO_AI_RETRIES} · Chờ AI chấm lại`;
-}
-
-function statusVietnamese(
-  status: string,
-  aiRetryPending?: boolean,
-  aiRetryCount?: number
-): string {
-  if (aiRetryPending && status !== 'confirmed') {
-    const attempts = Number(aiRetryCount) || 0;
-    return `Đang bị nghẽn · Chờ AI chấm lại (${attempts}/${MAX_AUTO_AI_RETRIES})`;
-  }
+function statusVietnamese(status: string): string {
   switch (status) {
     case 'confirmed':
-      return 'Đã xác nhận';
+      return 'Đã chấm & xác nhận';
     case 'awaiting_confirmation':
-      return 'Chờ giáo viên xác nhận';
+      return 'Đã có điểm tạm · Chờ xác nhận';
     case 'needs_teacher_review':
-      return 'Cần GV kiểm tra ảnh';
     case 'error':
-      return 'Lỗi chấm tự động';
     default:
-      return 'AI đang chấm';
+      return 'Chưa chấm · Chờ GV chấm';
   }
 }
 
@@ -261,29 +205,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [purgingExamImages, setPurgingExamImages] = useState(false);
   const [purgeExamImagesErr, setPurgeExamImagesErr] = useState<string | null>(null);
 
-  // Congested AI retry queue state (60-minute auto-retry while Teacher Portal is open)
-  const [autoRetryPaused, setAutoRetryPaused] = useState(false);
-  const [retryingQueue, setRetryingQueue] = useState(false);
-  const [retryingSubmissionId, setRetryingSubmissionId] = useState<string | null>(null);
-  const [queueProgress, setQueueProgress] = useState<{
-    current: number;
-    total: number;
-    studentName: string;
-    mode: 'auto' | 'manual';
-  } | null>(null);
-  const [retryNotice, setRetryNotice] = useState<{
-    tone: 'success' | 'warning' | 'info';
-    text: string;
-  } | null>(null);
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  const isQueueRunningRef = useRef(false);
   const unmountedRef = useRef(false);
-  const congestedRef = useRef<CongestedSubmissionRow[]>([]);
-  const activeTabRef = useRef<TeacherTab>(activeTab);
-
-  useEffect(() => {
-    activeTabRef.current = activeTab;
-  }, [activeTab]);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -365,122 +287,13 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     }
   }, [activeTab, loadSubmissions, loadAnalytics, loadExamImageStats]);
 
-  const congestedSubmissions = useMemo(
-    () => dashboard?.congestedSubmissions ?? [],
-    [dashboard?.congestedSubmissions]
+  const ungradedSubmissions = useMemo(
+    () =>
+      dashboard?.ungradedSubmissions ??
+      (dashboard?.recentSubmissions || []).filter((s) => s.status !== 'confirmed'),
+    [dashboard?.ungradedSubmissions, dashboard?.recentSubmissions]
   );
-  useEffect(() => {
-    congestedRef.current = congestedSubmissions;
-  }, [congestedSubmissions]);
-
-  const runCongestedBatch = useCallback(
-    async (
-      targets: Array<{ id: string; student_name: string }>,
-      mode: 'auto' | 'manual'
-    ) => {
-      if (isQueueRunningRef.current || targets.length === 0 || unmountedRef.current) return;
-      isQueueRunningRef.current = true;
-      setRetryingQueue(true);
-      setRetryNotice(null);
-
-      let gradedCount = 0;
-      let stillCongestedCount = 0;
-      let errorCount = 0;
-      let lastErrorMsg = '';
-
-      try {
-        for (let i = 0; i < targets.length; i++) {
-          if (unmountedRef.current) break;
-          const item = targets[i];
-          setRetryingSubmissionId(item.id);
-          setQueueProgress({
-            current: i + 1,
-            total: targets.length,
-            studentName: item.student_name,
-            mode,
-          });
-
-          try {
-            const res = await regradeSubmissionAdminFirestore(item.id, {
-              isAutoRetry: mode === 'auto',
-            });
-            if (res.outcome === 'graded') {
-              gradedCount += 1;
-            } else {
-              stillCongestedCount += 1;
-            }
-          } catch (err) {
-            errorCount += 1;
-            lastErrorMsg = err instanceof Error ? err.message : 'Lỗi không xác định khi chấm lại.';
-          }
-
-          if (i < targets.length - 1 && !unmountedRef.current) {
-            await new Promise((resolve) => setTimeout(resolve, 3500));
-          }
-        }
-      } finally {
-        if (!unmountedRef.current) {
-          setRetryingSubmissionId(null);
-          setQueueProgress(null);
-          setRetryingQueue(false);
-        }
-        isQueueRunningRef.current = false;
-      }
-
-      if (unmountedRef.current) return;
-
-      await refreshCore();
-      if (activeTabRef.current === 'submissions') {
-        await loadSubmissions();
-      }
-      setNowTick(Date.now());
-
-      const modePrefix = mode === 'auto' ? 'Tự động chấm lại (chu kỳ 60 phút): ' : '';
-      if (gradedCount > 0 && stillCongestedCount === 0 && errorCount === 0) {
-        setRetryNotice({
-          tone: 'success',
-          text: `${modePrefix}Đã chấm xong ${gradedCount}/${targets.length} bài bị nghẽn bằng AI gemini-4-hydrogen.`,
-        });
-      } else if (stillCongestedCount > 0 || errorCount > 0) {
-        const parts: string[] = [];
-        if (gradedCount > 0) parts.push(`đã chấm xong ${gradedCount} bài`);
-        if (stillCongestedCount > 0) {
-          parts.push(`còn ${stillCongestedCount} bài AI vẫn nghẽn (đã hẹn lại sau 60 phút)`);
-        }
-        if (errorCount > 0) {
-          parts.push(`${errorCount} bài gặp lỗi${lastErrorMsg ? `: ${lastErrorMsg}` : ''}`);
-        }
-        setRetryNotice({
-          tone: gradedCount > 0 ? 'info' : 'warning',
-          text: `${modePrefix}Kết quả xử lý ${targets.length} bài bị nghẽn: ${parts.join(', ')}.`,
-        });
-      }
-    },
-    [refreshCore, loadSubmissions]
-  );
-
-  // Automatic 60-minute retry loop: ONLY runs while authorized teacher keeps Teacher Portal open
-  useEffect(() => {
-    const checkDueRetries = () => {
-      const now = Date.now();
-      setNowTick(now);
-      if (autoRetryPaused || isQueueRunningRef.current || unmountedRef.current) return;
-      const dueItems = congestedRef.current.filter((item) => {
-        if (!item.ai_retry_pending) return false;
-        if ((Number(item.ai_retry_count) || 0) >= MAX_AUTO_AI_RETRIES) return false;
-        if (!item.next_ai_retry_at) return false;
-        const dueMs = Date.parse(item.next_ai_retry_at);
-        return !Number.isNaN(dueMs) && dueMs <= now;
-      });
-      if (dueItems.length > 0) {
-        void runCongestedBatch(dueItems, 'auto');
-      }
-    };
-
-    checkDueRetries();
-    const timer = window.setInterval(checkDueRetries, 60 * 1000);
-    return () => window.clearInterval(timer);
-  }, [autoRetryPaused, congestedSubmissions, runCongestedBatch]);
+  const ungradedCount = dashboard?.kpis.ungradedCount ?? ungradedSubmissions.length;
 
   async function handleSyncLocalSeedToFirestore() {
     setSyncErr(null);
@@ -640,7 +453,18 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               }`}
             >
               <Icon className="w-4 h-4" />
-              {label}
+              <span>{label}</span>
+              {key === 'submissions' && ungradedCount > 0 && (
+                <span
+                  className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums leading-none ${
+                    activeTab === 'submissions'
+                      ? 'bg-white text-red-700'
+                      : 'bg-red-600 text-white'
+                  }`}
+                >
+                  {ungradedCount}
+                </span>
+              )}
             </button>
           ))}
           <button
@@ -769,25 +593,25 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             {[
               ['Học sinh 7A5', dashboard.kpis.students7A5, false],
               ['Học sinh 7A6', dashboard.kpis.students7A6, false],
+              ['Tổng học sinh', dashboard.kpis.totalStudents, false],
               ['Tổng bài đã nộp', dashboard.kpis.totalSubmissions, false],
-              ['Đang bị nghẽn / chờ AI', congestedSubmissions.length, congestedSubmissions.length > 0],
-              ['Bài AI đã chấm', dashboard.kpis.aiGradedCount, false],
-              ['Chờ GV xác nhận', dashboard.kpis.awaitingConfirmationCount, false],
+              ['Bài chưa chấm', ungradedCount, ungradedCount > 0],
+              ['Đã chấm & xác nhận', dashboard.kpis.confirmedCount, false],
             ].map(([label, val, highlight]) => (
               <div
                 key={String(label)}
                 className={`rounded-2xl p-4 border ${
                   highlight
-                    ? 'bg-amber-50 border-amber-300'
+                    ? 'bg-red-50 border-red-300'
                     : 'bg-white border-slate-200'
                 }`}
               >
-                <p className={`text-xs ${highlight ? 'text-amber-900 font-semibold' : 'text-slate-500'}`}>
+                <p className={`text-xs ${highlight ? 'text-red-800 font-bold' : 'text-slate-500'}`}>
                   {label}
                 </p>
                 <p
                   className={`text-2xl font-bold font-mono tabular-nums mt-1.5 ${
-                    highlight ? 'text-amber-900' : 'text-slate-900'
+                    highlight ? 'text-red-700' : 'text-slate-900'
                   }`}
                 >
                   {val}
@@ -796,185 +620,117 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             ))}
           </div>
 
-          {/* Congested Submissions Queue & 60-minute Auto-Retry Panel */}
-          {(congestedSubmissions.length > 0 || retryNotice || queueProgress) && (
-            <div className="bg-white border border-amber-300 rounded-2xl overflow-hidden shadow-sm">
-              <div className="px-5 py-4 bg-amber-50/80 border-b border-amber-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          {/* Ungraded Submissions Alert & Pending Teacher Grading Queue */}
+          {ungradedSubmissions.length > 0 ? (
+            <div className="bg-white border-2 border-amber-300 rounded-2xl overflow-hidden shadow-sm">
+              <div className="px-5 py-4 bg-amber-50/90 border-b border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 text-amber-950 font-bold text-base">
-                    <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0" />
+                    <AlertTriangle className="w-5 h-5 text-red-600 shrink-0" />
                     <span>
-                      Danh sách bài đang bị nghẽn ({congestedSubmissions.length} bài chờ AI chấm lại)
+                      Thông báo: Có {ungradedCount} bài học sinh chưa chấm (Đang chờ giáo viên chấm)
                     </span>
                   </div>
                   <p className="text-xs text-amber-900 leading-relaxed">
-                    Giữ nguyên duy nhất AI <strong>gemini-4-hydrogen</strong> (mức Thấp – tối ưu token, giữ nguyên độ chính xác theo biểu điểm). Hệ thống tự động chấm lại sau mỗi 60 phút (tối đa {MAX_AUTO_AI_RETRIES} lần) khi giáo viên đang mở khu vực quản trị.
-                    {autoRetryPaused ? ' (Đang tạm dừng tự động chấm lại)' : ''}
+                    Hệ thống đã tắt tự động chấm. Mọi bài học sinh nộp đều chuyển vào danh sách chờ giáo viên chấm bằng Skill Gemini hoặc nhập điểm trực tiếp.
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    disabled={retryingQueue || congestedSubmissions.length === 0}
-                    onClick={() => void runCongestedBatch(congestedSubmissions, 'manual')}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
-                  >
-                    <RefreshCw className={`w-4 h-4 ${retryingQueue ? 'animate-spin' : ''}`} />
-                    <span>Chấm lại các bài bị nghẽn</span>
-                  </button>
-
-                  <button
-                    type="button"
                     onClick={() => {
-                      setGemSetupFeedback(null);
-                      setShowGemSkillModal(true);
+                      setSubStatusFilter('ungraded');
+                      setActiveTab('submissions');
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-blue-300 bg-white hover:bg-blue-50 text-blue-900 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-blue-700" />
-                    <span>Skill Gemini (PA 2)</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setAutoRetryPaused((prev) => !prev)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-amber-300 bg-white hover:bg-amber-50 text-amber-950 text-xs font-semibold whitespace-nowrap cursor-pointer"
-                  >
-                    {autoRetryPaused ? (
-                      <>
-                        <Play className="w-3.5 h-3.5" />
-                        <span>Tiếp tục tự động</span>
-                      </>
-                    ) : (
-                      <>
-                        <Pause className="w-3.5 h-3.5" />
-                        <span>Tạm dừng tự động</span>
-                      </>
-                    )}
+                    <BookOpenCheck className="w-4 h-4" />
+                    <span>Xem tất cả bài chưa chấm ({ungradedCount})</span>
                   </button>
                 </div>
               </div>
 
-              {queueProgress && (
-                <div className="px-5 py-3 bg-blue-50 border-b border-blue-200 flex items-center gap-2.5 text-xs sm:text-sm text-blue-950 font-medium">
-                  <Loader2 className="w-4 h-4 animate-spin text-blue-700 shrink-0" />
-                  <span>
-                    Đang chấm bài <strong>{queueProgress.current}/{queueProgress.total}</strong>:{' '}
-                    <strong>{queueProgress.studentName}</strong> (
-                    {queueProgress.mode === 'auto'
-                      ? 'Tự động theo lịch 60 phút'
-                      : 'Chấm lại các bài bị nghẽn'}
-                    )...
-                  </span>
-                </div>
-              )}
-
-              {retryNotice && (
-                <div
-                  className={`px-5 py-3 border-b flex items-center justify-between gap-3 text-xs sm:text-sm ${
-                    retryNotice.tone === 'success'
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
-                      : retryNotice.tone === 'warning'
-                        ? 'bg-amber-50 border-amber-200 text-amber-950'
-                        : 'bg-blue-50 border-blue-200 text-blue-950'
-                  }`}
-                >
-                  <span>{retryNotice.text}</span>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs">
+                      <th className="py-2.5 px-4 text-left font-semibold">Học sinh · Lớp</th>
+                      <th className="py-2.5 px-4 text-left font-semibold">Đề</th>
+                      <th className="py-2.5 px-4 text-left font-semibold">Giờ nộp &amp; Ảnh bài làm</th>
+                      <th className="py-2.5 px-4 text-left font-semibold">Trạng thái</th>
+                      <th className="py-2.5 px-4 text-right font-semibold">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {ungradedSubmissions.slice(0, 15).map((item) => (
+                      <tr
+                        key={item.id}
+                        className={item.has_ai_alert ? 'bg-red-50/50 hover:bg-red-50/80' : 'hover:bg-amber-50/30'}
+                      >
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-slate-900">{item.student_name}</p>
+                          <p className="text-xs text-slate-500">Lớp {item.class_name}</p>
+                        </td>
+                        <td className="py-3 px-4 text-slate-700 text-xs sm:text-sm">
+                          {item.exam_title}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-600 tabular-nums">
+                          <p>{formatVnDateTime(item.submitted_at)}</p>
+                          {(item.pending_image_count ?? 0) > 0 && (
+                            <p className="text-blue-800 font-semibold mt-0.5">
+                              {item.pending_image_count} ảnh bài làm đã lưu
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-xs font-semibold">
+                          <span className="inline-flex items-center gap-1.5 text-amber-900">
+                            <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                            <span>{statusVietnamese(item.status)}</span>
+                          </span>
+                          {item.has_ai_alert && (
+                            <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                              {item.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setReviewingSubmissionId(item.id)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                          >
+                            <BookOpenCheck className="w-3.5 h-3.5" />
+                            <span>Chấm bài ngay</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {ungradedSubmissions.length > 15 && (
+                <div className="px-5 py-2.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-600 flex items-center justify-between">
+                  <span>Đang hiện 15/{ungradedSubmissions.length} bài chưa chấm mới nhất.</span>
                   <button
                     type="button"
-                    aria-label="Đóng thông báo chấm lại"
-                    onClick={() => setRetryNotice(null)}
-                    className="p-1 rounded hover:bg-black/5 cursor-pointer shrink-0"
+                    onClick={() => {
+                      setSubStatusFilter('ungraded');
+                      setActiveTab('submissions');
+                    }}
+                    className="font-bold text-blue-700 hover:underline cursor-pointer"
                   >
-                    <X className="w-4 h-4" />
+                    Xem đủ {ungradedSubmissions.length} bài →
                   </button>
                 </div>
               )}
-
-              {congestedSubmissions.length > 0 && (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm border-collapse">
-                    <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs">
-                        <th className="py-2.5 px-4 text-left font-semibold">Học sinh · Lớp</th>
-                        <th className="py-2.5 px-4 text-left font-semibold">Đề</th>
-                        <th className="py-2.5 px-4 text-left font-semibold">Giờ nộp & Ảnh tạm</th>
-                        <th className="py-2.5 px-4 text-left font-semibold">Lịch tự chấm (60 phút)</th>
-                        <th className="py-2.5 px-4 text-left font-semibold">Lý do nghẽn gần nhất</th>
-                        <th className="py-2.5 px-4 text-right font-semibold">Thao tác</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {congestedSubmissions.map((item) => {
-                        const isProcessing = retryingSubmissionId === item.id;
-                        return (
-                          <tr
-                            key={item.id}
-                            className={isProcessing ? 'bg-blue-50/60' : 'hover:bg-amber-50/30'}
-                          >
-                            <td className="py-3 px-4">
-                              <p className="font-semibold text-slate-900">{item.student_name}</p>
-                              <p className="text-xs text-slate-500">Lớp {item.class_name}</p>
-                            </td>
-                            <td className="py-3 px-4 text-slate-700 text-xs sm:text-sm">
-                              {item.exam_title}
-                            </td>
-                            <td className="py-3 px-4 text-xs text-slate-600 tabular-nums">
-                              <p>{formatVnDateTime(item.submitted_at)}</p>
-                              {item.pending_image_count > 0 && (
-                                <p className="text-blue-800 font-semibold mt-0.5">
-                                  {item.pending_image_count} ảnh chữ viết đang giữ tạm
-                                </p>
-                              )}
-                            </td>
-                            <td className="py-3 px-4 text-xs font-semibold text-amber-950">
-                              <span className="inline-flex items-center gap-1.5">
-                                {isProcessing ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-700 shrink-0" />
-                                ) : (
-                                  <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                                )}
-                                <span>{getRetryScheduleText(item, nowTick, isProcessing)}</span>
-                              </span>
-                            </td>
-                            <td className="py-3 px-4 text-xs text-slate-600 max-w-xs">
-                              <p className="line-clamp-2">
-                                {item.error_message || 'AI quá tải tạm thời — đã xếp hàng tự chấm lại.'}
-                              </p>
-                            </td>
-                            <td className="py-3 px-4 text-right">
-                              <div className="inline-flex items-center justify-end gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={retryingQueue}
-                                  onClick={() => void runCongestedBatch([item], 'manual')}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
-                                >
-                                  <RefreshCw
-                                    className={`w-3.5 h-3.5 ${isProcessing ? 'animate-spin' : ''}`}
-                                  />
-                                  <span>Chấm lại ngay</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setReviewingSubmissionId(item.id)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold whitespace-nowrap cursor-pointer"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                  <span>Xem bài</span>
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
             </div>
-          )}
+          ) : dashboard.kpis.totalSubmissions > 0 ? (
+            <div className="px-5 py-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center gap-2.5 text-sm text-emerald-900 font-semibold">
+              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+              <span>Tất cả bài nộp ({dashboard.kpis.totalSubmissions} bài) đều đã được giáo viên chấm và xác nhận điểm.</span>
+            </div>
+          ) : null}
 
           {/* All Classes Overview */}
           <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
@@ -1077,44 +833,57 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       </td>
                     </tr>
                   ) : (
-                    dashboard.recentSubmissions.map((s) => (
-                      <tr
-                        key={s.id}
-                        className={s.has_ai_alert ? 'bg-red-50/50 hover:bg-red-50/80' : 'hover:bg-slate-50/70'}
-                      >
-                        <td className="py-2.5 px-4 font-medium text-slate-900">{s.student_name}</td>
-                        <td className="py-2.5 px-4 text-slate-700">{s.class_name}</td>
-                        <td className="py-2.5 px-4 text-slate-700">{s.exam_title}</td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
-                          {s.ai_score_total !== null ? formatVnScore(s.ai_score_total) : '—'}
-                        </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-blue-900">
-                          {s.official_score_total !== null
-                            ? formatVnScore(s.official_score_total)
-                            : ''}
-                        </td>
-                        <td className="py-2.5 px-4 text-xs font-semibold text-slate-700">
-                          <span className={s.ai_retry_pending && s.status !== 'confirmed' ? 'text-amber-800' : ''}>
-                            {statusVietnamese(s.status, s.ai_retry_pending, s.ai_retry_count)}
-                          </span>
-                          {s.has_ai_alert && (
-                            <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
-                              {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                    dashboard.recentSubmissions.map((s) => {
+                      const isUngraded = s.status !== 'confirmed';
+                      return (
+                        <tr
+                          key={s.id}
+                          className={
+                            s.has_ai_alert
+                              ? 'bg-red-50/50 hover:bg-red-50/80'
+                              : isUngraded
+                                ? 'bg-amber-50/30 hover:bg-amber-50/60'
+                                : 'hover:bg-slate-50/70'
+                          }
+                        >
+                          <td className="py-2.5 px-4 font-medium text-slate-900">{s.student_name}</td>
+                          <td className="py-2.5 px-4 text-slate-700">{s.class_name}</td>
+                          <td className="py-2.5 px-4 text-slate-700">{s.exam_title}</td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                            {s.ai_score_total !== null ? formatVnScore(s.ai_score_total) : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-blue-900">
+                            {s.official_score_total !== null
+                              ? formatVnScore(s.official_score_total)
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-xs font-semibold text-slate-700">
+                            <span className={isUngraded ? 'text-red-700 font-bold' : 'text-emerald-700'}>
+                              {statusVietnamese(s.status)}
                             </span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => setReviewingSubmissionId(s.id)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold cursor-pointer"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            Mở bài
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                            {s.has_ai_alert && (
+                              <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                                {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setReviewingSubmissionId(s.id)}
+                              className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                                isUngraded
+                                  ? 'bg-red-600 hover:bg-red-700 text-white font-bold'
+                                  : 'bg-blue-50 hover:bg-blue-100 text-blue-800'
+                              }`}
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              {isUngraded ? 'Chấm bài' : 'Mở bài'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1137,44 +906,32 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       {/* TAB 3: FILTERED SUBMISSIONS LIST (Section L2) */}
       {activeTab === 'submissions' && (
         <div className="space-y-4">
-          {congestedSubmissions.length > 0 && (
-            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="text-sm text-amber-950">
-                <p className="font-bold">
-                  Hiện có {congestedSubmissions.length} bài đang bị nghẽn (chờ AI gemini-4-hydrogen chấm lại)
-                </p>
-                {queueProgress ? (
-                  <p className="text-xs text-blue-900 font-semibold mt-0.5">
-                    Đang chấm bài {queueProgress.current}/{queueProgress.total}: {queueProgress.studentName}...
+          {ungradedCount > 0 && (
+            <div className="p-4 rounded-2xl bg-red-50 border-2 border-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-sm text-red-950">
+                <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">
+                    Thông báo: Hiện có {ungradedCount} bài nộp chưa chấm điểm
                   </p>
-                ) : (
-                  <p className="text-xs text-amber-900 mt-0.5">
-                    Hệ thống tự động chấm lại sau mỗi 60 phút khi mở trang quản trị, hoặc bấm nút bên phải để chấm lại ngay các bài bị nghẽn.
+                  <p className="text-xs text-red-900 mt-0.5">
+                    Hệ thống đã tắt tự động chấm. Bấm &ldquo;Chấm bài&rdquo; ở từng dòng để chấm bằng Skill Gemini hoặc nhập điểm trực tiếp.
                   </p>
-                )}
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() =>
-                    setSubStatusFilter((prev) => (prev === 'congested' ? '' : 'congested'))
+                    setSubStatusFilter((prev) => (prev === 'ungraded' ? '' : 'ungraded'))
                   }
-                  className={`px-3 py-2 rounded-xl border text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                    subStatusFilter === 'congested'
-                      ? 'bg-amber-200 border-amber-400 text-amber-950'
-                      : 'bg-white border-amber-300 text-amber-950 hover:bg-amber-100'
+                  className={`px-3.5 py-2 rounded-xl border text-xs font-bold whitespace-nowrap cursor-pointer ${
+                    subStatusFilter === 'ungraded'
+                      ? 'bg-red-600 border-red-700 text-white'
+                      : 'bg-white border-red-300 text-red-800 hover:bg-red-100'
                   }`}
                 >
-                  {subStatusFilter === 'congested' ? 'Hiện tất cả bài nộp' : 'Chỉ xem bài bị nghẽn'}
-                </button>
-                <button
-                  type="button"
-                  disabled={retryingQueue}
-                  onClick={() => void runCongestedBatch(congestedSubmissions, 'manual')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${retryingQueue ? 'animate-spin' : ''}`} />
-                  <span>Chấm lại các bài bị nghẽn</span>
+                  {subStatusFilter === 'ungraded' ? 'Hiện tất cả bài nộp' : `Chỉ xem bài chưa chấm (${ungradedCount})`}
                 </button>
               </div>
             </div>
@@ -1213,12 +970,10 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
             >
               <option value="">Tất cả trạng thái</option>
-              <option value="congested">Đang bị nghẽn (Chờ AI chấm lại)</option>
-              <option value="grading">Đang chấm</option>
-              <option value="awaiting_confirmation">Chờ giáo viên xác nhận</option>
-              <option value="needs_teacher_review">Cần GV kiểm tra ảnh</option>
-              <option value="confirmed">Đã xác nhận</option>
-              <option value="error">Lỗi chấm</option>
+              <option value="ungraded">Chưa chấm (Chờ GV chấm)</option>
+              <option value="needs_teacher_review">Mới nộp · Chờ GV chấm</option>
+              <option value="awaiting_confirmation">Đã có điểm tạm · Chờ xác nhận</option>
+              <option value="confirmed">Đã chấm &amp; xác nhận</option>
             </select>
 
             <input
@@ -1306,19 +1061,16 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     </tr>
                   ) : (
                     submissions.map((s, idx) => {
-                      const isCongested = Boolean(s.ai_retry_pending && s.status !== 'confirmed');
-                      const isProcessing = retryingSubmissionId === s.id;
+                      const isUngraded = s.status !== 'confirmed';
                       return (
                         <tr
                           key={s.id}
                           className={
-                            isProcessing
-                              ? 'bg-blue-50/60'
-                              : s.has_ai_alert
-                                ? 'bg-red-50/50 hover:bg-red-50/80'
-                                : isCongested
-                                  ? 'bg-amber-50/30 hover:bg-amber-50/60'
-                                  : 'hover:bg-slate-50/70'
+                            s.has_ai_alert
+                              ? 'bg-red-50/50 hover:bg-red-50/80'
+                              : isUngraded
+                                ? 'bg-amber-50/35 hover:bg-amber-50/70'
+                                : 'hover:bg-slate-50/70'
                           }
                         >
                           <td className="py-3 px-4 text-center font-mono tabular-nums text-slate-500">
@@ -1334,42 +1086,28 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                             {s.ai_score_total !== null ? formatVnScore(s.ai_score_total) : '—'}
                           </td>
                           <td className="py-3 px-4 text-xs font-semibold text-slate-700">
-                            <p className={isCongested ? 'text-amber-900' : ''}>
-                              {statusVietnamese(s.status, s.ai_retry_pending, s.ai_retry_count)}
+                            <p className={isUngraded ? 'text-red-700 font-bold' : 'text-emerald-700'}>
+                              {statusVietnamese(s.status)}
                             </p>
                             {s.has_ai_alert && (
                               <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
                                 {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
                               </span>
                             )}
-                            {isCongested && (
-                              <p className="text-[11px] font-normal text-amber-800 mt-0.5">
-                                {getRetryScheduleText(s, nowTick, isProcessing)}
-                              </p>
-                            )}
                           </td>
                           <td className="py-3 px-4 text-right">
                             <div className="inline-flex items-center justify-end gap-1.5">
-                              {isCongested && (
-                                <button
-                                  type="button"
-                                  disabled={retryingQueue}
-                                  onClick={() => void runCongestedBatch([s], 'manual')}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
-                                >
-                                  <RefreshCw
-                                    className={`w-3.5 h-3.5 ${isProcessing ? 'animate-spin' : ''}`}
-                                  />
-                                  <span>Chấm lại ngay</span>
-                                </button>
-                              )}
                               <button
                                 type="button"
                                 onClick={() => setReviewingSubmissionId(s.id)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                                  isUngraded
+                                    ? 'bg-red-600 hover:bg-red-700 text-white font-bold'
+                                    : 'bg-blue-50 hover:bg-blue-100 text-blue-800'
+                                }`}
                               >
                                 <BookOpenCheck className="w-3.5 h-3.5" />
-                                Xem & Chấm duyệt
+                                {isUngraded ? 'Chấm bài' : 'Xem lại'}
                               </button>
                             </div>
                           </td>
@@ -1636,10 +1374,10 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             <div className="space-y-1">
               <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-blue-700" />
-                Phương án 2 · Chấm bằng Skill trên Google Gemini
+                Chấm bài bằng Skill trên Google Gemini
               </h2>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Phương án 1 (API tự động) luôn chạy trước. Khi API hết lượt, dùng Tiện ích Chrome 1 chạm để tự mở Gemini, dán ảnh trọn bộ, gọi <strong>{skillCmdInput}</strong> và tự kéo điểm JSON về sổ điểm.
+                Mọi bài học sinh nộp đều chờ giáo viên chấm. Khi mở từng bài, bấm nút <strong>AI chấm</strong> để Tiện ích Chrome tự mở Gemini, dán ảnh trọn bộ, gọi <strong>{skillCmdInput}</strong> và tự kéo kết quả JSON về cho giáo viên duyệt.
               </p>
             </div>
 
@@ -1930,10 +1668,10 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 <Sparkles className="w-5 h-5 text-blue-700 shrink-0" />
                 <div>
                   <h3 className="text-base sm:text-lg font-bold text-slate-900">
-                    Thiết lập Skill chấm trên Google Gemini (Phương án 2)
+                    Thiết lập Skill chấm trên Google Gemini
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Phương án 1 (API tự động) vẫn chạy ưu tiên; dùng Skill trên Gemini chat khi API chạm giới hạn.
+                    Tiện ích Chrome giúp giáo viên bấm 1 nút AI chấm để tự động gửi đề, đáp án, bài làm sang Gemini và kéo kết quả về.
                   </p>
                 </div>
               </div>

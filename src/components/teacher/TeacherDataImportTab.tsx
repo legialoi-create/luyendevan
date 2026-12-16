@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   Download,
   Edit3,
   FileSpreadsheet,
@@ -24,7 +25,52 @@ import type {
 } from '../../types.ts';
 import { GRADE_LEVELS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
+import {
+  getDocSplitterAiStatusFirestore,
+  ServerJsonError,
+  type DocSplitterAiStatus,
+} from '../../lib/firestoreStore.ts';
 import { formatVnDateTime } from '../../lib/draftDb.ts';
+
+const AI_DOC_COOLDOWN_STORAGE_KEY = 'nguvan_ai_doc_split_cooldown_v1';
+
+function loadStoredAiDocCooldown(): DocSplitterAiStatus | null {
+  try {
+    const raw = localStorage.getItem(AI_DOC_COOLDOWN_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DocSplitterAiStatus;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredAiDocCooldown(val: DocSplitterAiStatus | null): void {
+  try {
+    if (!val) {
+      localStorage.removeItem(AI_DOC_COOLDOWN_STORAGE_KEY);
+    } else {
+      localStorage.setItem(AI_DOC_COOLDOWN_STORAGE_KEY, JSON.stringify(val));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function formatCountdownVi(remainingMs: number): string {
+  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours} giờ ${String(mins).padStart(2, '0')} phút ${String(secs).padStart(2, '0')} giây`;
+  }
+  if (mins > 0) {
+    return `${mins} phút ${String(secs).padStart(2, '0')} giây`;
+  }
+  return `${secs} giây`;
+}
 
 interface TeacherDataImportTabProps {
   token: string;
@@ -45,6 +91,10 @@ export function TeacherDataImportTab({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [aiDocCooldown, setAiDocCooldown] = useState<DocSplitterAiStatus | null>(() =>
+    loadStoredAiDocCooldown()
+  );
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -120,13 +170,28 @@ export function TeacherDataImportTab({
 
   useEffect(() => {
     void loadAuditLogs();
+    void getDocSplitterAiStatusFirestore().then((serverCooldown) => {
+      if (serverCooldown && serverCooldown.quotaExhausted) {
+        setAiDocCooldown(serverCooldown);
+        saveStoredAiDocCooldown(serverCooldown);
+      }
+    });
   }, [token]);
+
+  useEffect(() => {
+    if (!aiDocCooldown?.retryAtIso) return;
+    setCooldownNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setCooldownNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [aiDocCooldown?.retryAtIso]);
 
   async function handleUploadDocx(file: File) {
     setUploadingDocx(true);
     setDocxFeedback(null);
     setBusyMessage(
-      `AI đang đọc tệp Word "${file.name}" cho Khối ${uploadGradeLevel} và tự động tách nguyên văn từng đề thi kèm hướng dẫn chấm...`
+      `AI đang đọc tệp Word "${file.name}" cho Khối ${uploadGradeLevel} và tự động tách nguyên văn từng đề thi kèm đáp án / hướng dẫn chấm...`
     );
     setNotice(null);
     setError(null);
@@ -146,11 +211,15 @@ export function TeacherDataImportTab({
         { method: 'POST', body: formData },
         token
       );
+      if (res.analysisMode === 'ai') {
+        setAiDocCooldown(null);
+        saveStoredAiDocCooldown(null);
+      }
       const modeLabel =
         res.analysisMode === 'ai'
           ? 'AI đã tự động phân tích và tách'
-          : 'Hệ thống đã trích xuất';
-      const summaryMsg = `[Khối ${res.gradeLevel ?? uploadGradeLevel}] ${modeLabel} được ${res.extractedCount} đề thi và ${res.rubricsCount} hướng dẫn chấm từ tệp "${file.name}". ${res.aiSummary || ''}`.trim();
+          : 'Hệ thống đã trích xuất theo cấu trúc tiêu đề';
+      const summaryMsg = `[Khối ${res.gradeLevel ?? uploadGradeLevel}] ${modeLabel} được ${res.extractedCount} đề thi và ${res.rubricsCount} đáp án / hướng dẫn chấm từ tệp "${file.name}". ${res.aiSummary || ''}`.trim();
       setNotice(summaryMsg);
       setDocxFeedback({ type: 'success', text: summaryMsg });
       setExamGradeFilter(uploadGradeLevel);
@@ -158,6 +227,10 @@ export function TeacherDataImportTab({
       await loadAuditLogs();
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Lỗi đọc tệp Word.';
+      if (err instanceof ServerJsonError && err.aiStatus) {
+        setAiDocCooldown(err.aiStatus);
+        saveStoredAiDocCooldown(err.aiStatus);
+      }
       setError(errMsg);
       setDocxFeedback({ type: 'error', text: errMsg });
     } finally {
@@ -507,7 +580,8 @@ export function TeacherDataImportTab({
               1. Bộ đề ôn luyện & Hướng dẫn chấm (Word .docx hoặc cập nhật từng đề)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Tệp Word hiện tại: <strong>{report?.wordFilename || 'Chưa tải lên'}</strong>
+              Tệp Word hiện tại: <strong>{report?.wordFilename || 'Chưa tải lên'}</strong> ·{' '}
+              <span>AI tự động tách nguyên văn đề &amp; đáp án (nếu hết lượt sẽ báo rõ giờ dùng lại)</span>
             </p>
           </div>
 
@@ -542,11 +616,11 @@ export function TeacherDataImportTab({
               {uploadingDocx ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
-                <Upload className="w-4 h-4" />
+                <Sparkles className="w-4 h-4" />
               )}
               {uploadingDocx
-                ? `AI đang tách đề Khối ${uploadGradeLevel}...`
-                : `Tải Word (.docx) – Khối ${uploadGradeLevel}`}
+                ? `AI đang tách đề & đáp án Khối ${uploadGradeLevel}...`
+                : `AI tách Word (.docx) – Khối ${uploadGradeLevel}`}
               <input
                 type="file"
                 accept=".docx"
@@ -607,12 +681,68 @@ export function TeacherDataImportTab({
             <Sparkles className="w-4 h-4 text-blue-700 shrink-0" />
             <span>
               AI đang đọc toàn bộ tệp Word, nhận diện cấu trúc và tách nguyên văn từng đề thi kèm
-              hướng dẫn chấm tương ứng. Quá trình này mất khoảng 5–15 giây...
+              đáp án / hướng dẫn chấm tương ứng. Quá trình này mất khoảng 5–15 giây...
             </span>
           </div>
         )}
 
-        {docxFeedback && !uploadingDocx && (
+        {aiDocCooldown && !uploadingDocx && (() => {
+          const retryMs = aiDocCooldown.retryAtIso ? Date.parse(aiDocCooldown.retryAtIso) : null;
+          const remainingMs = retryMs && Number.isFinite(retryMs) ? retryMs - cooldownNowMs : 0;
+          const isReadyNow = retryMs !== null && Number.isFinite(retryMs) && remainingMs <= 0;
+
+          return (
+            <div
+              className={`p-3.5 rounded-xl border text-xs sm:text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                isReadyNow
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                  : 'bg-red-50 border-red-300 text-red-900'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                <Clock
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    isReadyNow ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                />
+                <div className="space-y-0.5">
+                  {isReadyNow ? (
+                    <>
+                      <p className="font-bold">
+                        Đã đến giờ mở lại lượt AI tách đề!
+                      </p>
+                      <p>
+                        Cô/thầy có thể bấm nút <strong>AI tách Word (.docx)</strong> ở trên để tiếp tục tách tự động đề và đáp án.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="font-bold">{aiDocCooldown.reason}</p>
+                      {aiDocCooldown.retryAtDisplay && (
+                        <p className="font-semibold tabular-nums">
+                          Thời điểm có thể dùng AI tách lại: {aiDocCooldown.retryAtDisplay}
+                          {remainingMs > 0 ? ` (còn ${formatCountdownVi(remainingMs)})` : ''}
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAiDocCooldown(null);
+                  saveStoredAiDocCooldown(null);
+                }}
+                className="self-start sm:self-center px-3 py-1.5 rounded-lg bg-white border border-current/25 text-xs font-semibold hover:bg-white/80 whitespace-nowrap cursor-pointer"
+              >
+                Đã hiểu
+              </button>
+            </div>
+          );
+        })()}
+
+        {docxFeedback && !uploadingDocx && (docxFeedback.type === 'success' || !aiDocCooldown) && (
           <div
             className={`p-3.5 rounded-xl border text-xs sm:text-sm ${
               docxFeedback.type === 'success'

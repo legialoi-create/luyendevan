@@ -38,6 +38,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'feedback' | 'submission' | 'ocr'>('feedback');
   const [zoomImgUrl, setZoomImgUrl] = useState<{ src: string; alt: string } | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -52,6 +53,11 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
         );
         if (!active) return;
         setSubmission(res.submission);
+        if (!res.submission.teacherAdjustedResult && !res.submission.aiResult) {
+          setActiveTab('submission');
+        } else {
+          setActiveTab((prev) => (prev === 'submission' ? 'feedback' : prev));
+        }
         setLoading(false);
 
         const inProgress =
@@ -76,7 +82,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
       active = false;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [receipt.submissionId, receipt.accessToken]);
+  }, [receipt.submissionId, receipt.accessToken, refreshTick]);
 
   if (loading) {
     return (
@@ -263,25 +269,24 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
         </div>
 
         {/* Status notice */}
-        {submission.aiRetryPending && !isConfirmed ? (
+        {!isConfirmed && !activeGrading ? (
           <div className="p-4 sm:p-5 rounded-xl bg-blue-50 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-sm text-blue-950">
             <div className="flex items-start gap-3">
               <Clock className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
               <div className="space-y-1">
                 <p className="font-bold">
-                  Bài làm của em đã được lưu an toàn vào hệ thống!
+                  Bài làm đã nộp thành công – Đang chờ giáo viên chấm điểm!
                 </p>
                 <p className="text-xs sm:text-sm text-blue-900 leading-relaxed">
-                  Hiện AI chấm bài đang tạm bận do có nhiều bạn nộp cùng lúc. Hệ thống sẽ tự động
-                  chấm lại bài của em sau khoảng 1 giờ
-                  {submission.nextAiRetryAt ? ` (dự kiến lúc ${formatVnDateTime(submission.nextAiRetryAt)})` : ''}.
-                  Em <strong>không cần nộp lại</strong> và có thể mở lại mục <em>Kết quả của em</em> để xem điểm sau.
+                  Bài làm của em đã được lưu an toàn trên hệ thống và khóa chỉnh sửa. Em{' '}
+                  <strong>không cần nộp lại</strong> và có thể mở lại mục{' '}
+                  <em>Bài đã nộp trên máy này</em> sau khi giáo viên chấm và xác nhận điểm chính thức.
                 </p>
               </div>
             </div>
             <button
               type="button"
-              onClick={() => window.location.reload()}
+              onClick={() => setRefreshTick((t) => t + 1)}
               className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-blue-300 text-blue-800 text-xs font-bold hover:bg-blue-100 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -293,7 +298,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
             <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
             <div className="space-y-1">
               <p className="font-semibold">
-                Kết quả chấm bằng AI – Đang chờ giáo viên xác nhận.
+                Bài đang chờ giáo viên kiểm tra và xác nhận điểm chính thức.
               </p>
               {submission.errorMessage && (
                 <p className="text-xs text-amber-900">{submission.errorMessage}</p>
@@ -393,18 +398,20 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
 
         {/* Section K Action Buttons */}
         <div className="flex flex-wrap items-center gap-2.5 pt-2">
-          <button
-            type="button"
-            onClick={() => setActiveTab('feedback')}
-            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === 'feedback'
-                ? 'bg-blue-700 text-white'
-                : 'bg-slate-100 text-slate-800 hover:bg-slate-200'
-            }`}
-          >
-            <MessageSquareText className="w-4 h-4" />
-            XEM NHẬN XÉT
-          </button>
+          {activeGrading && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('feedback')}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'feedback'
+                  ? 'bg-blue-700 text-white'
+                  : 'bg-slate-100 text-slate-800 hover:bg-slate-200'
+              }`}
+            >
+              <MessageSquareText className="w-4 h-4" />
+              XEM NHẬN XÉT
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setActiveTab('submission')}
@@ -417,18 +424,20 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
             <Eye className="w-4 h-4" />
             XEM LẠI BÀI LÀM
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('ocr')}
-            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === 'ocr'
-                ? 'bg-blue-700 text-white'
-                : 'bg-slate-100 text-slate-800 hover:bg-slate-200'
-            }`}
-          >
-            <FileText className="w-4 h-4" />
-            XEM VĂN BẢN AI NHẬN DIỆN
-          </button>
+          {submission.ocrResult && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('ocr')}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'ocr'
+                  ? 'bg-blue-700 text-white'
+                  : 'bg-slate-100 text-slate-800 hover:bg-slate-200'
+              }`}
+            >
+              <FileText className="w-4 h-4" />
+              XEM VĂN BẢN NHẬN DIỆN
+            </button>
+          )}
           <button
             type="button"
             onClick={onDoAnotherExam}
