@@ -24,6 +24,7 @@ import {
   listClassStudentsAdminFirestore,
   listSubmissionsAdminFirestore,
   listTeacherExamsFirestore,
+  lookupStudentSubmissionFirestore,
   regradeSubmissionAdminFirestore,
   saveManualExamFirestore,
   submitStudentExamFirestore,
@@ -80,6 +81,14 @@ export async function apiJson<T>(
       throw new Error('Dữ liệu nộp bài không hợp lệ.');
     }
     return (await submitStudentExamFirestore(options.body)) as T;
+  }
+
+  if (pathname === '/api/public/submissions/lookup' && method === 'GET') {
+    return (await lookupStudentSubmissionFirestore({
+      className: qs.get('className') || '',
+      studentId: Number(qs.get('studentId') || 0),
+      examId: qs.get('examId') || '',
+    })) as T;
   }
 
   const publicSubMatch = pathname.match(/^\/api\/public\/submissions\/([^/]+)$/);

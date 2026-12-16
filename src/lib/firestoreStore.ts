@@ -37,6 +37,7 @@ import type {
 } from '../types.ts';
 import { QUESTION_DEFINITIONS } from '../types.ts';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
+import type { StudentReceiptRecord } from './draftDb.ts';
 import { extractIntegrityAlert } from './geminiManualBridge.ts';
 
 const SCHOOL_NAME = 'Trường THCS Nam Cửa Việt';
@@ -383,6 +384,128 @@ interface FirestoreSubmissionDoc {
 export const AI_RETRY_INTERVAL_MS = 60 * 60 * 1000; // 60 phút
 export const MAX_AUTO_AI_RETRIES = 3;
 
+interface FirestoreSubmissionLookupDoc {
+  submissionId: string;
+  className: string;
+  studentId: number;
+  studentName: string;
+  examId: string;
+  examTitle: string;
+  status: 'awaiting_confirmation' | 'needs_teacher_review' | 'confirmed' | 'error';
+  officialTotal?: number | null;
+  submittedAt: string;
+  confirmedAt?: string | null;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+function makeSubmissionLookupId(className: string, studentId: number, examId: string): string {
+  const cleanClass = normalizeClassCode(className);
+  const safeId = Math.max(1, Math.round(Number(studentId) || 1));
+  const cleanExam = String(examId || '').trim();
+  return `${cleanClass}__${safeId}__${cleanExam}`;
+}
+
+function toLookupStatus(
+  raw: SubmissionStatus
+): 'awaiting_confirmation' | 'needs_teacher_review' | 'confirmed' | 'error' {
+  if (
+    raw === 'awaiting_confirmation' ||
+    raw === 'needs_teacher_review' ||
+    raw === 'confirmed' ||
+    raw === 'error'
+  ) {
+    return raw;
+  }
+  return 'needs_teacher_review';
+}
+
+let didSyncLookupsThisSession = false;
+
+async function syncMissingSubmissionLookups(submissions: FirestoreSubmissionDoc[]): Promise<void> {
+  if (didSyncLookupsThisSession || submissions.length === 0) return;
+  didSyncLookupsThisSession = true;
+
+  try {
+    const latestByKey = new Map<string, FirestoreSubmissionDoc>();
+    for (const s of submissions) {
+      if (!s.className || !s.studentId || !s.examId || !s.id) continue;
+      const key = makeSubmissionLookupId(s.className, s.studentId, s.examId);
+      if (key.length > 128) continue;
+      const existing = latestByKey.get(key);
+      if (!existing) {
+        latestByKey.set(key, s);
+      } else if (s.status === 'confirmed' && existing.status !== 'confirmed') {
+        latestByKey.set(key, s);
+      }
+    }
+
+    if (latestByKey.size === 0) return;
+
+    const existingSnap = await getDocs(query(collection(db, 'submissionLookups'), limit(500)));
+    const existingMap = new Map<string, FirestoreSubmissionLookupDoc>();
+    for (const d of existingSnap.docs) {
+      existingMap.set(d.id, d.data() as FirestoreSubmissionLookupDoc);
+    }
+
+    let batch = writeBatch(db);
+    let ops = 0;
+
+    for (const [lookupId, s] of latestByKey.entries()) {
+      const targetStatus = toLookupStatus(s.status);
+      const targetTotal = s.officialScores?.total ?? null;
+      const targetConfirmedAt = clampOptStr(s.confirmedAt ?? null, 64);
+      const currentLookup = existingMap.get(lookupId);
+
+      if (!currentLookup) {
+        batch.set(doc(db, 'submissionLookups', lookupId), {
+          submissionId: s.id,
+          className: normalizeClassCode(s.className),
+          studentId: Math.max(1, Math.round(Number(s.studentId) || 1)),
+          studentName: clampStr(s.studentName, 170),
+          examId: s.examId,
+          examTitle: clampStr(s.examTitle, 380),
+          status: targetStatus,
+          officialTotal: targetTotal,
+          submittedAt: clampStr(s.submittedAt || new Date().toISOString(), 64),
+          confirmedAt: targetConfirmedAt,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        ops += 1;
+      } else if (
+        currentLookup.submissionId !== s.id ||
+        currentLookup.status !== targetStatus ||
+        (currentLookup.officialTotal ?? null) !== targetTotal
+      ) {
+        batch.update(doc(db, 'submissionLookups', lookupId), {
+          submissionId: s.id,
+          studentName: clampStr(s.studentName, 170),
+          examTitle: clampStr(s.examTitle, 380),
+          status: targetStatus,
+          officialTotal: targetTotal,
+          submittedAt: clampStr(s.submittedAt || currentLookup.submittedAt, 64),
+          confirmedAt: targetConfirmedAt,
+          updatedAt: serverTimestamp(),
+        });
+        ops += 1;
+      }
+
+      if (ops >= 400) {
+        await batch.commit();
+        batch = writeBatch(db);
+        ops = 0;
+      }
+    }
+
+    if (ops > 0) {
+      await batch.commit();
+    }
+  } catch (err) {
+    console.warn('Could not sync submissionLookups:', err);
+  }
+}
+
 interface PendingImageDoc {
   id: string;
   questionId: SubmissionAttachmentScope;
@@ -403,57 +526,6 @@ const VALID_ATTACHMENT_SCOPES = new Set<SubmissionAttachmentScope>([
   'full_submission',
 ]);
 
-async function compressImageBlobToJpeg(
-  blob: Blob,
-  maxDim = 1152,
-  maxBytes = 260 * 1024
-): Promise<Blob> {
-  if (!blob.type || !blob.type.startsWith('image/')) return blob;
-  if (blob.size <= Math.min(maxBytes, 90 * 1024)) return blob;
-  if (typeof document === 'undefined' || typeof URL === 'undefined') return blob;
-
-  const objectUrl = URL.createObjectURL(blob);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('image_load_failed'));
-      el.src = objectUrl;
-    });
-
-    let width = img.naturalWidth || img.width || 1000;
-    let height = img.naturalHeight || img.height || 1000;
-    if (width > maxDim || height > maxDim) {
-      const ratio = Math.min(maxDim / width, maxDim / height);
-      width = Math.max(1, Math.round(width * ratio));
-      height = Math.max(1, Math.round(height * ratio));
-    }
-
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return blob;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, width, height);
-    ctx.drawImage(img, 0, 0, width, height);
-
-    for (const quality of [0.8, 0.68, 0.55, 0.45]) {
-      const outBlob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', quality)
-      );
-      if (outBlob && (outBlob.size <= maxBytes || quality <= 0.45)) {
-        return outBlob;
-      }
-    }
-    return blob;
-  } catch {
-    return blob;
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
-}
-
 async function compressImageBlobForPendingQueue(
   blob: Blob
 ): Promise<{ base64Data: string; mimeType: 'image/jpeg' } | null> {
@@ -469,7 +541,7 @@ async function compressImageBlobForPendingQueue(
       el.src = objectUrl;
     });
 
-    const maxDim = 1280;
+    const maxDim = 2400;
     let width = img.naturalWidth || img.width || 1000;
     let height = img.naturalHeight || img.height || 1000;
     if (width > maxDim || height > maxDim) {
@@ -487,25 +559,27 @@ async function compressImageBlobForPendingQueue(
     ctx.fillRect(0, 0, width, height);
     ctx.drawImage(img, 0, 0, width, height);
 
-    for (const quality of [0.72, 0.58, 0.45, 0.35]) {
+    for (const quality of [0.92, 0.86, 0.8, 0.72, 0.62, 0.52]) {
       const dataUrl = canvas.toDataURL('image/jpeg', quality);
       const commaIdx = dataUrl.indexOf(',');
       const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-      if (b64.length >= 10 && b64.length <= 630000) {
+      if (b64.length >= 10 && b64.length <= 635000) {
         return { base64Data: b64, mimeType: 'image/jpeg' };
       }
     }
 
-    // Final downscale fallback if image is extraordinarily dense
-    canvas.width = Math.max(1, Math.round(width * 0.7));
-    canvas.height = Math.max(1, Math.round(height * 0.7));
+    // Gentle fallback downscale only if image is extraordinarily dense
+    canvas.width = Math.max(1, Math.round(width * 0.78));
+    canvas.height = Math.max(1, Math.round(height * 0.78));
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    const smallUrl = canvas.toDataURL('image/jpeg', 0.5);
-    const smallB64 = smallUrl.slice(smallUrl.indexOf(',') + 1);
-    if (smallB64.length >= 10 && smallB64.length <= 630000) {
-      return { base64Data: smallB64, mimeType: 'image/jpeg' };
+    for (const quality of [0.75, 0.6]) {
+      const smallUrl = canvas.toDataURL('image/jpeg', quality);
+      const smallB64 = smallUrl.slice(smallUrl.indexOf(',') + 1);
+      if (smallB64.length >= 10 && smallB64.length <= 635000) {
+        return { base64Data: smallB64, mimeType: 'image/jpeg' };
+      }
     }
     return null;
   } catch {
@@ -810,25 +884,13 @@ export async function submitStudentExamFirestore(
   }
   const studentData = matchedStudentDoc.data() as FirestoreStudentDoc;
 
-  // 2. Compress large mobile photos to stay compact for Firestore pendingImages storage.
+  // 2. Keep original captured image resolution (encoded once per page inside pendingImages)
   //    Every student submission goes directly to "needs_teacher_review" (no automatic AI grading).
   const uploadedFiles = formData
     .getAll('images')
     .filter((f): f is File => typeof f !== 'string' && f instanceof Blob)
     .slice(0, 20);
   const uploadedFileBlobs: Array<{ blob: Blob; name: string; scope: SubmissionAttachmentScope; pageOrder: number }> = [];
-  const nonImageBytes = uploadedFiles
-    .filter((f) => !(f.type || '').startsWith('image/'))
-    .reduce((sum, f) => sum + f.size, 0);
-  const imageCountEstimate = Math.max(
-    1,
-    uploadedFiles.filter((f) => (f.type || '').startsWith('image/')).length
-  );
-  const remainingImageBudget = Math.max(700 * 1024, Math.floor(2.2 * 1024 * 1024 - nonImageBytes));
-  const perImageMaxBytes = Math.max(
-    95 * 1024,
-    Math.min(260 * 1024, Math.floor(remainingImageBudget / imageCountEstimate))
-  );
   let fileIndex = 0;
   for (const fileEntry of uploadedFiles) {
     const rawName =
@@ -842,17 +904,9 @@ export async function submitStudentExamFirestore(
     const safeScope: SubmissionAttachmentScope = VALID_ATTACHMENT_SCOPES.has(meta.questionId)
       ? meta.questionId
       : 'full_submission';
-    const uploadBlob =
-      (fileEntry.type || '').startsWith('image/')
-        ? await compressImageBlobToJpeg(fileEntry, 1152, perImageMaxBytes)
-        : fileEntry;
-    const safeName =
-      uploadBlob.type === 'image/jpeg' && !/\.jpe?g$/i.test(rawName)
-        ? rawName.replace(/\.[^.]+$/, '') + '.jpg'
-        : rawName;
     uploadedFileBlobs.push({
-      blob: uploadBlob,
-      name: safeName,
+      blob: fileEntry,
+      name: rawName,
       scope: safeScope,
       pageOrder: Math.max(1, Math.min(30, Number(meta.pageOrder) || fileIndex + 1)),
     });
@@ -966,6 +1020,47 @@ export async function submitStudentExamFirestore(
     }
   }
 
+  // Update deterministic cross-device lookup index for this student + exam
+  const lookupId = makeSubmissionLookupId(className, safeStudentNumericId, examSnap.id);
+  if (lookupId.length <= 128) {
+    try {
+      const lookupRef = doc(db, 'submissionLookups', lookupId);
+      const existingLookup = await getDoc(lookupRef);
+      if (!existingLookup.exists()) {
+        await setDoc(lookupRef, {
+          submissionId,
+          className,
+          studentId: safeStudentNumericId,
+          studentName: clampStr(studentData.fullName, 170),
+          examId: examSnap.id,
+          examTitle: clampStr(examData.title, 380),
+          status: 'needs_teacher_review',
+          officialTotal: null,
+          submittedAt: nowIso,
+          confirmedAt: null,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const prevLookup = existingLookup.data() as FirestoreSubmissionLookupDoc;
+        if (prevLookup.status !== 'confirmed') {
+          await updateDoc(lookupRef, {
+            submissionId,
+            studentName: clampStr(studentData.fullName, 170),
+            examTitle: clampStr(examData.title, 380),
+            status: 'needs_teacher_review',
+            officialTotal: null,
+            submittedAt: nowIso,
+            confirmedAt: null,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    } catch (lookupErr) {
+      console.warn('Could not update submissionLookups on submit:', lookupErr);
+    }
+  }
+
   return { submissionId, accessToken: submissionId };
 }
 
@@ -981,6 +1076,55 @@ export async function getPublicSubmissionFirestore(
   } catch (err) {
     if (err instanceof Error && err.message.includes('Không tìm thấy')) throw err;
     handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
+  }
+}
+
+export async function lookupStudentSubmissionFirestore(params: {
+  className: string;
+  studentId: number;
+  examId: string;
+}): Promise<{
+  found: boolean;
+  status: SubmissionStatus | null;
+  officialTotal: number | null;
+  confirmedAt: string | null;
+  receipt: StudentReceiptRecord | null;
+}> {
+  const cleanClass = normalizeClassCode(params.className);
+  const safeStudentId = Math.max(1, Math.round(Number(params.studentId) || 0));
+  const cleanExamId = String(params.examId || '').trim();
+  if (!cleanClass || safeStudentId < 1 || !cleanExamId) {
+    return { found: false, status: null, officialTotal: null, confirmedAt: null, receipt: null };
+  }
+
+  const lookupId = makeSubmissionLookupId(cleanClass, safeStudentId, cleanExamId);
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(lookupId)) {
+    return { found: false, status: null, officialTotal: null, confirmedAt: null, receipt: null };
+  }
+
+  try {
+    const snap = await getDoc(doc(db, 'submissionLookups', lookupId));
+    if (!snap.exists()) {
+      return { found: false, status: null, officialTotal: null, confirmedAt: null, receipt: null };
+    }
+    const d = snap.data() as FirestoreSubmissionLookupDoc;
+    return {
+      found: true,
+      status: d.status,
+      officialTotal: d.officialTotal ?? null,
+      confirmedAt: d.confirmedAt ?? null,
+      receipt: {
+        submissionId: d.submissionId,
+        accessToken: d.submissionId,
+        className: d.className,
+        studentName: d.studentName,
+        examId: d.examId,
+        examTitle: d.examTitle,
+        submittedAt: d.submittedAt,
+      },
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `submissionLookups/${lookupId}`);
   }
 }
 
@@ -1106,6 +1250,8 @@ export async function getTeacherDashboardFirestore() {
     buildIntegrityReportFirestore(),
     fetchAllAdminSubmissions(),
   ]);
+
+  void syncMissingSubmissionLookups(submissions);
 
   const totalStudents = integrity.classes.reduce((sum, c) => sum + c.studentCount, 0);
   const confirmedCount = submissions.filter((s) => s.status === 'confirmed').length;
@@ -2014,7 +2160,12 @@ export async function confirmSubmissionAdminFirestore(
 
   const histId = `gh_${Date.now()}_${generateRandomHex(4)}`;
   const noteRef = doc(db, 'submissions', submissionId, 'private', 'teacher');
-  const noteSnap = await getDoc(noteRef);
+  const lookupId = makeSubmissionLookupId(current.className, current.studentId, current.examId);
+  const lookupRef = lookupId.length <= 128 ? doc(db, 'submissionLookups', lookupId) : null;
+  const [noteSnap, lookupSnap] = await Promise.all([
+    getDoc(noteRef),
+    lookupRef ? getDoc(lookupRef) : Promise.resolve(null),
+  ]);
 
   const nextOcrResult =
     incomingOcrWarnings !== null
@@ -2055,6 +2206,36 @@ export async function confirmSubmissionAdminFirestore(
         teacherPrivateNote: privateNote,
         updatedAt: serverTimestamp(),
       });
+    }
+
+    if (lookupRef && lookupSnap) {
+      if (lookupSnap.exists()) {
+        batch.update(lookupRef, {
+          submissionId,
+          studentName: clampStr(current.studentName, 170),
+          examTitle: clampStr(current.examTitle, 380),
+          status: 'confirmed',
+          officialTotal: officialScores.total,
+          submittedAt: clampStr(current.submittedAt, 64),
+          confirmedAt: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(lookupRef, {
+          submissionId,
+          className: normalizeClassCode(current.className),
+          studentId: Math.max(1, Math.round(Number(current.studentId) || 1)),
+          studentName: clampStr(current.studentName, 170),
+          examId: current.examId,
+          examTitle: clampStr(current.examTitle, 380),
+          status: 'confirmed',
+          officialTotal: officialScores.total,
+          submittedAt: clampStr(current.submittedAt, 64),
+          confirmedAt: nowIso,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
 
     batch.set(doc(db, 'gradeHistory', histId), {
@@ -2473,12 +2654,24 @@ export async function regradeSubmissionAdminFirestore(
 
 export async function deleteSubmissionAdminFirestore(submissionId: string): Promise<{ ok: boolean }> {
   try {
-    const pendingSnap = await getDocs(
-      query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))
-    );
+    const [subSnap, pendingSnap] = await Promise.all([
+      getDoc(doc(db, 'submissions', submissionId)),
+      getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))),
+    ]);
     const batch = writeBatch(db);
     for (const pDoc of pendingSnap.docs) {
       batch.delete(pDoc.ref);
+    }
+    if (subSnap.exists()) {
+      const subData = subSnap.data() as FirestoreSubmissionDoc;
+      const lookupId = makeSubmissionLookupId(subData.className, subData.studentId, subData.examId);
+      if (lookupId.length <= 128) {
+        const lookupRef = doc(db, 'submissionLookups', lookupId);
+        const lookupSnap = await getDoc(lookupRef);
+        if (lookupSnap.exists() && (lookupSnap.data() as FirestoreSubmissionLookupDoc).submissionId === submissionId) {
+          batch.delete(lookupRef);
+        }
+      }
     }
     batch.delete(doc(db, 'submissions', submissionId, 'private', 'teacher'));
     batch.delete(doc(db, 'submissions', submissionId));

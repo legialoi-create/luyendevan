@@ -344,6 +344,8 @@ export interface StitchedCompositeResult {
   pageCount: number;
   width: number;
   height: number;
+  croppedBlankPercent: number;
+  preservedNativeResolution: boolean;
 }
 
 function getOrderedImageAttachments(images: SubmissionImageMeta[]): SubmissionImageMeta[] {
@@ -396,6 +398,272 @@ async function loadImageElement(src: string, token: string): Promise<{
     if (objectUrl) URL.revokeObjectURL(objectUrl);
     throw err;
   }
+}
+
+interface TextSliceRect {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+}
+
+interface CroppedImageAnalysis {
+  slices: TextSliceRect[];
+  cropW: number;
+  totalCropH: number;
+  originalArea: number;
+  keptArea: number;
+}
+
+/**
+ * Detects ink/handwriting strokes using local adaptive paper luminance + stroke gradients,
+ * crops outer empty margins (left/right/top/bottom) and collapses tall blank vertical bands
+ * inside a page while keeping every written line at 100% native captured pixel resolution.
+ */
+function extractCroppedTextSlices(img: HTMLImageElement): CroppedImageAnalysis {
+  const natW = Math.max(1, img.naturalWidth || img.width || 1);
+  const natH = Math.max(1, img.naturalHeight || img.height || 1);
+  const originalArea = natW * natH;
+  const fallback: CroppedImageAnalysis = {
+    slices: [{ sx: 0, sy: 0, sw: natW, sh: natH }],
+    cropW: natW,
+    totalCropH: natH,
+    originalArea,
+    keptArea: originalArea,
+  };
+
+  if (natW < 180 || natH < 180) return fallback;
+
+  const maxAnalysisDim = 720;
+  const scale = Math.min(1, maxAnalysisDim / Math.max(natW, natH));
+  const aW = Math.max(32, Math.round(natW * scale));
+  const aH = Math.max(32, Math.round(natH * scale));
+
+  const aCanvas = document.createElement('canvas');
+  aCanvas.width = aW;
+  aCanvas.height = aH;
+  const aCtx = aCanvas.getContext('2d', { willReadFrequently: true });
+  if (!aCtx) return fallback;
+
+  aCtx.fillStyle = '#FFFFFF';
+  aCtx.fillRect(0, 0, aW, aH);
+  aCtx.drawImage(img, 0, 0, aW, aH);
+
+  let pixels: Uint8ClampedArray;
+  try {
+    pixels = aCtx.getImageData(0, 0, aW, aH).data;
+  } catch {
+    return fallback;
+  }
+
+  const totalPx = aW * aH;
+  const lum = new Float32Array(totalPx);
+  const sat = new Uint8Array(totalPx);
+
+  for (let i = 0, p = 0; i < totalPx; i++, p += 4) {
+    const r = pixels[p];
+    const g = pixels[p + 1];
+    const b = pixels[p + 2];
+    lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    sat[i] = Math.max(r, g, b) - Math.min(r, g, b);
+  }
+
+  // Compute local paper background luminance in 16x16 blocks, smoothed by 3x3 block max
+  // so shadowed corners of white paper still estimate local paper brightness accurately.
+  const cellSize = 16;
+  const gridW = Math.ceil(aW / cellSize);
+  const gridH = Math.ceil(aH / cellSize);
+  const cellMax = new Float32Array(gridW * gridH);
+
+  for (let gy = 0; gy < gridH; gy++) {
+    const y0 = gy * cellSize;
+    const y1 = Math.min(aH, y0 + cellSize);
+    for (let gx = 0; gx < gridW; gx++) {
+      const x0 = gx * cellSize;
+      const x1 = Math.min(aW, x0 + cellSize);
+      let mx = 0;
+      for (let y = y0; y < y1; y++) {
+        const rowOff = y * aW;
+        for (let x = x0; x < x1; x++) {
+          const v = lum[rowOff + x];
+          if (v > mx) mx = v;
+        }
+      }
+      cellMax[gy * gridW + gx] = mx;
+    }
+  }
+
+  const smoothBg = new Float32Array(gridW * gridH);
+  for (let gy = 0; gy < gridH; gy++) {
+    for (let gx = 0; gx < gridW; gx++) {
+      let mx = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = gy + dy;
+        if (ny < 0 || ny >= gridH) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = gx + dx;
+          if (nx < 0 || nx >= gridW) continue;
+          const v = cellMax[ny * gridW + nx];
+          if (v > mx) mx = v;
+        }
+      }
+      smoothBg[gy * gridW + gx] = mx;
+    }
+  }
+
+  const inkMask = new Uint8Array(totalPx);
+  const strokeMask = new Uint8Array(totalPx);
+
+  for (let y = 2; y < aH - 2; y++) {
+    const gy = y >> 4;
+    const rowOff = y * aW;
+    for (let x = 2; x < aW - 2; x++) {
+      const idx = rowOff + x;
+      const localBg = smoothBg[gy * gridW + (x >> 4)];
+      const contrast = localBg - lum[idx];
+      const dx = Math.abs(lum[idx + 1] - lum[idx - 1]);
+      const dy = Math.abs(lum[idx + aW] - lum[idx - aW]);
+
+      const isInk =
+        contrast >= 28 ||
+        (dx >= 17 && contrast >= 13) ||
+        (sat[idx] >= 26 && contrast >= 15);
+      if (!isInk) continue;
+
+      inkMask[idx] = 1;
+      // Stroke mask rejects straight horizontal ruled lines (dx ~ 0) and straight vertical borders (dy ~ 0)
+      if ((dx >= 12 && dy >= 8) || contrast >= 34 || sat[idx] >= 28) {
+        strokeMask[idx] = 1;
+      }
+    }
+  }
+
+  // Denoise: drop isolated 1-pixel specks
+  const cleanStroke = new Uint8Array(totalPx);
+  for (let y = 2; y < aH - 2; y++) {
+    const rowOff = y * aW;
+    for (let x = 2; x < aW - 2; x++) {
+      const idx = rowOff + x;
+      if (!strokeMask[idx]) continue;
+      let neighbors = 0;
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let ox = -1; ox <= 1; ox++) {
+          if (ox === 0 && oy === 0) continue;
+          if (inkMask[idx + oy * aW + ox]) {
+            neighbors++;
+            break;
+          }
+        }
+        if (neighbors > 0) break;
+      }
+      if (neighbors > 0) cleanStroke[idx] = 1;
+    }
+  }
+
+  // Find horizontal bounding box of actual writing strokes
+  const colCounts = new Int32Array(aW);
+  for (let y = 2; y < aH - 2; y++) {
+    const rowOff = y * aW;
+    for (let x = 2; x < aW - 2; x++) {
+      if (cleanStroke[rowOff + x]) colCounts[x]++;
+    }
+  }
+
+  let minX = aW;
+  let maxX = -1;
+  for (let x = 2; x < aW - 2; x++) {
+    if (colCounts[x] >= 2) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+    }
+  }
+
+  if (maxX <= minX || maxX - minX < 16) return fallback;
+
+  const padX = Math.max(12, Math.round(aW * 0.028));
+  minX = Math.max(0, minX - padX);
+  maxX = Math.min(aW - 1, maxX + padX);
+
+  // Scan rows within [minX, maxX] to detect non-blank text bands
+  const activeRows: number[] = [];
+  for (let y = 2; y < aH - 2; y++) {
+    const rowOff = y * aW;
+    let cnt = 0;
+    for (let x = minX; x <= maxX; x++) {
+      if (cleanStroke[rowOff + x]) cnt++;
+    }
+    if (cnt >= 3) activeRows.push(y);
+  }
+
+  if (activeRows.length < 3) return fallback;
+
+  const bridgeGapA = Math.max(24, Math.round(aH * 0.045));
+  const padYA = Math.max(11, Math.round(aH * 0.024));
+
+  const rawBands: Array<{ y0: number; y1: number }> = [];
+  let bandStart = activeRows[0];
+  let bandEnd = activeRows[0];
+  for (let i = 1; i < activeRows.length; i++) {
+    const ry = activeRows[i];
+    if (ry - bandEnd <= bridgeGapA) {
+      bandEnd = ry;
+    } else {
+      rawBands.push({ y0: bandStart, y1: bandEnd });
+      bandStart = ry;
+      bandEnd = ry;
+    }
+  }
+  rawBands.push({ y0: bandStart, y1: bandEnd });
+
+  const paddedBands: Array<{ y0: number; y1: number }> = [];
+  for (const b of rawBands) {
+    const py0 = Math.max(0, b.y0 - padYA);
+    const py1 = Math.min(aH - 1, b.y1 + padYA);
+    const prev = paddedBands[paddedBands.length - 1];
+    if (prev && py0 - prev.y1 <= 10) {
+      prev.y1 = Math.max(prev.y1, py1);
+    } else {
+      paddedBands.push({ y0: py0, y1: py1 });
+    }
+  }
+
+  const sx = Math.max(0, Math.floor(minX / scale));
+  const sw = Math.min(natW - sx, Math.max(1, Math.ceil((maxX - minX + 1) / scale)));
+  const slices: TextSliceRect[] = paddedBands.map((b) => {
+    const sy = Math.max(0, Math.floor(b.y0 / scale));
+    const sh = Math.min(natH - sy, Math.max(1, Math.ceil((b.y1 - b.y0 + 1) / scale)));
+    return { sx, sy, sw, sh };
+  });
+
+  const totalCropH = slices.reduce((sum, s) => sum + s.sh, 0);
+  const keptArea = sw * totalCropH;
+
+  // Safety guard: never over-crop if ink was extremely faint
+  if (sw < 120 || totalCropH < Math.min(180, natH * 0.12) || keptArea < originalArea * 0.08) {
+    return fallback;
+  }
+
+  // If almost nothing was blank, keep exact full photo
+  if (slices.length === 1 && sw >= natW * 0.94 && totalCropH >= natH * 0.92) {
+    return fallback;
+  }
+
+  return {
+    slices,
+    cropW: sw,
+    totalCropH,
+    originalArea,
+    keptArea,
+  };
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('Không thể chuyển đổi ảnh ghép sang DataURL.'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 interface RenderTextSection {
@@ -489,7 +757,8 @@ function wrapTextLines(
 
 /**
  * Stitches ALL content (Student Info + Full Exam + Official Rubric + Typed Answers + All Handwritten Photos)
- * into a SINGLE vertical PNG image so the teacher only needs 1 click to copy & paste into Google Gemini.
+ * into a SINGLE vertical lossless PNG image at the captured photo's native resolution,
+ * automatically cropping blank non-text margins & empty bands so Gemini reads handwriting accurately.
  */
 export async function stitchSubmissionPackageToComposite(
   detail: SubmissionDetail,
@@ -509,6 +778,7 @@ export async function stitchSubmissionPackageToComposite(
     meta: SubmissionImageMeta;
     label: string;
     img: HTMLImageElement;
+    analysis: CroppedImageAnalysis;
     cleanup: () => void;
   }> = [];
 
@@ -517,25 +787,40 @@ export async function stitchSubmissionPackageToComposite(
       const meta = ordered[i];
       const loaded = await loadImageElement(meta.url, token);
       const scopeName = scopeTitleMap.get(meta.questionId) || meta.questionId;
+      const analysis = extractCroppedTextSlices(loaded.img);
       loadedPages.push({
         meta,
         label: `4.${i + 1} · ẢNH BÀI LÀM (${i + 1}/${ordered.length}) · ${scopeName} (tờ ${meta.pageOrder || 1})`,
         img: loaded.img,
+        analysis,
         cleanup: loaded.cleanup,
       });
     }
 
-    const canvasWidth = 1080;
-    const padX = 28;
-    const textMaxWidth = canvasWidth - padX * 2;
-    const sectionHeaderH = 42;
-    const bodyFont = '18px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-    const headerFont = 'bold 19px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-    const lineHeight = 26;
-    const blockPadY = 16;
-    const gapHeight = 14;
+    const totalOrigArea = loadedPages.reduce((sum, p) => sum + p.analysis.originalArea, 0);
+    const totalKeptArea = loadedPages.reduce((sum, p) => sum + p.analysis.keptArea, 0);
+    const croppedBlankPercent =
+      totalOrigArea > 0
+        ? Math.max(0, Math.min(90, Math.round((1 - totalKeptArea / totalOrigArea) * 100)))
+        : 0;
 
-    // Measure text sections using an offscreen measurement canvas
+    // Match the native cropped width of captured handwriting photos (never downscale below 1:1 up to 2600px)
+    const maxNativeCropW = loadedPages.reduce((m, p) => Math.max(m, p.analysis.cropW), 0);
+    const canvasWidth = Math.max(1200, Math.min(2600, maxNativeCropW || 1200));
+    const textScale = Math.max(1, Math.min(1.55, canvasWidth / 1120));
+
+    const padX = Math.round(28 * textScale);
+    const textMaxWidth = canvasWidth - padX * 2;
+    const sectionHeaderH = Math.round(42 * textScale);
+    const bodyFontSize = Math.round(18 * textScale);
+    const headerFontSize = Math.round(19 * textScale);
+    const bodyFont = `${bodyFontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const headerFont = `bold ${headerFontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const lineHeight = Math.round(26 * textScale);
+    const blockPadY = Math.round(16 * textScale);
+    const gapHeight = Math.round(14 * textScale);
+    const sliceDividerH = Math.max(10, Math.round(12 * textScale));
+
     const measureCanvas = document.createElement('canvas');
     const measureCtx = measureCanvas.getContext('2d');
     if (!measureCtx) {
@@ -557,35 +842,53 @@ export async function stitchSubmissionPackageToComposite(
       textSections.reduce((sum, s) => sum + s.totalHeight, 0) +
       textSections.length * gapHeight;
 
-    // Compute photo heights, gracefully scaling photos if many pages risk exceeding browser max canvas height
-    const maxCanvasHeight = 14500;
+    // Keep photos at exact 1:1 native pixel resolution unless total composite height approaches browser canvas limits
+    const maxCanvasHeight = 24000;
     const pageOverhead =
-      loadedPages.length * sectionHeaderH + Math.max(0, loadedPages.length - 1) * gapHeight;
-    const rawPhotoHeights = loadedPages.map((p) => {
-      const natW = Math.max(1, p.img.naturalWidth || p.img.width || canvasWidth);
-      const natH = Math.max(1, p.img.naturalHeight || p.img.height || canvasWidth);
-      return Math.round((natH / natW) * canvasWidth);
+      loadedPages.reduce(
+        (sum, p) =>
+          sum + sectionHeaderH + Math.max(0, p.analysis.slices.length - 1) * sliceDividerH,
+        0
+      ) +
+      Math.max(0, loadedPages.length - 1) * gapHeight;
+
+    const rawPageHeights = loadedPages.map((p) => {
+      // Cap single page draw width at canvasWidth (2600px max), preserving exact 1:1 width when <= 2600px
+      const baseScale = p.analysis.cropW > canvasWidth ? canvasWidth / p.analysis.cropW : 1;
+      return Math.round(p.analysis.totalCropH * baseScale);
     });
-    const rawSumPhotos = rawPhotoHeights.reduce((a, b) => a + b, 0);
-    const remainingBudgetForPhotos = Math.max(1800, maxCanvasHeight - textBlocksTotalHeight - pageOverhead);
+    const rawSumPhotos = rawPageHeights.reduce((a, b) => a + b, 0);
+    const remainingBudgetForPhotos = Math.max(
+      2400,
+      maxCanvasHeight - textBlocksTotalHeight - pageOverhead
+    );
     const photoScale =
       rawSumPhotos > remainingBudgetForPhotos
-        ? Math.max(0.45, remainingBudgetForPhotos / Math.max(1, rawSumPhotos))
+        ? Math.max(0.65, remainingBudgetForPhotos / Math.max(1, rawSumPhotos))
         : 1;
 
-    const drawnPhotos = loadedPages.map((p, idx) => {
-      const drawW = Math.max(520, Math.round(canvasWidth * photoScale));
-      const drawH = Math.max(120, Math.round(rawPhotoHeights[idx] * photoScale));
-      return { ...p, drawW, drawH };
+    const drawnPages = loadedPages.map((p) => {
+      const nativeFitScale = p.analysis.cropW > canvasWidth ? canvasWidth / p.analysis.cropW : 1;
+      const finalScale = nativeFitScale * photoScale;
+      const slices = p.analysis.slices.map((s) => ({
+        ...s,
+        drawW: Math.max(200, Math.round(s.sw * finalScale)),
+        drawH: Math.max(24, Math.round(s.sh * finalScale)),
+      }));
+      const totalDrawH =
+        slices.reduce((sum, s) => sum + s.drawH, 0) +
+        Math.max(0, slices.length - 1) * sliceDividerH;
+      return { ...p, slices, totalDrawH };
     });
 
     const photosTotalHeight =
-      drawnPhotos.length > 0
-        ? drawnPhotos.reduce((sum, p) => sum + sectionHeaderH + p.drawH, 0) +
-          Math.max(0, drawnPhotos.length - 1) * gapHeight
+      drawnPages.length > 0
+        ? drawnPages.reduce((sum, p) => sum + sectionHeaderH + p.totalDrawH, 0) +
+          Math.max(0, drawnPages.length - 1) * gapHeight
         : 0;
 
-    const canvasHeight = textBlocksTotalHeight + photosTotalHeight + (drawnPhotos.length === 0 ? 0 : 8);
+    const canvasHeight =
+      textBlocksTotalHeight + photosTotalHeight + (drawnPages.length === 0 ? 0 : 8);
 
     const canvas = document.createElement('canvas');
     canvas.width = canvasWidth;
@@ -594,6 +897,9 @@ export async function stitchSubmissionPackageToComposite(
     if (!ctx) {
       throw new Error('Trình duyệt không khởi tạo được bộ ghép ảnh Canvas.');
     }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
     // Light slate canvas gutter
     ctx.fillStyle = '#E2E8F0';
@@ -605,7 +911,6 @@ export async function stitchSubmissionPackageToComposite(
     for (let i = 0; i < textSections.length; i++) {
       const sec = textSections[i];
 
-      // Section header strip
       ctx.fillStyle = i === 0 ? '#1E3A8A' : '#1E293B';
       ctx.fillRect(0, y, canvasWidth, sectionHeaderH);
       ctx.fillStyle = '#FFFFFF';
@@ -614,7 +919,6 @@ export async function stitchSubmissionPackageToComposite(
       ctx.fillText(sec.title, padX, y + sectionHeaderH / 2);
       y += sectionHeaderH;
 
-      // Crisp white reading surface
       const bodyHeight = Math.max(lineHeight, sec.lines.length * lineHeight) + blockPadY * 2;
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, y, canvasWidth, bodyHeight);
@@ -632,9 +936,9 @@ export async function stitchSubmissionPackageToComposite(
       y += bodyHeight + gapHeight;
     }
 
-    // Draw all student handwriting pages sequentially below
-    for (let i = 0; i < drawnPhotos.length; i++) {
-      const page = drawnPhotos[i];
+    // Draw all cropped native-resolution student handwriting slices sequentially below
+    for (let i = 0; i < drawnPages.length; i++) {
+      const page = drawnPages[i];
 
       ctx.fillStyle = '#0F172A';
       ctx.fillRect(0, y, canvasWidth, sectionHeaderH);
@@ -645,12 +949,32 @@ export async function stitchSubmissionPackageToComposite(
       y += sectionHeaderH;
 
       ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, y, canvasWidth, page.drawH);
-      const offsetX = Math.round((canvasWidth - page.drawW) / 2);
-      ctx.drawImage(page.img, offsetX, y, page.drawW, page.drawH);
-      y += page.drawH;
+      ctx.fillRect(0, y, canvasWidth, page.totalDrawH);
 
-      if (i < drawnPhotos.length - 1) {
+      for (let sIdx = 0; sIdx < page.slices.length; sIdx++) {
+        const sl = page.slices[sIdx];
+        const offsetX = Math.round((canvasWidth - sl.drawW) / 2);
+        ctx.drawImage(page.img, sl.sx, sl.sy, sl.sw, sl.sh, offsetX, y, sl.drawW, sl.drawH);
+        y += sl.drawH;
+
+        if (sIdx < page.slices.length - 1) {
+          // Draw a thin clean dashed divider showing blank empty paper was trimmed here
+          ctx.fillStyle = '#F8FAFC';
+          ctx.fillRect(0, y, canvasWidth, sliceDividerH);
+          ctx.save();
+          ctx.strokeStyle = '#94A3B8';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([8, 8]);
+          ctx.beginPath();
+          ctx.moveTo(padX, y + sliceDividerH / 2);
+          ctx.lineTo(canvasWidth - padX, y + sliceDividerH / 2);
+          ctx.stroke();
+          ctx.restore();
+          y += sliceDividerH;
+        }
+      }
+
+      if (i < drawnPages.length - 1) {
         y += gapHeight;
       }
     }
@@ -662,23 +986,34 @@ export async function stitchSubmissionPackageToComposite(
       throw new Error('Không thể xuất ảnh ghép trọn bộ PNG.');
     }
 
-    // Use compact JPEG for Chrome extension IPC/storage (8-12x smaller than lossless PNG, crisp dark-on-white text)
-    let extensionDataUrl = canvas.toDataURL('image/jpeg', 0.88);
-    if (extensionDataUrl.length > 3_200_000) {
-      extensionDataUrl = canvas.toDataURL('image/jpeg', 0.78);
+    // Deliver lossless PNG directly to Chrome extension when <= 6.5MB;
+    // otherwise use ultra-high-quality JPEG (0.94 -> 0.88) so handwriting stays razor sharp.
+    let extensionDataUrl = '';
+    let extensionFileExt: 'jpg' | 'png' = 'png';
+    if (blob.size <= 6_500_000) {
+      extensionDataUrl = await blobToDataUrl(blob);
+      extensionFileExt = 'png';
+    } else {
+      extensionDataUrl = canvas.toDataURL('image/jpeg', 0.94);
+      if (extensionDataUrl.length > 8_500_000) {
+        extensionDataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      }
+      extensionFileExt = 'jpg';
     }
-    const extensionFileExt: 'jpg' | 'png' = extensionDataUrl.startsWith('data:image/jpeg')
-      ? 'jpg'
-      : 'png';
+
+    const preservedNativeResolution =
+      photoScale >= 0.99 && loadedPages.every((p) => p.analysis.cropW <= canvasWidth);
 
     return {
       blob,
       dataUrl: extensionDataUrl,
       extensionDataUrl,
       extensionFileExt,
-      pageCount: drawnPhotos.length,
+      pageCount: drawnPages.length,
       width: canvasWidth,
       height: canvasHeight,
+      croppedBlankPercent,
+      preservedNativeResolution,
     };
   } finally {
     for (const p of loadedPages) {

@@ -70,16 +70,6 @@ service cloud.firestore {
         && isOptNumber(s.total, 0, 10);
     }
 
-    function isNullScoreSummary(s) {
-      return s is map
-        && s.keys().hasAll(['reading', 'paragraph', 'essay', 'total'])
-        && s.keys().hasOnly(['reading', 'paragraph', 'essay', 'total'])
-        && s.reading == null
-        && s.paragraph == null
-        && s.essay == null
-        && s.total == null;
-    }
-
     // -------------------------------------------------------------------------
     // Entity Validation Blueprints (Pillar 2: Anti-Update-Gap)
     // -------------------------------------------------------------------------
@@ -245,6 +235,30 @@ service cloud.firestore {
         && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 300
         && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 750000
         && data.createdAt == request.time;
+    }
+
+    function isValidSubmissionLookup(data) {
+      return data.keys().hasAll([
+          'submissionId', 'className', 'studentId', 'studentName',
+          'examId', 'examTitle', 'status', 'submittedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'submissionId', 'className', 'studentId', 'studentName',
+          'examId', 'examTitle', 'status', 'officialTotal', 'submittedAt',
+          'confirmedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.submissionId) && data.submissionId.size() >= 20 && data.submissionId.size() <= 64
+        && isValidClassCode(data.className)
+        && data.studentId is int && data.studentId >= 1 && data.studentId <= 999999999999
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 180
+        && isValidId(data.examId) && data.examId.size() <= 64
+        && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 400
+        && data.status is string && data.status in ['awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'error']
+        && (!('officialTotal' in data) || isOptNumber(data.officialTotal, 0, 10))
+        && data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 64
+        && (!('confirmedAt' in data) || isOptString(data.confirmedAt, 64))
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
     }
 
     function isValidGradeHistory(data) {
@@ -416,6 +430,46 @@ service cloud.firestore {
         allow create: if true;
         allow update: if false;
       }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /submissionLookups/{lookupId}
+    // -------------------------------------------------------------------------
+    match /submissionLookups/{lookupId} {
+      allow get: if isValidId(lookupId);
+      allow list: if isAdmin();
+      allow create: if isValidId(lookupId)
+        && isValidSubmissionLookup(incoming())
+        && lookupId == (incoming().className + '__' + string(incoming().studentId) + '__' + incoming().examId)
+        && incoming().createdAt == request.time
+        && (
+          isAdmin() || (
+            incoming().status == 'needs_teacher_review'
+            && (!('officialTotal' in incoming()) || incoming().officialTotal == null)
+            && (!('confirmedAt' in incoming()) || incoming().confirmedAt == null)
+            && exists(/databases/$(database)/documents/submissions/$(incoming().submissionId))
+          )
+        );
+      allow update: if isValidId(lookupId)
+        && isValidSubmissionLookup(incoming())
+        && incoming().className == existing().className
+        && incoming().studentId == existing().studentId
+        && incoming().examId == existing().examId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'submissionId', 'studentName', 'examTitle', 'status',
+          'officialTotal', 'submittedAt', 'confirmedAt', 'updatedAt'
+        ])
+        && (
+          isAdmin() || (
+            existing().status != 'confirmed'
+            && incoming().status == 'needs_teacher_review'
+            && (!('officialTotal' in incoming()) || incoming().officialTotal == null)
+            && (!('confirmedAt' in incoming()) || incoming().confirmedAt == null)
+            && exists(/databases/$(database)/documents/submissions/$(incoming().submissionId))
+          )
+        );
+      allow delete: if isAdmin() && isValidId(lookupId);
     }
 
     // -------------------------------------------------------------------------

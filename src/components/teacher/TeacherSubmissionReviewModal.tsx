@@ -380,12 +380,16 @@ export function TeacherSubmissionReviewModal({
       setStitchedComposite(result);
       try {
         await copyImageBlobToClipboard(result.blob);
+        const cropNote =
+          result.croppedBlankPercent > 0
+            ? `, đã tự cắt ${result.croppedBlankPercent}% vùng trống không có chữ`
+            : '';
         setBridgeFeedback({
           tone: 'success',
           text:
             result.pageCount > 0
-              ? `Đã ghép Đề + Đáp án + Bài gõ + ${result.pageCount} trang ảnh thành 1 ảnh trọn bộ và chép sẵn vào khay nhớ tạm.`
-              : 'Đã ghép Đề + Đáp án + Bài gõ thành 1 ảnh trọn bộ và chép sẵn vào khay nhớ tạm.',
+              ? `Đã ghép Đề + Đáp án + Bài gõ + ${result.pageCount} trang ảnh ở độ phân giải gốc (${result.width}×${result.height}px${cropNote}) và chép sẵn vào khay nhớ tạm.`
+              : `Đã ghép Đề + Đáp án + Bài gõ (${result.width}×${result.height}px) và chép sẵn vào khay nhớ tạm.`,
         });
       } catch {
         const safeStudent = detail.studentName.replace(/\s+/g, '_');
@@ -426,11 +430,16 @@ export function TeacherSubmissionReviewModal({
         // Non-fatal: Chrome extension delivers imageDataUrl directly
       }
 
+      const cropNote =
+        result.croppedBlankPercent > 0
+          ? `, tự cắt ${result.croppedBlankPercent}% vùng trống`
+          : '';
+
       if (!isExtReady) {
         setBridgeFeedback({
           tone: 'warning',
           needsExtensionHelp: true,
-          text: `Đã ghép & chép sẵn ảnh trọn bộ vào khay nhớ tạm. Để nút "AI chấm" tự mở Gemini và lấy kết quả về tự động, cô/thầy cài Tiện ích 1 chạm (Chrome) hoặc mở Gemini dán Ctrl+V + gõ ${skillCommand}.`,
+          text: `Đã ghép ảnh độ phân giải gốc (${result.width}×${result.height}px${cropNote}) & chép sẵn vào khay nhớ tạm. Để nút "AI chấm" tự mở Gemini và lấy kết quả về tự động, cô/thầy cài Tiện ích 1 chạm (Chrome) hoặc mở Gemini dán Ctrl+V + gõ ${skillCommand}.`,
         });
         return;
       }
@@ -470,7 +479,7 @@ export function TeacherSubmissionReviewModal({
 
       setBridgeFeedback({
         tone: 'info',
-        text: `Đang mở Google Gemini, dán ảnh trọn bộ và gọi ${skillCommand}... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
+        text: `Đang mở Google Gemini, dán ảnh trọn bộ độ phân giải gốc (${result.width}×${result.height}px${cropNote}) và gọi ${skillCommand}... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
       });
     } catch (err) {
       if (jobStartTimeoutRef.current !== null) {
@@ -639,11 +648,17 @@ export function TeacherSubmissionReviewModal({
                     <span>Hỗ trợ chấm qua Google Gemini ({skillCommand})</span>
                   </div>
                   <span className="text-[11px] text-slate-500">
-                    {imageAttachmentCount > 0
-                      ? `Đề + Đáp án + ${imageAttachmentCount} ảnh bài làm`
-                      : detail.status === 'confirmed'
-                        ? 'Bài đã chốt (ảnh đã dọn sau kỳ thi)'
-                        : 'Đề + Đáp án + Bài gõ sẵn'}
+                    {stitchedComposite
+                      ? `${stitchedComposite.width}×${stitchedComposite.height}px · nguyên nét${
+                          stitchedComposite.croppedBlankPercent > 0
+                            ? ` · đã cắt ${stitchedComposite.croppedBlankPercent}% vùng trống`
+                            : ''
+                        }`
+                      : imageAttachmentCount > 0
+                        ? `Đề + Đáp án + ${imageAttachmentCount} ảnh (nguyên nét, tự cắt vùng trống)`
+                        : detail.status === 'confirmed'
+                          ? 'Bài đã chốt (ảnh đã dọn sau kỳ thi)'
+                          : 'Đề + Đáp án + Bài gõ sẵn'}
                   </span>
                 </div>
 

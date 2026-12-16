@@ -594,6 +594,33 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
       {/* TAB 2: Submitted Images & Typed Answers */}
       {activeTab === 'submission' && (
         <section className="space-y-4">
+          {submission.images.some((i) => i.questionId === 'full_submission') && (
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+              <h3 className="text-base font-bold text-slate-900">Ảnh bài viết tay trọn bài</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                {submission.images
+                  .filter((i) => i.questionId === 'full_submission')
+                  .map((img) => (
+                    <div key={img.id} className="space-y-1">
+                      <p className="text-xs font-medium text-slate-500">Trang {img.pageOrder}</p>
+                      <ProtectedImage
+                        src={img.url}
+                        token={receipt.accessToken}
+                        alt={`Bài viết tay – Trang ${img.pageOrder}`}
+                        onClick={() =>
+                          setZoomImgUrl({
+                            src: img.url,
+                            alt: `Bài viết tay – Trang ${img.pageOrder}`,
+                          })
+                        }
+                        className="w-full h-56 object-cover rounded-xl border border-slate-200 cursor-pointer hover:opacity-95"
+                      />
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
           {QUESTION_DEFINITIONS.map((def) => {
             const qImgs = submission.images.filter((i) => i.questionId === def.id);
             const qTyped = submission.typedAnswers[def.id] || '';

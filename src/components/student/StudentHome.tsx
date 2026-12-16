@@ -17,6 +17,8 @@ import { apiJson } from '../../lib/api.ts';
 import {
   clearStudentDraft,
   formatVnDateTime,
+  listSubmissionReceipts,
+  saveSubmissionReceipt,
   type StudentDraft,
   type StudentReceiptRecord,
 } from '../../lib/draftDb.ts';
@@ -87,6 +89,7 @@ export function StudentHome({
 
   const [selectedExamId, setSelectedExamId] = useState('');
   const [starting, setStarting] = useState(false);
+  const [checkingGraded, setCheckingGraded] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [bannerFailed, setBannerFailed] = useState(false);
 
@@ -221,7 +224,8 @@ export function StudentHome({
     [examsInGrade, selectedExamId]
   );
 
-  const canStart = Boolean(selectedClass && selectedStudent && selectedExamId && !starting);
+  const canStart = Boolean(selectedClass && selectedStudent && selectedExamId && !starting && !checkingGraded);
+  const canCheckGraded = Boolean(selectedClass && selectedStudent && selectedExamId && !starting && !checkingGraded);
 
   async function triggerStartExam() {
     setFormError(null);
@@ -249,6 +253,79 @@ export function StudentHome({
       setFormError(err instanceof Error ? err.message : 'Không thể tải đề ôn luyện.');
     } finally {
       setStarting(false);
+    }
+  }
+
+  async function handleViewGradedSubmission() {
+    setFormError(null);
+    if (!selectedClass) {
+      setFormError('Em hãy chọn khối và lớp ở Bước 1 & Bước 2.');
+      return;
+    }
+    if (!selectedStudent) {
+      setFormError('Em hãy chọn đúng họ và tên trong danh sách lớp ở Bước 3 để xem bài đã chấm.');
+      setPickerOpen(true);
+      return;
+    }
+    if (!selectedExamId) {
+      setFormError(`Hiện chưa có đề ôn luyện nào cho Khối ${selectedGrade}.`);
+      return;
+    }
+
+    setCheckingGraded(true);
+    try {
+      const qs = new URLSearchParams({
+        className: selectedClass,
+        studentId: String(selectedStudent.id),
+        examId: selectedExamId,
+      });
+      const lookup = await apiJson<{
+        found: boolean;
+        status: string | null;
+        officialTotal: number | null;
+        confirmedAt: string | null;
+        receipt: StudentReceiptRecord | null;
+      }>(`/api/public/submissions/lookup?${qs.toString()}`);
+
+      let targetReceipt: StudentReceiptRecord | null = lookup.receipt;
+
+      // Fallback: check local IndexedDB receipts on this device (matches same class, student name & exam)
+      if (!targetReceipt) {
+        const localReceipts = receipts.length > 0 ? receipts : await listSubmissionReceipts();
+        const targetNormName = normalizeVietnamese(selectedStudent.fullName);
+        targetReceipt =
+          localReceipts.find(
+            (r) =>
+              r.className === selectedClass &&
+              r.examId === selectedExamId &&
+              normalizeVietnamese(r.studentName) === targetNormName
+          ) || null;
+      }
+
+      if (!targetReceipt) {
+        const examLabel = selectedExamMeta
+          ? `Đề ${String(selectedExamMeta.examNumber).padStart(2, '0')}`
+          : 'đề đã chọn';
+        setFormError(
+          `Chưa tìm thấy bài nộp của ${selectedStudent.fullName} (lớp ${selectedClass}) cho ${examLabel}. Nếu em mới nộp trên máy khác trước khi giáo viên mở chấm, vui lòng đợi giáo viên chấm xong hoặc mở lại bằng thiết bị đã nộp nhé!`
+        );
+        return;
+      }
+
+      // Sync receipt locally so it stays quickly accessible in "Bài đã nộp trên máy này"
+      try {
+        await saveSubmissionReceipt(targetReceipt);
+      } catch {
+        // Ignore IndexedDB errors
+      }
+
+      onOpenReceipt(targetReceipt);
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : 'Không thể tra cứu bài đã chấm lúc này.'
+      );
+    } finally {
+      setCheckingGraded(false);
     }
   }
 
@@ -552,33 +629,54 @@ export function StudentHome({
                   </div>
                 )}
 
-                {/* Enter Exam Action Row */}
-                <div className="pt-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <p className="text-sm italic text-slate-600 truncate">
+                {/* Enter Exam & View Graded Submission Action Row */}
+                <div className="pt-1 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3">
+                  <p className="text-sm italic text-slate-600 truncate min-w-0">
                     {selectedStudent && selectedExamMeta
                       ? `${selectedStudent.fullName} · Lớp ${selectedClass} · Đề ${String(
                           selectedExamMeta.examNumber
                         ).padStart(2, '0')}`
-                      : 'Chọn đủ lớp, tên và đề rồi bấm Vào làm bài.'}
+                      : 'Chọn đủ lớp, tên và đề để làm bài hoặc xem bài đã chấm.'}
                   </p>
 
-                  <button
-                    type="submit"
-                    disabled={!canStart}
-                    className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-7 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-base font-bold disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
-                  >
-                    {starting ? (
-                      <>
-                        <Loader2 className="w-5 h-5 animate-spin" />
-                        <span>Đang mở đề...</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>Vào làm bài</span>
-                        <ArrowRight className="w-5 h-5" />
-                      </>
-                    )}
-                  </button>
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleViewGradedSubmission()}
+                      disabled={!canCheckGraded}
+                      className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-emerald-600 bg-emerald-50 hover:bg-emerald-100 active:scale-[0.99] text-emerald-900 text-sm sm:text-[15px] font-bold disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {checkingGraded ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Đang tìm bài...</span>
+                        </>
+                      ) : (
+                        <>
+                          <FileCheck2 className="w-4 h-4 shrink-0" />
+                          <span>Xem bài GV đã chấm</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="submit"
+                      disabled={!canStart}
+                      className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-blue-800 hover:bg-blue-900 active:scale-[0.99] text-white text-base font-bold disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                    >
+                      {starting ? (
+                        <>
+                          <Loader2 className="w-5 h-5 animate-spin" />
+                          <span>Đang mở đề...</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>Vào làm bài</span>
+                          <ArrowRight className="w-5 h-5" />
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               </form>
             )}

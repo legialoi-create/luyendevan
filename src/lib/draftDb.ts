@@ -188,9 +188,9 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
         return;
       }
 
-      const maxDim = 1800;
+      const maxDim = 2600;
       const needsResize = origW > maxDim || origH > maxDim;
-      const needsCompress = file.size > 450 * 1024;
+      const needsCompress = file.size > 1200 * 1024;
       if (!needsResize && !needsCompress) {
         URL.revokeObjectURL(url);
         resolve({ blob: file, mimeType: mime, width: origW, height: origH });
@@ -227,7 +227,7 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
               resolve({ blob: file, mimeType: mime, width: origW, height: origH });
               return;
             }
-            if (compressedBlob.size <= 450 * 1024 || idx >= qList.length - 1) {
+            if (compressedBlob.size <= 1200 * 1024 || idx >= qList.length - 1) {
               resolve({
                 blob: compressedBlob,
                 mimeType: 'image/jpeg',
@@ -242,7 +242,7 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
           q
         );
       };
-      tryQuality([0.82, 0.72, 0.62], 0);
+      tryQuality([0.92, 0.86, 0.80], 0);
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
