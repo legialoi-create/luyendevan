@@ -208,7 +208,7 @@ export function TeacherSubmissionReviewModal({
         try {
           const parsed = parseGeminiManualResultJson(raw);
           const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
-          const hasAiAlert = /ai|nghi vấn|vi phạm/i.test(`${warningsText} ${parsed.summary.mistakes}`);
+          const hasAiAlert = /ai|nghi vấn|vi phạm|văn mẫu|chép/i.test(`${warningsText} ${parsed.summary.mistakes}`);
           setEditableQuestions(parsed.questions);
           setSummaryStrengths(parsed.summary.strengths);
           setSummaryMistakes(
@@ -562,7 +562,7 @@ export function TeacherSubmissionReviewModal({
     try {
       const parsed = parseGeminiManualResultJson(geminiPasteText);
       const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
-      const hasAiAlert = /ai|nghi vấn|vi phạm/i.test(`${warningsText} ${parsed.summary.mistakes}`);
+      const hasAiAlert = /ai|nghi vấn|vi phạm|văn mẫu|chép/i.test(`${warningsText} ${parsed.summary.mistakes}`);
       setEditableQuestions(parsed.questions);
       setSummaryStrengths(parsed.summary.strengths);
       setSummaryMistakes(
