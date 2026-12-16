@@ -122,20 +122,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       if (job.sourceTabId) {
+        const resultMsg = {
+          type: 'DELIVER_GEMINI_RESULT',
+          jobId: job.jobId,
+          submissionId: job.submissionId,
+          rawText: message.rawText,
+        };
+        let delivered = false;
         try {
           await chrome.tabs.sendMessage(
             job.sourceTabId,
-            {
-              type: 'DELIVER_GEMINI_RESULT',
-              jobId: job.jobId,
-              submissionId: job.submissionId,
-              rawText: message.rawText,
-            },
+            resultMsg,
             typeof job.sourceFrameId === 'number' ? { frameId: job.sourceFrameId } : undefined
           );
-          await chrome.tabs.update(job.sourceTabId, { active: true });
+          delivered = true;
         } catch (err) {
-          console.warn('Could not deliver result to source tab:', err);
+          console.warn('Primary frame delivery failed, retrying all frames:', err);
+        }
+
+        if (!delivered) {
+          try {
+            await chrome.tabs.sendMessage(job.sourceTabId, resultMsg);
+            delivered = true;
+          } catch (fallbackErr) {
+            console.warn('Could not deliver result to source tab:', fallbackErr);
+          }
+        }
+
+        if (delivered) {
+          try {
+            await chrome.tabs.update(job.sourceTabId, { active: true });
+          } catch {
+            // Ignore tab focus error
+          }
         }
       }
 

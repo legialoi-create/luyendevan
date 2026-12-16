@@ -168,7 +168,10 @@
         return true;
       }
     }
-    if (document.querySelector('[aria-busy="true"][role="progressbar"], .loading-spinner, mat-spinner')) {
+    const spinners = Array.from(
+      document.querySelectorAll('[aria-busy="true"][role="progressbar"], .loading-spinner, mat-spinner')
+    );
+    if (spinners.some((el) => isElementVisible(el))) {
       return true;
     }
     return false;
@@ -246,6 +249,7 @@
     const cleaned = snippet
       .replace(/[\u201C\u201D]/g, '"')
       .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
+      .replace(/^\s*\/\/.*$/gm, '')
       .trim();
 
     const attempts = [
@@ -510,16 +514,20 @@
       .toLowerCase();
     if (!cleanNeedle) return;
 
-    const options = Array.from(
-      document.querySelectorAll('[role="option"], mat-option, .mention-menu-item, [role="menuitem"]')
-    ).filter(isElementVisible);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const options = Array.from(
+        document.querySelectorAll('[role="option"], mat-option, .mention-menu-item, [role="menuitem"]')
+      ).filter(isElementVisible);
 
-    const match = options.find((opt) =>
-      (opt.textContent || '').toLowerCase().includes(cleanNeedle)
-    );
-    if (match) {
-      match.click();
-      await sleep(350);
+      const match = options.find((opt) =>
+        (opt.textContent || '').toLowerCase().includes(cleanNeedle)
+      );
+      if (match) {
+        match.click();
+        await sleep(350);
+        return;
+      }
+      await sleep(200);
     }
   }
 
@@ -641,11 +649,11 @@
       let stableTextTicks = 0;
       let noJsonWarningShown = false;
 
-      for (let tick = 0; tick < 240 && !cancelled; tick++) {
+      for (let tick = 0; tick < 360 && !cancelled; tick++) {
         await sleep(900);
 
         const responses = getModelResponseElements();
-        if (responses.length <= initialResponseCount && responses.length === 0) {
+        if (responses.length === 0 || responses.length <= initialResponseCount) {
           continue;
         }
 
@@ -660,7 +668,7 @@
           stableTextTicks = 0;
         }
 
-        if (!streaming && latestText.length > 30 && stableTextTicks >= 1) {
+        if (latestText.length > 30 && ((!streaming && stableTextTicks >= 1) || stableTextTicks >= 5)) {
           const found = findValidGradeFromResponseOrPage(latestEl);
           if (found) {
             settledTicks += 1;
