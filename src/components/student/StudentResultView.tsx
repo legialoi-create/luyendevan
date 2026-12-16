@@ -16,6 +16,7 @@ import type { SubmissionDetail } from '../../types.ts';
 import { QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
 import { formatVnDateTime, formatVnScore, type StudentReceiptRecord } from '../../lib/draftDb.ts';
+import { extractIntegrityAlert, isIntegrityWarningText } from '../../lib/geminiManualBridge.ts';
 import { ProtectedImage } from '../common/ProtectedImage.tsx';
 
 interface StudentResultViewProps {
@@ -165,6 +166,37 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
   const activeGrading = submission.teacherAdjustedResult || submission.aiResult;
   const isConfirmed = submission.status === 'confirmed';
 
+  const integrityAlert = extractIntegrityAlert({
+    ocrWarnings: [
+      ...(submission.ocrResult?.warnings || []),
+      ...(activeGrading?.ocr?.warnings || []),
+    ],
+    mistakes: activeGrading?.summary?.mistakes,
+    questionImprovements: activeGrading?.questions?.map((q) => q.improvements),
+  });
+
+  const dynamicMaxScores = (() => {
+    const qs = activeGrading?.questions || [];
+    if (qs.length === 0) {
+      return { reading: 4.0, paragraph: 2.0, essay: 4.0, total: 10.0 };
+    }
+    const maxReading =
+      Math.round(
+        qs
+          .filter((q) => q.questionId.startsWith('reading_'))
+          .reduce((sum, q) => sum + (Number(q.maxScore) || 0), 0) * 100
+      ) / 100;
+    const maxParagraph =
+      Math.round(
+        (qs.find((q) => q.questionId === 'writing_paragraph')?.maxScore ?? 0) * 100
+      ) / 100;
+    const maxEssay =
+      Math.round((qs.find((q) => q.questionId === 'writing_essay')?.maxScore ?? 0) * 100) / 100;
+    const maxTotal =
+      Math.round((maxReading + maxParagraph + maxEssay) * 100) / 100 || 10.0;
+    return { reading: maxReading, paragraph: maxParagraph, essay: maxEssay, total: maxTotal };
+  })();
+
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-6">
       {/* Official Result Sheet Header (Section K) */}
@@ -197,13 +229,34 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
           </div>
 
           {activeGrading && (
-            <div className="bg-blue-50 border border-blue-200 rounded-2xl px-5 py-3 text-center shrink-0">
-              <p className="text-xs font-medium text-blue-800">
+            <div
+              className={`rounded-2xl px-5 py-3 text-center shrink-0 border ${
+                integrityAlert.hasAlert
+                  ? 'bg-red-50 border-red-300'
+                  : 'bg-blue-50 border-blue-200'
+              }`}
+            >
+              <p
+                className={`text-xs font-medium ${
+                  integrityAlert.hasAlert ? 'text-red-800' : 'text-blue-800'
+                }`}
+              >
                 {isConfirmed ? 'Điểm chính thức' : 'Điểm AI tạm tính'}
               </p>
-              <p className="text-3xl font-bold font-mono tabular-nums text-blue-900 mt-0.5">
+              <p
+                className={`text-3xl font-bold font-mono tabular-nums mt-0.5 ${
+                  integrityAlert.hasAlert ? 'text-red-700' : 'text-blue-900'
+                }`}
+              >
                 {formatVnScore(activeGrading.scores.total)}
-                <span className="text-base font-normal text-blue-700"> / 10,0</span>
+                <span
+                  className={`text-base font-normal ${
+                    integrityAlert.hasAlert ? 'text-red-600' : 'text-blue-700'
+                  }`}
+                >
+                  {' '}
+                  / {formatVnScore(dynamicMaxScores.total)}
+                </span>
               </p>
             </div>
           )}
@@ -263,6 +316,28 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
           </div>
         )}
 
+        {/* Prominent RED AI / Integrity Warning Banner for Student */}
+        {integrityAlert.hasAlert && (
+          <div className="p-4 sm:p-5 rounded-xl bg-red-50 border-2 border-red-400 flex items-start gap-3 text-sm text-red-950 shadow-sm">
+            <AlertTriangle className="w-6 h-6 text-red-600 shrink-0 mt-0.5" />
+            <div className="space-y-1.5">
+              <p className="font-bold text-red-800 tracking-wide">
+                {integrityAlert.title}
+              </p>
+              <div className="space-y-1 text-xs sm:text-sm text-red-900 leading-relaxed">
+                {integrityAlert.reasons.map((reason, idx) => (
+                  <p key={idx} className="whitespace-pre-wrap font-medium">
+                    • {reason}
+                  </p>
+                ))}
+              </div>
+              <p className="text-xs text-red-800 pt-0.5">
+                Em cần tự làm bài trung thực bằng chính năng lực của mình (không dùng công cụ AI, không chép văn mẫu trên mạng và viết tay phần Viết theo đúng yêu cầu).
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Section K Score Table */}
         {activeGrading && (
           <div className="overflow-x-auto">
@@ -281,7 +356,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                     {formatVnScore(activeGrading.scores.reading)}
                   </td>
                   <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-500">
-                    4,0
+                    {formatVnScore(dynamicMaxScores.reading)}
                   </td>
                 </tr>
                 <tr>
@@ -290,7 +365,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                     {formatVnScore(activeGrading.scores.paragraph)}
                   </td>
                   <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-500">
-                    2,0
+                    {formatVnScore(dynamicMaxScores.paragraph)}
                   </td>
                 </tr>
                 <tr>
@@ -299,7 +374,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                     {formatVnScore(activeGrading.scores.essay)}
                   </td>
                   <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-500">
-                    4,0
+                    {formatVnScore(dynamicMaxScores.essay)}
                   </td>
                 </tr>
                 <tr className="bg-blue-50/60 font-bold">
@@ -308,7 +383,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                     {formatVnScore(activeGrading.scores.total)}
                   </td>
                   <td className="py-3.5 px-4 text-right font-mono tabular-nums text-blue-800">
-                    10,0
+                    {formatVnScore(dynamicMaxScores.total)}
                   </td>
                 </tr>
               </tbody>
@@ -375,9 +450,31 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                 {activeGrading.summary.strengths || 'Em đã hoàn thành bài luyện tập nghiêm túc.'}
               </p>
             </div>
-            <div className="space-y-1.5">
-              <h3 className="text-sm font-bold text-amber-800">Lỗi cần sửa</h3>
-              <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap">
+            <div
+              className={`space-y-1.5 ${
+                isIntegrityWarningText(activeGrading.summary.mistakes)
+                  ? 'bg-red-50 border border-red-300 rounded-xl p-4'
+                  : ''
+              }`}
+            >
+              <h3
+                className={`text-sm font-bold ${
+                  isIntegrityWarningText(activeGrading.summary.mistakes)
+                    ? 'text-red-800'
+                    : 'text-amber-800'
+                }`}
+              >
+                {isIntegrityWarningText(activeGrading.summary.mistakes)
+                  ? 'Cảnh báo vi phạm / Lỗi cần sửa'
+                  : 'Lỗi cần sửa'}
+              </h3>
+              <p
+                className={`text-sm leading-relaxed whitespace-pre-wrap ${
+                  isIntegrityWarningText(activeGrading.summary.mistakes)
+                    ? 'text-red-950 font-medium'
+                    : 'text-slate-700'
+                }`}
+              >
                 {activeGrading.summary.mistakes || 'Chưa ghi nhận lỗi nghiêm trọng.'}
               </p>
             </div>
@@ -419,9 +516,29 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                       {q.strengths}
                     </p>
                   </div>
-                  <div className="bg-amber-50/60 border border-amber-100 rounded-xl p-3.5 space-y-1">
-                    <p className="font-semibold text-amber-900">Phần cần cải thiện</p>
-                    <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">
+                  <div
+                    className={`rounded-xl p-3.5 space-y-1 border ${
+                      isIntegrityWarningText(q.improvements)
+                        ? 'bg-red-50 border-red-300'
+                        : 'bg-amber-50/60 border-amber-100'
+                    }`}
+                  >
+                    <p
+                      className={`font-semibold ${
+                        isIntegrityWarningText(q.improvements) ? 'text-red-800' : 'text-amber-900'
+                      }`}
+                    >
+                      {isIntegrityWarningText(q.improvements)
+                        ? 'Cảnh báo / Phần cần cải thiện'
+                        : 'Phần cần cải thiện'}
+                    </p>
+                    <p
+                      className={`leading-relaxed whitespace-pre-wrap ${
+                        isIntegrityWarningText(q.improvements)
+                          ? 'text-red-950 font-medium'
+                          : 'text-slate-700'
+                      }`}
+                    >
                       {q.improvements}
                     </p>
                   </div>
@@ -520,16 +637,29 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
       {/* TAB 3: AI OCR Transcription */}
       {activeTab === 'ocr' && (
         <section className="space-y-4">
-          {submission.ocrResult?.warnings && submission.ocrResult.warnings.length > 0 && (
-            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-950 space-y-1">
-              <p className="font-semibold">Lưu ý từ bước nhận diện chữ viết tay (OCR):</p>
-              {submission.ocrResult.warnings.map((w, i) => (
-                <p key={i} className="text-xs">
-                  - {w}
+          {submission.ocrResult?.warnings && submission.ocrResult.warnings.length > 0 && (() => {
+            const hasRedOcrAlert = submission.ocrResult.warnings.some((w) => isIntegrityWarningText(w));
+            return (
+              <div
+                className={`p-4 rounded-xl text-sm space-y-1 border ${
+                  hasRedOcrAlert
+                    ? 'bg-red-50 border-red-300 text-red-950'
+                    : 'bg-amber-50 border-amber-200 text-amber-950'
+                }`}
+              >
+                <p className={`font-semibold ${hasRedOcrAlert ? 'text-red-800' : ''}`}>
+                  {hasRedOcrAlert
+                    ? 'Cảnh báo kiểm tra bài làm / sử dụng AI:'
+                    : 'Lưu ý từ bước nhận diện chữ viết tay (OCR):'}
                 </p>
-              ))}
-            </div>
-          )}
+                {submission.ocrResult.warnings.map((w, i) => (
+                  <p key={i} className={`text-xs ${hasRedOcrAlert ? 'font-medium text-red-900' : ''}`}>
+                    - {w}
+                  </p>
+                ))}
+              </div>
+            );
+          })()}
 
           {QUESTION_DEFINITIONS.map((def) => {
             const qOcr = submission.ocrResult?.byQuestion?.[def.id];

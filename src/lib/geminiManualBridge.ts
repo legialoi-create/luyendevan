@@ -30,26 +30,31 @@ NGUYÊN TẮC CỐT LÕI (KHÔNG ÁP DỤNG CỨNG 1 THANG ĐIỂM):
 3. **Thang điểm & \`maxScore\` linh hoạt CHO RIÊNG BÀI ĐANG CHẤM:**
    - Đọc trực tiếp phân bổ điểm từng phần và điểm tối đa từng câu ghi trong Mục 1 (Đề bài) và Mục 2 (Hướng dẫn chấm). Tuyệt đối KHÔNG áp đặt cứng thang điểm của đề khác.
    - Câu nào đề không có (ví dụ không có Viết đoạn), ghi \`maxScore: 0\`. Nếu cả đề lẫn hướng dẫn chấm đều không ghi điểm từng câu thì chia tỷ lệ hợp lý theo tổng điểm của đề (thường 10.0).
-4. **Kiểm tra dấu hiệu AI trong ảnh bài làm (ĐỐI VỚI ẢNH CHỮ ĐÁNH MÁY / CHỤP MÀN HÌNH):**
+4. **Bắt buộc VIẾT TAY đối với Câu 1 & Câu 2 phần Viết (\`writing_paragraph\`, \`writing_essay\`):**
+   - Cả **Câu 1 phần Viết (Viết đoạn văn — \`writing_paragraph\`)** và **Câu 2 phần Viết (Viết bài văn — \`writing_essay\`)** **BẮT BUỘC học sinh phải viết tay trên giấy** (nộp bằng ảnh chữ viết tay ở Mục 4).
+   - Nếu câu nào trong 2 câu này được học sinh **gõ trực tiếp ở Mục 3** HOẶC **nộp bằng ảnh chữ đánh máy / văn bản vi tính / ảnh chụp màn hình** (không phải chữ viết tay trên giấy): **BỎ KHÔNG CHẤM NỘI DUNG VÀ CHO 0 ĐIỂM** câu đó (\`score: 0\`, giữ nguyên \`maxScore\` của đề; cập nhật \`scores.paragraph\` / \`scores.essay\` = \`0\` và tính lại \`rawTotal\`, \`total\`).
+   - Ghi vào \`ocr.warnings\`, đặt \`ocr.needsTeacherImageCheck: true\` (nếu là ảnh đánh máy), và mở đầu \`improvements\` của câu đó + \`summary.mistakes\` bằng: \`[CẢNH BÁO VI PHẠM: Câu phần Viết bắt buộc viết tay — bài nộp đánh máy nên bỏ không chấm, ghi 0 điểm]\`.
+   - (Phần Đọc hiểu \`reading_1..4\` vẫn chấm bình thường nếu gõ trực tiếp hoặc viết tay, chỉ áp dụng quy tắc kiểm tra AI bên dưới nếu nộp ảnh đánh máy.)
+5. **Kiểm tra dấu hiệu AI trong ảnh bài làm (ĐỐI VỚI ẢNH CHỮ ĐÁNH MÁY / CHỤP MÀN HÌNH):**
    - Nếu ảnh là chữ viết tay thật trên giấy: chấm bình thường (chỉ cảnh báo nếu chép lộ câu thông báo máy móc của AI).
    - Nếu ảnh là chữ đánh máy / chụp màn hình:
      * **Dấu hiệu AI RÕ RỆT** (lộ giao diện chatbot AI, khung chat/nút copy, markdown thô \`**...**\`, \`###\`, câu mở đầu kiểu AI, bài văn đánh máy rập khuôn AI hoàn toàn): **KHÔNG CHẤM — CHO 0 ĐIỂM TOÀN BÀI** (\`score: 0\` mọi câu, \`scores.* = 0\`), ghi vào \`ocr.warnings\`, \`ocr.needsTeacherImageCheck: true\`, và mở đầu \`summary.mistakes\` + \`improvements\` bằng: \`[CẢNH BÁO VI PHẠM: Phát hiện dấu hiệu AI rõ rệt trong ảnh chữ đánh máy — KHÔNG CHẤM, ghi 0 điểm]\`.
-     * **Chỉ ở mức NGHI VẤN**: chấm bình thường nhưng bắt buộc ghi cảnh báo vào \`ocr.warnings\`, \`ocr.needsTeacherImageCheck: true\`, và mở đầu \`summary.mistakes\` bằng: \`[NGHI VẤN SỬ DỤNG AI — Giáo viên cần kiểm tra lại ảnh]\`.
-5. **Đọc chữ viết tay trung thực:** Chỗ mờ, gạch xóa, mất nét ghi rõ \`[KHÔNG ĐỌC RÕ]\`, tuyệt đối KHÔNG suy diễn.
-6. **Kiểm tra chép văn mẫu trên mạng SAU KHI CHẤM (cả bài gõ lẫn ảnh viết tay):**
+     * **Chỉ ở mức NGHI VẤN**: chấm phần Đọc hiểu bình thường nhưng bắt buộc ghi cảnh báo vào \`ocr.warnings\`, \`ocr.needsTeacherImageCheck: true\`, và mở đầu \`summary.mistakes\` bằng: \`[NGHI VẤN SỬ DỤNG AI — Giáo viên cần kiểm tra lại ảnh]\` (riêng câu 1, 2 phần Viết nếu là ảnh đánh máy vẫn luôn bị 0 điểm theo Mục 4).
+6. **Đọc chữ viết tay trung thực:** Chỗ mờ, gạch xóa, mất nét ghi rõ \`[KHÔNG ĐỌC RÕ]\`, tuyệt đối KHÔNG suy diễn.
+7. **Kiểm tra chép văn mẫu trên mạng SAU KHI CHẤM (cả bài gõ lẫn ảnh viết tay):**
    - Đối chiếu bài làm (nhất là Viết đoạn, Viết bài và câu mở) với văn mẫu/bài giải phổ biến trên mạng:
      * **Nếu giống/chép văn mẫu trên mạng QUÁ 80% (> 80%):** **CẢNH BÁO VÀ CHO 0 ĐIỂM** phần/câu vi phạm (\`score: 0\`; nếu toàn bài chép > 80% thì cho \`0\` điểm toàn bài; cập nhật lại \`scores\`). Ghi vào \`ocr.warnings\`, \`ocr.needsTeacherImageCheck: true\`, và mở đầu \`summary.mistakes\` + \`improvements\` bằng: \`[CẢNH BÁO VI PHẠM: Chép văn mẫu trên mạng quá 80% — ghi 0 điểm]\` kèm trích đoạn/tỷ lệ ước lượng.
      * **Nếu trùng lặp dưới 80%:** chấm theo năng lực thực (trừ điểm sáng tạo nếu rập khuôn) và cảnh báo \`[CẢNH BÁO: Có dấu hiệu giống văn mẫu trên mạng (< 80%)]\` vào \`ocr.warnings\` + \`improvements\`.
-7. **Thẩm định lại 05 lần / 01 câu & Hiệu chỉnh nhận xét (THỰC HIỆN NỘI BỘ TRONG TƯ DUY):**
-   - Trước khi chốt điểm, tự rà soát đủ **05 lượt cho mỗi câu** trong suy nghĩ: (1) khớp đề & biểu điểm riêng; (2) khớp dẫn chứng thật, không suy diễn \`[KHÔNG ĐỌC RÕ]\`; (3) rà lại AI & chép văn mẫu > 80% (nếu vi phạm phải hạ \`0\` điểm); (4) rà lại \`criteria\`, \`score <= maxScore\` và phép cộng \`scores\`; (5) biên tập lại \`strengths\`, \`improvements\`, \`suggestion\`, \`summary\` cho chuẩn xác, sư phạm rồi mới kết luận.
+8. **Thẩm định lại 05 lần / 01 câu & Hiệu chỉnh nhận xét (THỰC HIỆN NỘI BỘ TRONG TƯ DUY):**
+   - Trước khi chốt điểm, tự rà soát đủ **05 lượt cho mỗi câu** trong suy nghĩ: (1) khớp đề & biểu điểm riêng; (2) khớp dẫn chứng thật, không suy diễn \`[KHÔNG ĐỌC RÕ]\`; (3) rà lại quy định bắt buộc viết tay câu 1-2 phần Viết, dấu hiệu AI & chép văn mẫu > 80% (nếu vi phạm phải hạ \`0\` điểm); (4) rà lại \`criteria\`, \`score <= maxScore\` và phép cộng \`scores\`; (5) biên tập lại \`strengths\`, \`improvements\`, \`suggestion\`, \`summary\` cho chuẩn xác, sư phạm rồi mới kết luận.
    - **QUAN TRỌNG:** KHÔNG in toàn bộ 5 lượt nháp ra câu trả lời để tránh quá dài hoặc bị cắt ngang trước khối JSON.
 
 ĐỊNH DẠNG ĐẦU RA BẮT BUỘC (TRẢ LỜI TRỰC TIẾP TRONG CHAT, KHÔNG MỞ CANVAS):
-- **Phần đầu (viết thật ngắn gọn, tối đa 8–12 dòng):** Nêu (1) đề đã có trên mạng hay chưa, (2) thang điểm của bài này, (3) cảnh báo AI / chép văn mẫu > 80% / chữ mờ (nếu có), (4) xác nhận đã thẩm định đủ 05 lần/câu + bảng điểm tóm tắt từng câu.
+- **Phần đầu (viết thật ngắn gọn, tối đa 8–12 dòng):** Nêu (1) đề đã có trên mạng hay chưa, (2) thang điểm của bài này, (3) cảnh báo vi phạm đánh máy phần Viết / AI / chép văn mẫu > 80% / chữ mờ (nếu có), (4) xác nhận đã thẩm định đủ 05 lần/câu + bảng điểm tóm tắt từng câu.
 - **Phần cuối (BẮT BUỘC PHẢI ĐẦY ĐỦ VÀ KHÔNG BỊ CẮT NGANG):** Kết thúc bằng **DUY NHẤT 1 khối \`\`\`json ... \`\`\` hoàn chỉnh** tuân thủ nghiêm ngặt cú pháp JSON:
   - Số thập phân dùng dấu chấm (\`1.5\`, không dùng \`1,5\`).
   - Bên trong chuỗi JSON (\`"..."\`), khi trích dẫn câu văn/thơ của học sinh hãy dùng dấu nháy đơn \`'...'\` hoặc thoát \`\\"\`, **TUYỆT ĐỐI KHÔNG dùng dấu ngoặc kép \`"\` trần chưa thoát**, không xuống dòng thô trong chuỗi, không chèn chú thích \`[1]\` hay dấu phẩy thừa cuối dòng.
-  - Xuất đủ 6 mã câu trong \`questions\` với đúng \`maxScore\` thực tế của đề (nếu bị 0 điểm do AI hoặc chép văn mẫu > 80%, giữ nguyên \`maxScore\` của đề và đặt \`score: 0\` ở câu vi phạm). \`scores.reading\` = tổng \`reading_*\`; \`scores.paragraph\` = \`writing_paragraph\`; \`scores.essay\` = \`writing_essay\`; \`scores.rawTotal\` = tổng thực; \`scores.total\` = làm tròn 0.25 gần nhất.
+  - Xuất đủ 6 mã câu trong \`questions\` với đúng \`maxScore\` thực tế của đề (nếu bị 0 điểm do đánh máy phần Viết, phát hiện AI hoặc chép văn mẫu > 80%, giữ nguyên \`maxScore\` của đề và đặt \`score: 0\` ở câu vi phạm). \`scores.reading\` = tổng \`reading_*\`; \`scores.paragraph\` = \`writing_paragraph\`; \`scores.essay\` = \`writing_essay\`; \`scores.rawTotal\` = tổng thực; \`scores.total\` = làm tròn 0.25 gần nhất.
 
 
 \`\`\`json
@@ -304,7 +309,7 @@ export function buildGeminiManualSubmissionPrompt(detail: SubmissionDetail): str
   parts.push(
     '',
     '=== 6. YÊU CẦU KIỂM TRA & ĐẦU RA JSON BẮT BUỘC ===',
-    '1) Trước khi chấm: Dò xem đề đã có trên mạng chưa. 2) Lấy đúng maxScore từng câu theo đề/biểu điểm bài này. 3) Ảnh đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> 0 điểm toàn bài; nghi vấn -> chấm kèm cảnh báo. 4) Sau khi chấm: Dò chép văn mẫu trên mạng — nếu > 80% thì cảnh báo nổi bật và cho 0 điểm phần/bài vi phạm. 5) Tự thẩm định ngầm 05 lần / 01 câu, hiệu chỉnh nhận xét rồi mới kết luận (viết phần đầu thật ngắn gọn 8-12 dòng, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối ```json ... ``` chuẩn cú pháp (dùng dấu nháy đơn \'...\' nếu trích dẫn trong chuỗi JSON, số thập phân dùng dấu chấm) gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total), questions (mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu ghi đúng maxScore, score, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
+    '1) Trước khi chấm: Dò xem đề đã có trên mạng chưa. 2) Lấy đúng maxScore từng câu theo đề/biểu điểm bài này. 3) Câu 1 & 2 phần Viết (writing_paragraph, writing_essay) BẮT BUỘC phải viết tay trên giấy — nếu đánh máy (gõ trực tiếp ở Mục 4 hoặc ảnh chữ đánh máy/chụp màn hình) thì BỎ KHÔNG CHẤM và cho 0 điểm câu đó. 4) Ảnh đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> 0 điểm toàn bài; nghi vấn -> chấm kèm cảnh báo. 5) Sau khi chấm: Dò chép văn mẫu trên mạng — nếu > 80% thì cảnh báo nổi bật và cho 0 điểm phần/bài vi phạm. 6) Tự thẩm định ngầm 05 lần / 01 câu, hiệu chỉnh nhận xét rồi mới kết luận (viết phần đầu thật ngắn gọn 8-12 dòng, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối ```json ... ``` chuẩn cú pháp (dùng dấu nháy đơn \'...\' nếu trích dẫn trong chuỗi JSON, số thập phân dùng dấu chấm) gồm: ocr (status, warnings, needsTeacherImageCheck), scores (reading, paragraph, essay, rawTotal, total), questions (mã: reading_1, reading_2, reading_3, reading_4, writing_paragraph, writing_essay; mỗi câu ghi đúng maxScore, score, criteria, strengths, improvements, suggestion) và summary (strengths, mistakes, studySuggestions, encouragement).'
   );
 
   return parts.join('\n');
@@ -407,7 +412,7 @@ function buildTextSectionsForComposite(detail: SubmissionDetail): RenderTextSect
   return [
     {
       title: `HỒ SƠ BÀI LÀM · ${detail.studentName.toUpperCase()} · LỚP ${detail.className}`,
-      body: `Đề: ${detail.examTitle}\nYêu cầu Gemini: (1) Trước khi chấm: Dò xem đề đã có sẵn trên mạng chưa. (2) Đọc Mục 1-4; tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề và Biểu điểm riêng của bài này. (3) Ảnh chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> KHÔNG chấm, cho 0 điểm; nghi vấn -> chấm kèm cảnh báo. (4) Sau khi chấm: Dò chép văn mẫu trên mạng (> 80% -> cảnh báo & cho 0 điểm); không suy diễn chỗ [KHÔNG ĐỌC RÕ]. (5) Thẩm định ngầm 05 lần / 01 câu, chỉnh nhận xét rồi mới kết luận (viết phần đầu thật ngắn gọn, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối \`\`\`json ... \`\`\` hoàn chỉnh, hợp lệ (dùng \'...\' khi trích dẫn trong chuỗi JSON).`,
+      body: `Đề: ${detail.examTitle}\nYêu cầu Gemini: (1) Trước khi chấm: Dò xem đề đã có sẵn trên mạng chưa. (2) Đọc Mục 1-4; tự lấy thang điểm & maxScore từng câu theo ĐÚNG Đề và Biểu điểm riêng của bài này. (3) Câu 1 & 2 phần Viết (Viết đoạn, Viết bài) BẮT BUỘC viết tay trên giấy — nếu đánh máy (gõ trực tiếp ở Mục 3 hoặc ảnh đánh máy) thì BỎ KHÔNG CHẤM, cho 0 điểm câu đó. (4) Ảnh chữ đánh máy/chụp màn hình có dấu hiệu AI rõ rệt -> KHÔNG chấm, cho 0 điểm; nghi vấn -> chấm kèm cảnh báo. (5) Sau khi chấm: Dò chép văn mẫu trên mạng (> 80% -> cảnh báo & cho 0 điểm); không suy diễn chỗ [KHÔNG ĐỌC RÕ]. (6) Thẩm định ngầm 05 lần / 01 câu, chỉnh nhận xét rồi mới kết luận (viết phần đầu thật ngắn gọn, không mở Canvas). Kết thúc bằng DUY NHẤT 1 khối \`\`\`json ... \`\`\` hoàn chỉnh, hợp lệ (dùng \'...\' khi trích dẫn trong chuỗi JSON).`,
     },
     {
       title: '1. ĐỀ BÀI CHÍNH THỨC',
@@ -842,6 +847,67 @@ export interface ParsedGeminiManualGrade {
     total: number;
   };
   ocrWarnings: string[];
+}
+
+const AI_ALERT_PATTERN =
+  /(nghi vấn\s*(?:sử dụng|dùng)?\s*ai|dấu hiệu\s*ai|sử dụng\s*ai|dùng\s*ai|chatbot\s*ai|mô hình ngôn ngữ|phát hiện[^.\n]{0,30}\bai\b)/i;
+const VIOLATION_ALERT_PATTERN =
+  /(cảnh báo vi phạm|chép văn mẫu|bắt buộc viết tay|bài nộp đánh máy|không chấm[^\n]{0,25}0 điểm|ghi 0 điểm)/i;
+
+export function isIntegrityWarningText(text: string | null | undefined): boolean {
+  const s = (text || '').trim();
+  if (!s) return false;
+  return AI_ALERT_PATTERN.test(s) || VIOLATION_ALERT_PATTERN.test(s);
+}
+
+export interface IntegrityAlertSummary {
+  hasAlert: boolean;
+  hasAiAlert: boolean;
+  isHardViolation: boolean;
+  title: string;
+  shortLabel: string;
+  reasons: string[];
+}
+
+export function extractIntegrityAlert(input: {
+  ocrWarnings?: Array<string | null | undefined> | null;
+  mistakes?: string | null;
+  questionImprovements?: Array<string | null | undefined>;
+}): IntegrityAlertSummary {
+  const candidates: string[] = [];
+  for (const w of input.ocrWarnings || []) {
+    const clean = (w || '').trim();
+    if (clean && isIntegrityWarningText(clean)) candidates.push(clean);
+  }
+  const mistakes = (input.mistakes || '').trim();
+  if (mistakes && isIntegrityWarningText(mistakes)) {
+    candidates.push(mistakes);
+  }
+  for (const imp of input.questionImprovements || []) {
+    const clean = (imp || '').trim();
+    if (clean && isIntegrityWarningText(clean)) candidates.push(clean);
+  }
+
+  const reasons = Array.from(new Set(candidates));
+  const combined = reasons.join('\n');
+  const hasAiAlert = AI_ALERT_PATTERN.test(combined);
+  const isHardViolation = VIOLATION_ALERT_PATTERN.test(combined);
+  const hasAlert = reasons.length > 0;
+
+  let title = '';
+  let shortLabel = '';
+  if (hasAiAlert && isHardViolation) {
+    title = 'CẢNH BÁO ĐỎ: PHÁT HIỆN SỬ DỤNG AI / VI PHẠM QUY ĐỊNH LÀM BÀI';
+    shortLabel = 'Cảnh báo AI / Vi phạm';
+  } else if (hasAiAlert) {
+    title = 'CẢNH BÁO: NGHI VẤN SỬ DỤNG AI TRONG BÀI LÀM';
+    shortLabel = 'Nghi vấn sử dụng AI';
+  } else if (hasAlert) {
+    title = 'CẢNH BÁO VI PHẠM QUY ĐỊNH LÀM BÀI';
+    shortLabel = 'Cảnh báo vi phạm';
+  }
+
+  return { hasAlert, hasAiAlert, isHardViolation, title, shortLabel, reasons };
 }
 
 export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManualGrade {

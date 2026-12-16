@@ -108,6 +108,8 @@ interface DashboardData {
     next_ai_retry_at?: string | null;
     pending_image_count?: number;
     error_message?: string | null;
+    has_ai_alert?: boolean;
+    integrity_alert_label?: string | null;
   }>;
 }
 
@@ -127,6 +129,8 @@ interface SubmissionRow {
   last_ai_retry_at?: string | null;
   pending_image_count?: number;
   error_message?: string | null;
+  has_ai_alert?: boolean;
+  integrity_alert_label?: string | null;
 }
 
 interface TeacherPortalProps {
@@ -1071,7 +1075,10 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     </tr>
                   ) : (
                     dashboard.recentSubmissions.map((s) => (
-                      <tr key={s.id} className="hover:bg-slate-50/70">
+                      <tr
+                        key={s.id}
+                        className={s.has_ai_alert ? 'bg-red-50/50 hover:bg-red-50/80' : 'hover:bg-slate-50/70'}
+                      >
                         <td className="py-2.5 px-4 font-medium text-slate-900">{s.student_name}</td>
                         <td className="py-2.5 px-4 text-slate-700">{s.class_name}</td>
                         <td className="py-2.5 px-4 text-slate-700">{s.exam_title}</td>
@@ -1087,6 +1094,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                           <span className={s.ai_retry_pending && s.status !== 'confirmed' ? 'text-amber-800' : ''}>
                             {statusVietnamese(s.status, s.ai_retry_pending, s.ai_retry_count)}
                           </span>
+                          {s.has_ai_alert && (
+                            <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                              {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 px-4 text-right">
                           <button
@@ -1299,9 +1311,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                           className={
                             isProcessing
                               ? 'bg-blue-50/60'
-                              : isCongested
-                                ? 'bg-amber-50/30 hover:bg-amber-50/60'
-                                : 'hover:bg-slate-50/70'
+                              : s.has_ai_alert
+                                ? 'bg-red-50/50 hover:bg-red-50/80'
+                                : isCongested
+                                  ? 'bg-amber-50/30 hover:bg-amber-50/60'
+                                  : 'hover:bg-slate-50/70'
                           }
                         >
                           <td className="py-3 px-4 text-center font-mono tabular-nums text-slate-500">
@@ -1320,6 +1334,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                             <p className={isCongested ? 'text-amber-900' : ''}>
                               {statusVietnamese(s.status, s.ai_retry_pending, s.ai_retry_count)}
                             </p>
+                            {s.has_ai_alert && (
+                              <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                                {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                              </span>
+                            )}
                             {isCongested && (
                               <p className="text-[11px] font-normal text-amber-800 mt-0.5">
                                 {getRetryScheduleText(s, nowTick, isProcessing)}

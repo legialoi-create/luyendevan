@@ -37,6 +37,7 @@ import type {
 } from '../types.ts';
 import { QUESTION_DEFINITIONS } from '../types.ts';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
+import { extractIntegrityAlert } from './geminiManualBridge.ts';
 
 const SCHOOL_NAME = 'Trường THCS Nam Cửa Việt';
 const SCHOOL_YEAR = '2026–2027';
@@ -1188,23 +1189,36 @@ export async function getTeacherDashboardFirestore() {
       pending_image_count: Number(s.pendingImageCount) || 0,
       error_message: s.errorMessage ?? null,
     })),
-    recentSubmissions: submissions.slice(0, 20).map((s) => ({
-      id: s.id,
-      student_name: s.studentName,
-      class_name: s.className,
-      exam_id: s.examId,
-      exam_title: s.examTitle,
-      status: s.status,
-      ai_score_total: s.aiScores?.total ?? null,
-      official_score_total: s.officialScores?.total ?? null,
-      submitted_at: s.submittedAt,
-      confirmed_at: s.confirmedAt ?? null,
-      ai_retry_pending: Boolean(s.aiRetryPending),
-      ai_retry_count: Number(s.aiRetryCount) || 0,
-      next_ai_retry_at: s.nextAiRetryAt ?? null,
-      pending_image_count: Number(s.pendingImageCount) || 0,
-      error_message: s.errorMessage ?? null,
-    })),
+    recentSubmissions: submissions.slice(0, 20).map((s) => {
+      const activeRes = s.teacherAdjustedResult || s.aiResult;
+      const alertInfo = extractIntegrityAlert({
+        ocrWarnings: [
+          ...(s.ocrResult?.warnings || []),
+          ...(activeRes?.ocr?.warnings || []),
+        ],
+        mistakes: activeRes?.summary?.mistakes,
+        questionImprovements: activeRes?.questions?.map((q) => q.improvements),
+      });
+      return {
+        id: s.id,
+        student_name: s.studentName,
+        class_name: s.className,
+        exam_id: s.examId,
+        exam_title: s.examTitle,
+        status: s.status,
+        ai_score_total: s.aiScores?.total ?? null,
+        official_score_total: s.officialScores?.total ?? null,
+        submitted_at: s.submittedAt,
+        confirmed_at: s.confirmedAt ?? null,
+        ai_retry_pending: Boolean(s.aiRetryPending),
+        ai_retry_count: Number(s.aiRetryCount) || 0,
+        next_ai_retry_at: s.nextAiRetryAt ?? null,
+        pending_image_count: Number(s.pendingImageCount) || 0,
+        error_message: s.errorMessage ?? null,
+        has_ai_alert: alertInfo.hasAlert,
+        integrity_alert_label: alertInfo.hasAlert ? alertInfo.shortLabel : null,
+      };
+    }),
   };
 }
 
@@ -1786,23 +1800,36 @@ export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
   });
 
   return {
-    submissions: filtered.map((s) => ({
-      id: s.id,
-      student_name: s.studentName,
-      class_name: s.className,
-      exam_id: s.examId,
-      exam_title: s.examTitle,
-      status: s.status,
-      ai_score_total: s.aiScores?.total ?? null,
-      official_score_total: s.officialScores?.total ?? null,
-      submitted_at: s.submittedAt,
-      ai_retry_pending: Boolean(s.aiRetryPending),
-      ai_retry_count: Number(s.aiRetryCount) || 0,
-      next_ai_retry_at: s.nextAiRetryAt ?? null,
-      last_ai_retry_at: s.lastAiRetryAt ?? null,
-      pending_image_count: Number(s.pendingImageCount) || 0,
-      error_message: s.errorMessage ?? null,
-    })),
+    submissions: filtered.map((s) => {
+      const activeRes = s.teacherAdjustedResult || s.aiResult;
+      const alertInfo = extractIntegrityAlert({
+        ocrWarnings: [
+          ...(s.ocrResult?.warnings || []),
+          ...(activeRes?.ocr?.warnings || []),
+        ],
+        mistakes: activeRes?.summary?.mistakes,
+        questionImprovements: activeRes?.questions?.map((q) => q.improvements),
+      });
+      return {
+        id: s.id,
+        student_name: s.studentName,
+        class_name: s.className,
+        exam_id: s.examId,
+        exam_title: s.examTitle,
+        status: s.status,
+        ai_score_total: s.aiScores?.total ?? null,
+        official_score_total: s.officialScores?.total ?? null,
+        submitted_at: s.submittedAt,
+        ai_retry_pending: Boolean(s.aiRetryPending),
+        ai_retry_count: Number(s.aiRetryCount) || 0,
+        next_ai_retry_at: s.nextAiRetryAt ?? null,
+        last_ai_retry_at: s.lastAiRetryAt ?? null,
+        pending_image_count: Number(s.pendingImageCount) || 0,
+        error_message: s.errorMessage ?? null,
+        has_ai_alert: alertInfo.hasAlert,
+        integrity_alert_label: alertInfo.hasAlert ? alertInfo.shortLabel : null,
+      };
+    }),
   };
 }
 
@@ -1925,6 +1952,7 @@ export async function confirmSubmissionAdminFirestore(
     teacherAdjustedResult?: GradingResult | null;
     teacherPrivateNote?: string;
     adjustmentReason?: string | null;
+    ocrWarnings?: string[];
   }
 ): Promise<{ ok: boolean }> {
   const subRef = doc(db, 'submissions', submissionId);
@@ -1933,6 +1961,9 @@ export async function confirmSubmissionAdminFirestore(
   const current = subSnap.data() as FirestoreSubmissionDoc;
 
   const prevOfficial = current.officialScores?.total ?? null;
+  const incomingOcrWarnings = Array.isArray(body.ocrWarnings)
+    ? body.ocrWarnings.map((w) => clampStr(String(w || ''), 400)).filter(Boolean).slice(0, 10)
+    : null;
 
   let officialScores = sanitizeScoreSummary(body.officialScores || current.aiScores);
   let teacherAdjustedResult: GradingResult | null =
@@ -1971,6 +2002,10 @@ export async function confirmSubmissionAdminFirestore(
 
     officialScores = { reading, paragraph, essay, total };
     const baseResult = current.teacherAdjustedResult || current.aiResult;
+    const resolvedWarnings =
+      incomingOcrWarnings !== null
+        ? incomingOcrWarnings
+        : baseResult?.ocr?.warnings || current.ocrResult?.warnings || [];
     teacherAdjustedResult = {
       student: baseResult?.student || {
         class: current.className,
@@ -1980,10 +2015,12 @@ export async function confirmSubmissionAdminFirestore(
         examId: current.examId,
         examTitle: current.examTitle,
       },
-      ocr: baseResult?.ocr || {
-        status: current.ocrResult?.status || 'ok',
-        warnings: current.ocrResult?.warnings || [],
-        needsTeacherImageCheck: Boolean(current.ocrResult?.needsTeacherImageCheck),
+      ocr: {
+        status: resolvedWarnings.length > 0 ? 'warning' : baseResult?.ocr?.status || current.ocrResult?.status || 'ok',
+        warnings: resolvedWarnings,
+        needsTeacherImageCheck:
+          resolvedWarnings.length > 0 ||
+          Boolean(baseResult?.ocr?.needsTeacherImageCheck ?? current.ocrResult?.needsTeacherImageCheck),
       },
       scores: { reading, paragraph, essay, rawTotal, total },
       questions: body.questions,
@@ -2006,11 +2043,26 @@ export async function confirmSubmissionAdminFirestore(
   const noteRef = doc(db, 'submissions', submissionId, 'private', 'teacher');
   const noteSnap = await getDoc(noteRef);
 
+  const nextOcrResult =
+    incomingOcrWarnings !== null
+      ? {
+          status:
+            incomingOcrWarnings.length > 0
+              ? ('warning' as const)
+              : current.ocrResult?.status || ('ok' as const),
+          warnings: incomingOcrWarnings,
+          needsTeacherImageCheck:
+            incomingOcrWarnings.length > 0 || Boolean(current.ocrResult?.needsTeacherImageCheck),
+          byQuestion: current.ocrResult?.byQuestion || ({} as OcrResult['byQuestion']),
+        }
+      : current.ocrResult;
+
   try {
     const batch = writeBatch(db);
     batch.update(subRef, {
       status: 'confirmed',
       teacherAdjustedResult,
+      ...(incomingOcrWarnings !== null ? { ocrResult: nextOcrResult } : {}),
       officialScores,
       confirmedBy: actor,
       confirmedAt: nowIso,

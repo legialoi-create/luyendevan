@@ -32,8 +32,10 @@ import {
   copyTextToClipboard,
   downloadBlobFile,
   downloadChromeExtensionZip,
+  extractIntegrityAlert,
   getSavedGeminiGemUrl,
   getSavedGeminiSkillCommand,
+  isIntegrityWarningText,
   parseGeminiManualResultJson,
   probeGeminiExtension,
   stitchSubmissionPackageToComposite,
@@ -85,9 +87,10 @@ export function TeacherSubmissionReviewModal({
   const [stitchingImage, setStitchingImage] = useState(false);
   const [stitchedComposite, setStitchedComposite] = useState<StitchedCompositeResult | null>(null);
   const [bridgeFeedback, setBridgeFeedback] = useState<{
-    tone: 'success' | 'warning' | 'info';
+    tone: 'success' | 'warning' | 'danger' | 'info';
     text: string;
   } | null>(null);
+  const [geminiOcrWarnings, setGeminiOcrWarnings] = useState<string[]>([]);
   const [showGeminiImportBox, setShowGeminiImportBox] = useState(false);
   const [geminiPasteText, setGeminiPasteText] = useState('');
   const [geminiParseError, setGeminiParseError] = useState<string | null>(null);
@@ -109,6 +112,11 @@ export function TeacherSubmissionReviewModal({
       setAdjustmentReason(res.submission.adjustmentReason || '');
 
       const sourceGrading = res.submission.teacherAdjustedResult || res.submission.aiResult;
+      const initialWarnings =
+        sourceGrading?.ocr?.warnings?.length
+          ? sourceGrading.ocr.warnings
+          : res.submission.ocrResult?.warnings || [];
+      setGeminiOcrWarnings(initialWarnings);
       if (sourceGrading) {
         setEditableQuestions(sourceGrading.questions);
         setSummaryStrengths(sourceGrading.summary.strengths || '');
@@ -208,7 +216,12 @@ export function TeacherSubmissionReviewModal({
         try {
           const parsed = parseGeminiManualResultJson(raw);
           const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
-          const hasAiAlert = /ai|nghi vấn|vi phạm|văn mẫu|chép/i.test(`${warningsText} ${parsed.summary.mistakes}`);
+          const alertCheck = extractIntegrityAlert({
+            ocrWarnings: parsed.ocrWarnings,
+            mistakes: parsed.summary.mistakes,
+            questionImprovements: parsed.questions.map((q) => q.improvements),
+          });
+          setGeminiOcrWarnings(parsed.ocrWarnings);
           setEditableQuestions(parsed.questions);
           setSummaryStrengths(parsed.summary.strengths);
           setSummaryMistakes(
@@ -224,10 +237,12 @@ export function TeacherSubmissionReviewModal({
             `Đã tự động lấy điểm từ ${skillCommand} trên Google Gemini (Tổng: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}).${warningsText ? ` Cảnh báo: ${warningsText}` : ''} Cô/thầy rà lại rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
           );
           setBridgeFeedback({
-            tone: hasAiAlert || warningsText ? 'warning' : 'success',
-            text: warningsText
-              ? `Đã nhận điểm (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) kèm cảnh báo từ ${skillCommand}: ${warningsText}`
-              : `Đã nhận điểm tự động từ ${skillCommand} (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) và điền sẵn theo đúng biểu điểm của đề.`,
+            tone: alertCheck.hasAlert ? 'danger' : warningsText ? 'warning' : 'success',
+            text: alertCheck.hasAlert
+              ? `${alertCheck.title}: ${alertCheck.reasons.join(' | ')}`
+              : warningsText
+                ? `Đã nhận điểm (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) kèm cảnh báo từ ${skillCommand}: ${warningsText}`
+                : `Đã nhận điểm tự động từ ${skillCommand} (${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}) và điền sẵn theo đúng biểu điểm của đề.`,
           });
           setShowGeminiImportBox(false);
         } catch (err) {
@@ -330,6 +345,7 @@ export function TeacherSubmissionReviewModal({
             },
             teacherPrivateNote: privateNote,
             adjustmentReason,
+            ocrWarnings: geminiOcrWarnings,
           }),
         },
         token
@@ -562,7 +578,12 @@ export function TeacherSubmissionReviewModal({
     try {
       const parsed = parseGeminiManualResultJson(geminiPasteText);
       const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
-      const hasAiAlert = /ai|nghi vấn|vi phạm|văn mẫu|chép/i.test(`${warningsText} ${parsed.summary.mistakes}`);
+      const alertCheck = extractIntegrityAlert({
+        ocrWarnings: parsed.ocrWarnings,
+        mistakes: parsed.summary.mistakes,
+        questionImprovements: parsed.questions.map((q) => q.improvements),
+      });
+      setGeminiOcrWarnings(parsed.ocrWarnings);
       setEditableQuestions(parsed.questions);
       setSummaryStrengths(parsed.summary.strengths);
       setSummaryMistakes(
@@ -577,10 +598,12 @@ export function TeacherSubmissionReviewModal({
       setSaveMessage(
         `Đã tự động điền điểm từ Google Gemini (Tổng sau làm tròn 0,25: ${formatVnScore(parsed.scores.total)}/${formatVnScore(parsed.maxScores.total)}).${warningsText ? ` Cảnh báo: ${warningsText}` : ''} Cô/thầy có thể chỉnh sửa lại từng câu rồi bấm "XÁC NHẬN ĐIỂM CHÍNH THỨC".`
       );
-      if (hasAiAlert || warningsText) {
+      if (alertCheck.hasAlert || warningsText) {
         setBridgeFeedback({
-          tone: 'warning',
-          text: `Cảnh báo từ Gemini: ${warningsText || parsed.summary.mistakes}`,
+          tone: alertCheck.hasAlert ? 'danger' : 'warning',
+          text: alertCheck.hasAlert
+            ? `${alertCheck.title}: ${alertCheck.reasons.join(' | ')}`
+            : `Cảnh báo từ Gemini: ${warningsText || parsed.summary.mistakes}`,
         });
       }
       setShowGeminiImportBox(false);
@@ -794,12 +817,14 @@ export function TeacherSubmissionReviewModal({
 
                 {bridgeFeedback && (
                   <p
-                    className={`text-xs leading-relaxed px-2.5 py-1.5 rounded-lg border ${
+                    className={`text-xs leading-relaxed px-2.5 py-2 rounded-lg border ${
                       bridgeFeedback.tone === 'success'
                         ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                        : bridgeFeedback.tone === 'info'
-                          ? 'bg-blue-50 border-blue-200 text-blue-950'
-                          : 'bg-amber-50 border-amber-200 text-amber-900'
+                        : bridgeFeedback.tone === 'danger'
+                          ? 'bg-red-50 border-2 border-red-400 text-red-900 font-semibold'
+                          : bridgeFeedback.tone === 'info'
+                            ? 'bg-blue-50 border-blue-200 text-blue-950'
+                            : 'bg-amber-50 border-amber-200 text-amber-900'
                     }`}
                   >
                     {bridgeFeedback.text}
@@ -808,19 +833,47 @@ export function TeacherSubmissionReviewModal({
               </div>
 
               <div className="flex-1 overflow-y-auto p-4 space-y-4">
-                {detail.ocrResult?.needsTeacherImageCheck && (
-                  <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                    <div>
-                      <p className="font-bold">Cảnh báo OCR – Cần giáo viên đối chiếu ảnh gốc</p>
-                      {detail.ocrResult.warnings.map((w, idx) => (
-                        <p key={idx} className="mt-0.5">
-                          • {w}
-                        </p>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                {(() => {
+                  const leftAlert = extractIntegrityAlert({
+                    ocrWarnings: [
+                      ...(detail.ocrResult?.warnings || []),
+                      ...geminiOcrWarnings,
+                    ],
+                    mistakes: summaryMistakes,
+                    questionImprovements: editableQuestions.map((q) => q.improvements),
+                  });
+                  if (leftAlert.hasAlert) {
+                    return (
+                      <div className="p-3.5 rounded-xl bg-red-50 border-2 border-red-400 text-xs text-red-950 flex items-start gap-2.5">
+                        <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                        <div className="space-y-1">
+                          <p className="font-bold text-red-800">{leftAlert.title}</p>
+                          {leftAlert.reasons.map((w, idx) => (
+                            <p key={idx} className="font-medium text-red-900 whitespace-pre-wrap">
+                              • {w}
+                            </p>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  }
+                  if (detail.ocrResult?.needsTeacherImageCheck) {
+                    return (
+                      <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <div>
+                          <p className="font-bold">Cảnh báo OCR – Cần giáo viên đối chiếu ảnh gốc</p>
+                          {detail.ocrResult.warnings.map((w, idx) => (
+                            <p key={idx} className="mt-0.5">
+                              • {w}
+                            </p>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  }
+                  return null;
+                })()}
 
                 {leftTab === 'images' && (() => {
                   const fullFiles = detail.images.filter((i) => i.questionId === 'full_submission');
@@ -999,6 +1052,30 @@ export function TeacherSubmissionReviewModal({
                     {saveMessage}
                   </div>
                 )}
+                {(() => {
+                  const rightAlert = extractIntegrityAlert({
+                    ocrWarnings: [
+                      ...(detail.ocrResult?.warnings || []),
+                      ...geminiOcrWarnings,
+                    ],
+                    mistakes: summaryMistakes,
+                    questionImprovements: editableQuestions.map((q) => q.improvements),
+                  });
+                  if (!rightAlert.hasAlert) return null;
+                  return (
+                    <div className="p-3.5 rounded-xl bg-red-50 border-2 border-red-400 text-xs sm:text-sm text-red-950 flex items-start gap-2.5">
+                      <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <p className="font-bold text-red-800">{rightAlert.title}</p>
+                        {rightAlert.reasons.map((r, idx) => (
+                          <p key={idx} className="text-xs font-medium text-red-900 whitespace-pre-wrap">
+                            • {r}
+                          </p>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Method 2: Paste Google Gemini Result & Auto-Fill Scores */}
                 <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/70">
@@ -1060,10 +1137,16 @@ export function TeacherSubmissionReviewModal({
                   )}
                 </div>
 
-                {editableQuestions.map((q) => (
+                {editableQuestions.map((q) => {
+                  const qHasAlert = isIntegrityWarningText(q.improvements);
+                  return (
                   <div
                     key={q.questionId}
-                    className="border border-slate-200 rounded-xl p-4 space-y-3"
+                    className={`rounded-xl p-4 space-y-3 border ${
+                      qHasAlert
+                        ? 'border-2 border-red-300 bg-red-50/30'
+                        : 'border-slate-200'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-3">
                       <h4 className="text-sm font-bold text-slate-900">{q.label}</h4>
@@ -1123,7 +1206,11 @@ export function TeacherSubmissionReviewModal({
                           updateQuestionField(q.questionId, 'improvements', e.target.value)
                         }
                         placeholder="Phần cần cải thiện..."
-                        className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        className={`w-full px-3 py-2 rounded-lg border focus:outline-none focus:ring-1 ${
+                          qHasAlert
+                            ? 'border-red-300 bg-red-50 text-red-950 font-medium focus:ring-red-600'
+                            : 'border-slate-200 focus:ring-blue-600'
+                        }`}
                       />
                       <textarea
                         rows={2}
@@ -1136,7 +1223,8 @@ export function TeacherSubmissionReviewModal({
                       />
                     </div>
                   </div>
-                ))}
+                  );
+                })}
 
                 {/* Overall Summary Feedback Sent to Student */}
                 <div className="border border-slate-200 rounded-xl p-4 space-y-2.5 bg-white">
@@ -1156,7 +1244,11 @@ export function TeacherSubmissionReviewModal({
                       value={summaryMistakes}
                       onChange={(e) => setSummaryMistakes(e.target.value)}
                       placeholder="Lỗi cần khắc phục..."
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                      className={`w-full px-3 py-2 rounded-lg border focus:outline-none focus:ring-1 ${
+                        isIntegrityWarningText(summaryMistakes)
+                          ? 'border-red-300 bg-red-50 text-red-950 font-medium focus:ring-red-600'
+                          : 'border-slate-200 focus:ring-blue-600'
+                      }`}
                     />
                     <textarea
                       rows={2}
