@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Check,
   CheckCircle2,
   ClipboardPaste,
-  Copy,
   Download,
   ExternalLink,
   FileText,
@@ -16,7 +14,6 @@ import {
   Sparkles,
   Trash2,
   X,
-  Zap,
 } from 'lucide-react';
 import type {
   GradeHistoryEntry,
@@ -27,9 +24,7 @@ import { QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
 import {
-  buildGeminiManualSubmissionPrompt,
   copyImageBlobToClipboard,
-  copyTextToClipboard,
   downloadBlobFile,
   downloadChromeExtensionZip,
   extractIntegrityAlert,
@@ -83,12 +78,12 @@ export function TeacherSubmissionReviewModal({
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const jobStartTimeoutRef = useRef<number | null>(null);
   const [downloadingExt, setDownloadingExt] = useState(false);
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [stitchingImage, setStitchingImage] = useState(false);
   const [stitchedComposite, setStitchedComposite] = useState<StitchedCompositeResult | null>(null);
   const [bridgeFeedback, setBridgeFeedback] = useState<{
     tone: 'success' | 'warning' | 'danger' | 'info';
     text: string;
+    needsExtensionHelp?: boolean;
   } | null>(null);
   const [geminiOcrWarnings, setGeminiOcrWarnings] = useState<string[]>([]);
   const [showGeminiImportBox, setShowGeminiImportBox] = useState(false);
@@ -413,26 +408,6 @@ export function TeacherSubmissionReviewModal({
     }
   }
 
-  async function handleCopyTextOnlyFallback() {
-    if (!detail) return;
-    setBridgeFeedback(null);
-    try {
-      const prompt = buildGeminiManualSubmissionPrompt(detail);
-      await copyTextToClipboard(prompt);
-      setCopiedPrompt(true);
-      setBridgeFeedback({
-        tone: 'success',
-        text: 'Đã chép phần chữ (Đề + Đáp án + Bài gõ sẵn) vào khay nhớ tạm.',
-      });
-      setTimeout(() => setCopiedPrompt(false), 2500);
-    } catch (err) {
-      setBridgeFeedback({
-        tone: 'warning',
-        text: err instanceof Error ? err.message : 'Không thể sao chép nội dung chữ.',
-      });
-    }
-  }
-
   async function handleCopyAllAsSingleImage() {
     if (!detail) return;
     setStitchingImage(true);
@@ -447,15 +422,15 @@ export function TeacherSubmissionReviewModal({
           tone: 'success',
           text:
             result.pageCount > 0
-              ? `Đã ghép Đề + Đáp án + Bài gõ + ${result.pageCount} trang ảnh thành 1 ảnh duy nhất và chép sẵn vào khay nhớ tạm. Cô/thầy chỉ cần bấm Ctrl+V vào khung chat Google Gemini.`
-              : 'Đã ghép Đề + Đáp án + Bài gõ thành 1 ảnh duy nhất và chép sẵn vào khay nhớ tạm. Cô/thầy chỉ cần bấm Ctrl+V vào khung chat Google Gemini.',
+              ? `Đã ghép Đề + Đáp án + Bài gõ + ${result.pageCount} trang ảnh thành 1 ảnh trọn bộ và chép sẵn vào khay nhớ tạm.`
+              : 'Đã ghép Đề + Đáp án + Bài gõ thành 1 ảnh trọn bộ và chép sẵn vào khay nhớ tạm.',
         });
       } catch {
         const safeStudent = detail.studentName.replace(/\s+/g, '_');
         downloadBlobFile(result.blob, `${detail.className}_${safeStudent}_tron_bo_bai_lam.png`);
         setBridgeFeedback({
           tone: 'warning',
-          text: 'Trình duyệt/điện thoại không cho chép ảnh trực tiếp nên hệ thống đã tự tải tệp ảnh trọn bộ xuống máy. Cô/thầy chọn hoặc kéo ảnh vừa tải vào Google Gemini.',
+          text: 'Trình duyệt không cho chép ảnh trực tiếp nên hệ thống đã tự tải ảnh trọn bộ xuống máy.',
         });
       }
     } catch (err) {
@@ -468,31 +443,18 @@ export function TeacherSubmissionReviewModal({
     }
   }
 
-  async function handleDownloadStitchedImage() {
-    if (!detail) return;
-    setStitchingImage(true);
-    try {
-      const result =
-        stitchedComposite || (await stitchSubmissionPackageToComposite(detail, token));
-      setStitchedComposite(result);
-      const safeStudent = detail.studentName.replace(/\s+/g, '_');
-      downloadBlobFile(result.blob, `${detail.className}_${safeStudent}_tron_bo_bai_lam.png`);
-    } catch (err) {
-      setBridgeFeedback({
-        tone: 'warning',
-        text: err instanceof Error ? err.message : 'Không thể tải ảnh ghép trọn bộ.',
-      });
-    } finally {
-      setStitchingImage(false);
-    }
-  }
-
   async function handleOneClickAutoGradeViaExtension() {
     if (!detail) return;
     setStitchingImage(true);
     setBridgeFeedback(null);
     setSaveMessage(null);
     try {
+      let isExtReady = extensionReady;
+      if (!isExtReady) {
+        isExtReady = await probeGeminiExtension(500);
+        setExtensionReady(isExtReady);
+      }
+
       const result =
         stitchedComposite || (await stitchSubmissionPackageToComposite(detail, token));
       setStitchedComposite(result);
@@ -500,6 +462,15 @@ export function TeacherSubmissionReviewModal({
         await copyImageBlobToClipboard(result.blob);
       } catch {
         // Non-fatal: Chrome extension delivers imageDataUrl directly
+      }
+
+      if (!isExtReady) {
+        setBridgeFeedback({
+          tone: 'warning',
+          needsExtensionHelp: true,
+          text: `Đã ghép & chép sẵn ảnh trọn bộ vào khay nhớ tạm. Để nút "AI chấm" tự mở Gemini và lấy kết quả về tự động, cô/thầy cài Tiện ích 1 chạm (Chrome) hoặc mở Gemini dán Ctrl+V + gõ ${skillCommand}.`,
+        });
+        return;
       }
 
       const jobId = `job_${submissionId}_${Date.now()}`;
@@ -515,7 +486,8 @@ export function TeacherSubmissionReviewModal({
         setSkillAutoPending(false);
         setBridgeFeedback({
           tone: 'warning',
-          text: 'Tiện ích chưa phản hồi để mở tab Gemini (thường do vừa cập nhật/tải lại tiện ích). Cô/thầy bấm F5 tải lại trang web này rồi thử bấm lại nhé!',
+          needsExtensionHelp: true,
+          text: 'Tiện ích chưa phản hồi để mở tab Gemini (thường do vừa cập nhật/tải lại tiện ích). Cô/thầy bấm F5 tải lại trang web này rồi bấm lại "AI chấm" nhé!',
         });
       }, 3500);
 
@@ -546,7 +518,7 @@ export function TeacherSubmissionReviewModal({
       setSkillAutoPending(false);
       setBridgeFeedback({
         tone: 'warning',
-        text: err instanceof Error ? err.message : 'Không thể gửi bài sang tiện ích Gemini.',
+        text: err instanceof Error ? err.message : 'Không thể gửi bài sang Google Gemini.',
       });
     } finally {
       setStitchingImage(false);
@@ -706,118 +678,61 @@ export function TeacherSubmissionReviewModal({
                 </div>
               </div>
 
-              {/* Method 2: Google Gemini Skill 1-Click Export & Auto-Grade Bar */}
+              {/* Method 2: 2-Button Streamlined Bar ('AI chấm' + 'Chép trọn bộ') */}
               <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
                     <Sparkles className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                    <span>Phương án 2 · Skill {skillCommand} trên Google Gemini</span>
+                    <span>Chấm tự động qua Google Gemini ({skillCommand})</span>
                   </div>
                   <span className="text-[11px] text-slate-500">
-                    {extensionReady
-                      ? 'Tiện ích 1 chạm đang bật'
-                      : imageAttachmentCount > 0
-                        ? `Đề + Đáp án + ${imageAttachmentCount} ảnh bài làm`
-                        : detail.status === 'confirmed'
-                          ? 'Bài đã chốt (ảnh đã dọn sau kỳ thi)'
-                          : 'Đề + Đáp án + Bài gõ sẵn'}
+                    {imageAttachmentCount > 0
+                      ? `Đề + Đáp án + ${imageAttachmentCount} ảnh bài làm`
+                      : detail.status === 'confirmed'
+                        ? 'Bài đã chốt (ảnh đã dọn sau kỳ thi)'
+                        : 'Đề + Đáp án + Bài gõ sẵn'}
                   </span>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {extensionReady ? (
-                    <button
-                      type="button"
-                      disabled={stitchingImage || skillAutoPending}
-                      onClick={() => void handleOneClickAutoGradeViaExtension()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-60 cursor-pointer"
-                    >
-                      {stitchingImage || skillAutoPending ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Zap className="w-3.5 h-3.5" />
-                      )}
-                      <span>
-                        {stitchingImage
-                          ? 'Đang ghép ảnh...'
-                          : skillAutoPending
-                            ? `Đang chờ ${skillCommand} trả điểm...`
-                            : `1 chạm: Mở Gemini, dán ảnh & chấm (${skillCommand})`}
-                      </span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={downloadingExt}
-                      onClick={() => void handleDownloadExtensionFromModal()}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blue-50 border border-blue-200 hover:bg-blue-100 text-blue-900 text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
-                    >
-                      {downloadingExt ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Puzzle className="w-3.5 h-3.5 text-blue-700" />
-                      )}
-                      <span>Cài Tiện ích 1 chạm (Chrome)</span>
-                    </button>
-                  )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={stitchingImage || skillAutoPending}
+                    onClick={() => void handleOneClickAutoGradeViaExtension()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap disabled:opacity-60 cursor-pointer"
+                  >
+                    {stitchingImage || skillAutoPending ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4" />
+                    )}
+                    <span>
+                      {stitchingImage
+                        ? 'Đang ghép ảnh...'
+                        : skillAutoPending
+                          ? 'Đang chờ Gemini trả điểm...'
+                          : 'AI chấm'}
+                    </span>
+                  </button>
 
                   <button
                     type="button"
                     disabled={stitchingImage}
                     onClick={() => void handleCopyAllAsSingleImage()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
                   >
                     {stitchingImage ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <Loader2 className="w-4 h-4 animate-spin" />
                     ) : (
-                      <ImageIcon className="w-3.5 h-3.5" />
+                      <ImageIcon className="w-4 h-4" />
                     )}
-                    <span>
-                      {extensionReady
-                        ? 'Chép ảnh (thủ công)'
-                        : '1. Chép trọn bộ (1 ảnh: Đề + Đáp án + Bài)'}
-                    </span>
-                  </button>
-
-                  {!extensionReady && (
-                    <a
-                      href={gemUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap"
-                    >
-                      <span>2. Mở Google Gemini</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={stitchingImage}
-                    onClick={() => void handleDownloadStitchedImage()}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold whitespace-nowrap disabled:opacity-50 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Tải ảnh ghép</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyTextOnlyFallback()}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold whitespace-nowrap cursor-pointer"
-                  >
-                    {copiedPrompt ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5 text-slate-500" />
-                    )}
-                    <span>{copiedPrompt ? 'Đã chép chữ' : 'Chép chữ riêng'}</span>
+                    <span>Chép trọn bộ</span>
                   </button>
                 </div>
 
                 {bridgeFeedback && (
-                  <p
-                    className={`text-xs leading-relaxed px-2.5 py-2 rounded-lg border ${
+                  <div
+                    className={`text-xs leading-relaxed px-2.5 py-2 rounded-lg border space-y-2 ${
                       bridgeFeedback.tone === 'success'
                         ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                         : bridgeFeedback.tone === 'danger'
@@ -827,8 +742,34 @@ export function TeacherSubmissionReviewModal({
                             : 'bg-amber-50 border-amber-200 text-amber-900'
                     }`}
                   >
-                    {bridgeFeedback.text}
-                  </p>
+                    <p>{bridgeFeedback.text}</p>
+                    {bridgeFeedback.needsExtensionHelp && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={downloadingExt}
+                          onClick={() => void handleDownloadExtensionFromModal()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          {downloadingExt ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Puzzle className="w-3 h-3" />
+                          )}
+                          <span>Tải Tiện ích 1 chạm (Chrome)</span>
+                        </button>
+                        <a
+                          href={gemUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-bold"
+                        >
+                          <span>Mở Google Gemini</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
 

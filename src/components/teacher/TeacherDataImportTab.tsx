@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -83,7 +83,7 @@ export function TeacherDataImportTab({
   // Audit logs
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
-  const classes: ClassInfo[] = report?.classes || [];
+  const classes: ClassInfo[] = useMemo(() => report?.classes ?? [], [report?.classes]);
 
   useEffect(() => {
     if (classes.length > 0 && !classes.some((c) => c.name === selectedRosterClass)) {

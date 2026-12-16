@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -365,7 +365,10 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     }
   }, [activeTab, loadSubmissions, loadAnalytics, loadExamImageStats]);
 
-  const congestedSubmissions = dashboard?.congestedSubmissions || [];
+  const congestedSubmissions = useMemo(
+    () => dashboard?.congestedSubmissions ?? [],
+    [dashboard?.congestedSubmissions]
+  );
   useEffect(() => {
     congestedRef.current = congestedSubmissions;
   }, [congestedSubmissions]);
