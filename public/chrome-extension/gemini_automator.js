@@ -1,21 +1,25 @@
 (function () {
+  if (window.__NGUVAN_GEMINI_AUTOMATOR_BOOTED__) return;
+  window.__NGUVAN_GEMINI_AUTOMATOR_BOOTED__ = true;
+
   const OVERLAY_ID = 'nguvan-gemini-skill-overlay';
+  const SESSION_PREFIX = 'nguvan_handled_job_v2_';
   let isRunning = false;
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  function dataUrlToFile(dataUrl, fileName) {
+  function dataUrlToFile(dataUrl, fileName, fallbackMime) {
     const parts = String(dataUrl).split(',');
     const mimeMatch = (parts[0] || '').match(/:(.*?);/);
-    const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+    const mime = mimeMatch ? mimeMatch[1] : fallbackMime || 'application/pdf';
     const bstr = atob(parts[1] || '');
     const u8 = new Uint8Array(bstr.length);
     for (let i = 0; i < bstr.length; i++) {
       u8[i] = bstr.charCodeAt(i);
     }
-    return new File([u8], fileName || 'tron_bo_bai_lam.png', { type: mime });
+    return new File([u8], fileName || 'bai_lam_tron_bo.pdf', { type: mime });
   }
 
   function showOverlay(text, opts = {}) {
@@ -28,7 +32,7 @@
         'right:20px',
         'bottom:20px',
         'z-index:2147483647',
-        'max-width:390px',
+        'max-width:400px',
         'background:#0f172a',
         'color:#f8fafc',
         'border:1px solid #334155',
@@ -108,6 +112,12 @@
     return null;
   }
 
+  function getComposerText(composer) {
+    if (!composer) return '';
+    if (composer.tagName === 'TEXTAREA') return (composer.value || '').trim();
+    return (composer.innerText || composer.textContent || '').trim();
+  }
+
   function isElementVisible(el) {
     if (!el) return false;
     const rect = el.getBoundingClientRect();
@@ -120,16 +130,36 @@
     );
   }
 
+  function hasPendingUploadSpinner() {
+    const spinners = Array.from(
+      document.querySelectorAll(
+        'uploader-file-preview mat-spinner, uploader-file-preview [role="progressbar"], [data-test-id*="file-preview"] [role="progressbar"]'
+      )
+    );
+    return spinners.some((el) => isElementVisible(el));
+  }
+
+  function hasAnyAttachmentPreview() {
+    return (
+      document.querySelectorAll(
+        'uploader-file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment"], .file-preview, .attachment-preview, img[src^="blob:"]'
+      ).length > 0
+    );
+  }
+
   function findSendButton() {
     const candidates = Array.from(document.querySelectorAll('button'));
     for (const btn of candidates) {
       if (!isElementVisible(btn)) continue;
       const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      const matTooltip = (btn.getAttribute('mattooltip') || '').toLowerCase();
       const testId = (btn.getAttribute('data-test-id') || '').toLowerCase();
       const cls = (btn.className || '').toLowerCase();
       if (
         aria.includes('send') ||
         aria.includes('gửi') ||
+        matTooltip.includes('send') ||
+        matTooltip.includes('gửi') ||
         testId.includes('send') ||
         cls.includes('send-button')
       ) {
@@ -317,7 +347,6 @@
     if (!text || text.length < 30) return null;
     if (!text.includes('"questions"') && !text.includes('"scores"')) return null;
 
-    // 1. Check fenced markdown code blocks (from last to first)
     const fenceMatches = [];
     const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
     let m;
@@ -329,7 +358,6 @@
       if (parsed) return parsed;
     }
 
-    // 2. Check all balanced { ... } JSON spans (from last/innermost or outer end backwards)
     const spans = extractBalancedBraceSpans(text);
     for (let i = spans.length - 1; i >= 0; i--) {
       if (!spans[i].includes('"questions"') && !spans[i].includes('"scores"')) continue;
@@ -344,7 +372,6 @@
     const texts = [];
     if (!root) return texts;
 
-    // First priority: explicit code blocks inside response (skip Copy/language UI noise)
     const codeNodes = root.querySelectorAll(
       'code-block, pre, code, .code-container, .cm-content, [data-test-id*="code"]'
     );
@@ -356,7 +383,6 @@
       if (tc && tc !== deep) texts.push(tc);
     }
 
-    // Second priority: message body containers (excluding thoughts)
     const bodyNodes = root.querySelectorAll('message-content, .model-response-text, .markdown');
     for (let i = bodyNodes.length - 1; i >= 0; i--) {
       const node = bodyNodes[i];
@@ -366,7 +392,6 @@
       if (it && it !== deep) texts.push(it);
     }
 
-    // Third priority: root itself
     const rootDeep = collectTextDeep(root).trim();
     if (rootDeep) texts.push(rootDeep);
     const rootInner = (root.innerText || '').trim();
@@ -386,7 +411,6 @@
       }
     }
 
-    // Fallback: check Canvas / side editor / any code-block across the page
     const pageCodeNodes = document.querySelectorAll(
       'immersive-editor, [class*="canvas"], code-block, pre, .cm-content'
     );
@@ -404,10 +428,25 @@
     return null;
   }
 
-  function insertTextIntoComposer(composer, text) {
+  async function insertTextIntoComposerSafe(composer, text) {
+    if (!text) return;
+    const before = getComposerText(composer);
+    const needle = text.trim().slice(0, 28);
+    if (needle && before.includes(needle)) {
+      return; // Already present — never insert twice!
+    }
+
     composer.focus();
     if (composer.tagName === 'TEXTAREA') {
-      composer.value = (composer.value || '') + text;
+      const nativeSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value'
+      )?.set;
+      if (nativeSetter) {
+        nativeSetter.call(composer, (composer.value || '') + text);
+      } else {
+        composer.value = (composer.value || '') + text;
+      }
       composer.dispatchEvent(new Event('input', { bubbles: true }));
       return;
     }
@@ -421,24 +460,43 @@
       sel.addRange(range);
     }
 
-    const inserted = document.execCommand('insertText', false, text);
-    if (!inserted) {
-      composer.textContent = (composer.textContent || '') + text;
-      composer.dispatchEvent(
-        new InputEvent('input', {
-          bubbles: true,
-          cancelable: true,
-          data: text,
-          inputType: 'insertText',
-        })
-      );
+    document.execCommand('insertText', false, text);
+    await sleep(80);
+
+    // Check ACTUAL text change in composer rather than trusting execCommand boolean return!
+    const afterExec = getComposerText(composer);
+    if (afterExec.length > before.length) {
+      return;
     }
+
+    // Genuine fallback only when composer length did NOT increase at all
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      const pasteEvt = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      composer.dispatchEvent(pasteEvt);
+      await sleep(80);
+      if (getComposerText(composer).length > before.length) {
+        return;
+      }
+    } catch {
+      // Proceed to paragraph node fallback
+    }
+
+    const p = document.createElement('p');
+    p.textContent = text;
+    composer.appendChild(p);
+    composer.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
   async function submitFollowUpMessage(text) {
     const composer = findComposer();
     if (!composer) return false;
-    insertTextIntoComposer(composer, text);
+    await insertTextIntoComposerSafe(composer, text);
     await sleep(300);
     const sendBtn = findSendButton();
     if (sendBtn && isButtonEnabled(sendBtn)) {
@@ -458,13 +516,16 @@
     return true;
   }
 
-  async function tryAttachImage(composer, file, rawDataUrl, fileName) {
-    // Prefer MAIN-world injection via background scripting (bypasses Chrome isolated-world DataTransfer stripping)
+  async function tryAttachFile(composer, file, rawDataUrl, fileName, fileMimeType) {
+    if (!rawDataUrl) return false;
+
+    // Strategy 0: MAIN-world injection via background scripting (waits patiently up to 3.75s per step)
     try {
       const mainRes = await chrome.runtime.sendMessage({
-        type: 'ATTACH_IMAGE_MAIN_WORLD',
-        imageDataUrl: rawDataUrl,
+        type: 'ATTACH_FILE_MAIN_WORLD',
+        fileDataUrl: rawDataUrl,
         fileName: fileName || file.name,
+        fileMimeType: fileMimeType || file.type,
       });
       if (mainRes?.ok && mainRes?.attached) {
         return true;
@@ -473,14 +534,13 @@
       // Fall back to isolated-world strategies below
     }
 
+    if (hasAnyAttachmentPreview()) {
+      return true;
+    }
+
     const dt = new DataTransfer();
     dt.items.add(file);
 
-    const beforePreviews = document.querySelectorAll(
-      'uploader-file-preview, [data-test-id*="file-preview"], .file-preview, img[src^="blob:"]'
-    ).length;
-
-    // Strategy 1: Synthetic Paste event
     composer.focus();
     const pasteEvt = new ClipboardEvent('paste', {
       bubbles: true,
@@ -489,46 +549,31 @@
     });
     composer.dispatchEvent(pasteEvt);
 
-    await sleep(1100);
-    const afterPastePreviews = document.querySelectorAll(
-      'uploader-file-preview, [data-test-id*="file-preview"], .file-preview, img[src^="blob:"]'
-    ).length;
-    if (afterPastePreviews > beforePreviews) return true;
+    for (let i = 0; i < 10; i++) {
+      await sleep(300);
+      if (hasAnyAttachmentPreview()) return true;
+    }
 
-    // Strategy 2: Synthetic Drop event on composer wrapper
-    const dropTarget = composer.closest('rich-textarea') || composer.parentElement || composer;
-    const dropEvt = new DragEvent('drop', {
-      bubbles: true,
-      cancelable: true,
-      dataTransfer: dt,
-    });
-    dropTarget.dispatchEvent(dropEvt);
-
-    await sleep(1000);
-    const afterDropPreviews = document.querySelectorAll(
-      'uploader-file-preview, [data-test-id*="file-preview"], .file-preview, img[src^="blob:"]'
-    ).length;
-    if (afterDropPreviews > beforePreviews) return true;
-
-    // Strategy 3: Hidden file input if rendered in DOM
     const fileInput = document.querySelector('input[type="file"]');
     if (fileInput) {
       fileInput.files = dt.files;
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      await sleep(900);
-      return true;
+      for (let i = 0; i < 10; i++) {
+        await sleep(300);
+        if (hasAnyAttachmentPreview()) return true;
+      }
     }
 
-    return false;
+    return hasAnyAttachmentPreview();
   }
 
   async function selectMatchingSkillSuggestionIfOpen(skillCmd) {
     const cleanNeedle = String(skillCmd || '')
       .replace(/^[@/]+/, '')
       .toLowerCase();
-    if (!cleanNeedle) return;
+    if (!cleanNeedle) return false;
 
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 5; attempt++) {
       const options = Array.from(
         document.querySelectorAll('[role="option"], mat-option, .mention-menu-item, [role="menuitem"]')
       ).filter(isElementVisible);
@@ -539,14 +584,61 @@
       if (match) {
         match.click();
         await sleep(350);
-        return;
+        return true;
       }
-      await sleep(200);
+      await sleep(180);
+    }
+    return false;
+  }
+
+  function dismissGeminiPopups() {
+    const dismissSels = [
+      'button[aria-label*="Got it"]',
+      'button[aria-label*="Đã hiểu"]',
+      'button[aria-label*="Close"]',
+      'button[aria-label*="Đóng"]',
+      'button[aria-label*="Dismiss"]',
+      'button[aria-label*="Next"]',
+      'button[aria-label*="Tiếp tục"]',
+      '.mat-mdc-button-touch-target',
+    ];
+    for (const sel of dismissSels) {
+      for (const btn of document.querySelectorAll(sel)) {
+        if (isElementVisible(btn)) {
+          const txt = (btn.textContent || btn.getAttribute('aria-label') || '').toLowerCase();
+          if (
+            txt.includes('got it') ||
+            txt.includes('hiểu') ||
+            txt.includes('dismiss') ||
+            txt.includes('đóng') ||
+            txt.includes('next') ||
+            txt.includes('tiếp') ||
+            txt.includes('agree') ||
+            txt.includes('đồng ý')
+          ) {
+            try {
+              btn.click();
+            } catch {
+              // Ignore click error
+            }
+          }
+        }
+      }
     }
   }
 
   async function runAutomation(job) {
     if (isRunning) return;
+    const sessionKey = SESSION_PREFIX + String(job.jobId || '');
+    try {
+      if (sessionStorage.getItem(sessionKey) === '1') {
+        return;
+      }
+      sessionStorage.setItem(sessionKey, '1');
+    } catch {
+      // Ignore sessionStorage restrictions
+    }
+
     isRunning = true;
 
     let cancelled = false;
@@ -575,12 +667,16 @@
 
     try {
       showOverlay(
-        `Đang chờ khung chat Gemini sẵn sàng cho bài của ${job.studentName || 'học sinh'}...`,
+        `Đang chuẩn bị khung chat Gemini cho bài của ${job.studentName || 'học sinh'}...`,
         { onCancel }
       );
 
+      dismissGeminiPopups();
+      await sleep(450);
+
       let composer = null;
       for (let i = 0; i < 60 && !cancelled; i++) {
+        dismissGeminiPopups();
         composer = findComposer();
         if (composer) break;
         await sleep(400);
@@ -589,48 +685,62 @@
       if (cancelled) return;
       if (!composer) {
         showOverlay(
-          'Không tìm thấy ô nhập chat trên Gemini (có thể chưa đăng nhập Google). Cô/thầy đăng nhập xong rồi bấm dán Ctrl+V ảnh đang nằm sẵn trong clipboard.',
+          'Không tìm thấy ô nhập chat trên Gemini (có thể chưa đăng nhập Google). Cô/thầy đăng nhập xong rồi tự tải tệp PDF vừa tạo vào Gemini nhé.',
           { title: 'Cần đăng nhập Google Gemini', onCancel, cancelLabel: 'Đóng' }
         );
         return;
       }
 
       const initialResponseCount = getModelResponseElements().length;
+      const fileDataUrl = job.fileDataUrl || job.imageDataUrl || '';
+      const fileName = job.fileName || job.imageFileName || 'bai_lam_tron_bo.pdf';
+      const fileMimeType = job.fileMimeType || 'application/pdf';
 
-      showOverlay('Đang tự động dán ảnh trọn bộ bài làm vào Gemini...', { onCancel });
-      const imageFile = dataUrlToFile(job.imageDataUrl, job.imageFileName);
-      const attached = await tryAttachImage(composer, imageFile, job.imageDataUrl, job.imageFileName);
+      showOverlay(`Đang đính kèm tệp trọn bộ (${fileName}) vào Gemini...`, { onCancel });
+      const fileObj = dataUrlToFile(fileDataUrl, fileName, fileMimeType);
+      const attached = await tryAttachFile(composer, fileObj, fileDataUrl, fileName, fileMimeType);
 
       if (cancelled) return;
 
       const rawSkillCmd = (job.skillCommand || '@cham-ngu-van-thcs').trim();
       const skillCmd = rawSkillCmd === '@@cham-ngu-van-thcs' ? '@cham-ngu-van-thcs' : rawSkillCmd;
-      showOverlay(`Đang gọi skill ${skillCmd} kèm ảnh trọn bộ...`, { onCancel });
+      showOverlay(`Đang nhập lệnh chấm (${skillCmd}) đúng 1 lần...`, { onCancel });
 
-      // Type ONLY the skill command (e.g. @cham-ngu-van-thcs) and select suggestion if open
-      insertTextIntoComposer(composer, `${skillCmd} `);
+      // Step 1: Insert skill command alone first so Gemini @mention chip resolves cleanly (if Gem exists)
+      await insertTextIntoComposerSafe(composer, `${skillCmd} `);
       await sleep(550);
       await selectMatchingSkillSuggestionIfOpen(skillCmd);
+      await sleep(250);
 
-      if (!attached) {
+      // Step 2: Append concise instruction fallback for clean accounts without the saved Custom Gem
+      const shortGuidance =
+        'Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và các trang bài làm bên trong PDF; trả về DUY NHẤT 1 khối ```json ... ``` hoàn chỉnh (gồm ocr, scores, questions, summary).';
+      await insertTextIntoComposerSafe(composer, shortGuidance);
+      await sleep(300);
+
+      const previewExists = attached || hasAnyAttachmentPreview();
+      if (!previewExists) {
         showOverlay(
-          `Đã điền ${skillCmd}. Nếu chưa thấy ảnh đính kèm, cô/thầy bấm Ctrl+V để dán ảnh rồi bấm Gửi — hệ thống vẫn tự động đợi lấy điểm về!`,
+          `Đã điền lệnh chấm. Nếu chưa thấy tệp PDF đính kèm, cô/thầy kéo thả tệp PDF vào khung chat rồi bấm Gửi — hệ thống vẫn tự động đợi lấy điểm về!`,
           { onCancel }
         );
       } else {
-        showOverlay(`Đã đính kèm ảnh & gọi ${skillCmd}. Đang bấm Gửi...`, {
+        showOverlay('Đã đính kèm tệp PDF & nhập lệnh. Đang chờ tải lên xong để bấm Gửi...', {
           onCancel,
         });
-      }
 
-      if (attached) {
+        // Wait up to 18s for PDF upload spinner to finish and Send button to become enabled
         let sendBtn = null;
-        for (let i = 0; i < 20 && !cancelled; i++) {
+        for (let i = 0; i < 40 && !cancelled; i++) {
+          const uploading = hasPendingUploadSpinner();
           sendBtn = findSendButton();
-          if (sendBtn && isButtonEnabled(sendBtn)) break;
+          if (!uploading && sendBtn && isButtonEnabled(sendBtn)) {
+            break;
+          }
           await sleep(450);
         }
         if (cancelled) return;
+
         if (sendBtn && isButtonEnabled(sendBtn)) {
           sendBtn.click();
         } else {
@@ -654,13 +764,14 @@
       });
 
       showOverlay(
-        `Gemini đang chấm bài bằng ${skillCmd}... Hệ thống sẽ tự động lấy điểm JSON về lại ứng dụng ngay khi xong.`,
+        'Gemini đang đọc PDF và chấm bài... Hệ thống sẽ tự động lấy điểm JSON về lại ứng dụng ngay khi xong.',
         { onCancel }
       );
 
       let settledTicks = 0;
       let lastSnapshot = '';
       let stableTextTicks = 0;
+      let autoFollowUpSent = false;
       let noJsonWarningShown = false;
 
       for (let tick = 0; tick < 360 && !cancelled; tick++) {
@@ -692,27 +803,36 @@
             }
           } else {
             settledTicks = 0;
-            // Wait until Gemini has stopped generating & text has been stable for ~7 seconds
-            if (!noJsonWarningShown && stableTextTicks >= 7) {
+
+            // If Gemini finished answering without JSON, automatically nudge once before showing buttons
+            if (!autoFollowUpSent && !streaming && stableTextTicks >= 6) {
+              autoFollowUpSent = true;
+              stableTextTicks = 0;
+              showOverlay('Gemini đã chấm xong, đang tự động yêu cầu xuất khối JSON về sổ điểm...', {
+                onCancel,
+              });
+              await submitFollowUpMessage(
+                'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối ```json ... ``` chuẩn cú pháp (gồm ocr, scores, questions có đúng maxScore & score từng câu, summary) để hệ thống tự động lưu điểm.'
+              );
+              continue;
+            }
+
+            if (autoFollowUpSent && !noJsonWarningShown && stableTextTicks >= 8) {
               noJsonWarningShown = true;
               showOverlay(
-                'Gemini đã trả lời xong nhưng chưa thấy khối ```json ... ```. Cô/thầy có thể bấm nút dưới để tự nhắc Gemini xuất khối JSON theo đúng skill:',
+                'Gemini vẫn chưa xuất khối ```json ... ```. Cô/thầy bấm nút dưới để thử nhắc lại hoặc quét lại trang:',
                 {
                   onCancel,
                   actions: [
                     {
-                      label: 'Tự nhắc Gemini xuất JSON',
+                      label: 'Nhắc Gemini xuất JSON',
                       primary: true,
                       onClick: async () => {
                         noJsonWarningShown = false;
                         stableTextTicks = 0;
                         settledTicks = 0;
-                        showOverlay(
-                          'Đang gửi yêu cầu xuất khối JSON theo đúng biểu điểm bài này...',
-                          { onCancel }
-                        );
                         await submitFollowUpMessage(
-                          'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối ```json ... ``` đúng mẫu của skill (gồm ocr, scores, questions có đúng maxScore thực tế & score từng câu, summary) để hệ thống lấy điểm về.'
+                          'Hãy xuất DUY NHẤT 1 khối ```json ... ``` đầy đủ trường ocr, scores, questions, summary ngay bây giờ.'
                         );
                       },
                     },
@@ -728,7 +848,7 @@
                           await deliverParsedResult(retryFound.parsed);
                         } else {
                           showOverlay(
-                            'Vẫn chưa tìm thấy khối JSON hợp lệ trên trang. Hãy bấm "Tự nhắc Gemini xuất JSON" hoặc copy khối JSON dán tay vào ô nhận điểm trên web.',
+                            'Vẫn chưa thấy khối JSON hợp lệ. Cô/thầy copy JSON từ Gemini dán vào khung nhập điểm trên web.',
                             { onCancel }
                           );
                         }
@@ -748,18 +868,21 @@
     }
   }
 
-  // Ask background worker if THIS tab was opened for an active grading job
   let attempts = 0;
+  let claiming = false;
   const probeTimer = setInterval(() => {
+    if (claiming || isRunning) return;
     attempts += 1;
-    chrome.runtime.sendMessage({ type: 'GET_ACTIVE_JOB_FOR_TAB' }, (res) => {
+    claiming = true;
+    chrome.runtime.sendMessage({ type: 'CLAIM_ACTIVE_JOB_FOR_TAB' }, (res) => {
+      claiming = false;
       if (chrome.runtime.lastError) return;
       if (res?.ok && res.job) {
         clearInterval(probeTimer);
         void runAutomation(res.job);
-      } else if (attempts >= 24) {
+      } else if (res?.alreadyClaimed || attempts >= 24) {
         clearInterval(probeTimer);
       }
     });
-  }, 500);
+  }, 450);
 })();

@@ -23,7 +23,9 @@ import { QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
 import {
+  buildSubmissionGradingPdf,
   copyImageBlobToClipboard,
+  copyTextToClipboard,
   downloadBlobFile,
   downloadChromeExtensionZip,
   extractIntegrityAlert,
@@ -34,6 +36,7 @@ import {
   probeGeminiExtension,
   stitchSubmissionPackageToComposite,
   type StitchedCompositeResult,
+  type SubmissionPdfPackageResult,
 } from '../../lib/geminiManualBridge.ts';
 import { ProtectedImage } from '../common/ProtectedImage.tsx';
 
@@ -74,10 +77,13 @@ export function TeacherSubmissionReviewModal({
   const [extensionReady, setExtensionReady] = useState(false);
   const [skillAutoPending, setSkillAutoPending] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
+  const startingAutoGradeRef = useRef(false);
   const jobStartTimeoutRef = useRef<number | null>(null);
   const [downloadingExt, setDownloadingExt] = useState(false);
   const [stitchingImage, setStitchingImage] = useState(false);
   const [stitchedComposite, setStitchedComposite] = useState<StitchedCompositeResult | null>(null);
+  const [packagedPdf, setPackagedPdf] = useState<SubmissionPdfPackageResult | null>(null);
   const [bridgeFeedback, setBridgeFeedback] = useState<{
     tone: 'success' | 'warning' | 'danger' | 'info';
     text: string;
@@ -92,6 +98,7 @@ export function TeacherSubmissionReviewModal({
     setLoading(true);
     setError(null);
     setStitchedComposite(null);
+    setPackagedPdf(null);
     setBridgeFeedback(null);
     try {
       const res = await apiJson<{ submission: SubmissionDetail; history: GradeHistoryEntry[] }>(
@@ -177,7 +184,8 @@ export function TeacherSubmissionReviewModal({
           window.clearTimeout(jobStartTimeoutRef.current);
           jobStartTimeoutRef.current = null;
         }
-        if (!activeJobId || d.jobId === activeJobId) {
+        const curJobId = activeJobIdRef.current || activeJobId;
+        if (!curJobId || d.jobId === curJobId) {
           setSkillAutoPending(false);
           setBridgeFeedback({
             tone: 'warning',
@@ -188,7 +196,8 @@ export function TeacherSubmissionReviewModal({
       }
 
       if (d.type === 'GEMINI_SKILL_ERROR') {
-        if (d.submissionId === submissionId || (activeJobId && d.jobId === activeJobId)) {
+        const curJobId = activeJobIdRef.current || activeJobId;
+        if (d.submissionId === submissionId || (curJobId && d.jobId === curJobId)) {
           setSkillAutoPending(false);
           setBridgeFeedback({
             tone: 'warning',
@@ -199,7 +208,8 @@ export function TeacherSubmissionReviewModal({
       }
 
       if (d.type === 'GEMINI_SKILL_RESULT') {
-        if (d.submissionId !== submissionId && (!activeJobId || d.jobId !== activeJobId)) {
+        const curJobId = activeJobIdRef.current || activeJobId;
+        if (d.submissionId !== submissionId && (!curJobId || d.jobId !== curJobId)) {
           return;
         }
         setSkillAutoPending(false);
@@ -258,10 +268,13 @@ export function TeacherSubmissionReviewModal({
       }
       window.removeEventListener('message', onExtMessage);
     };
-  }, [submissionId, activeJobId, skillCommand]);
+  }, [submissionId, skillCommand]);
 
   const imageAttachmentCount = useMemo(
-    () => (detail?.images || []).filter((i) => i.mimeType.startsWith('image/') && Boolean(i.url)).length,
+    () =>
+      (detail?.images || []).filter(
+        (i) => (i.mimeType.startsWith('image/') || i.mimeType === 'application/pdf') && Boolean(i.url)
+      ).length,
     [detail]
   );
 
@@ -380,15 +393,17 @@ export function TeacherSubmissionReviewModal({
       setStitchedComposite(result);
       try {
         await copyImageBlobToClipboard(result.blob);
+        const rotateNote =
+          result.rotatedPageCount > 0 ? `, tự xoay thẳng ${result.rotatedPageCount} ảnh` : '';
         const cropNote =
           result.croppedBlankPercent > 0
-            ? `, đã tự cắt ${result.croppedBlankPercent}% vùng trống không có chữ`
+            ? `, cắt ${result.croppedBlankPercent}% vùng trống`
             : '';
         setBridgeFeedback({
           tone: 'success',
           text:
             result.pageCount > 0
-              ? `Đã ghép Đề + Đáp án + Bài gõ + ${result.pageCount} trang ảnh ở độ phân giải gốc (${result.width}×${result.height}px${cropNote}) và chép sẵn vào khay nhớ tạm.`
+              ? `Đã ghép Đề + Đáp án + Bài gõ + ${result.pageCount} trang ảnh ở độ phân giải gốc (${result.width}×${result.height}px${rotateNote}${cropNote}) và chép sẵn vào khay nhớ tạm.`
               : `Đã ghép Đề + Đáp án + Bài gõ (${result.width}×${result.height}px) và chép sẵn vào khay nhớ tạm.`,
         });
       } catch {
@@ -410,42 +425,46 @@ export function TeacherSubmissionReviewModal({
   }
 
   async function handleOneClickAutoGradeViaExtension() {
-    if (!detail) return;
+    if (!detail || startingAutoGradeRef.current) return;
+    startingAutoGradeRef.current = true;
     setStitchingImage(true);
     setBridgeFeedback(null);
     setSaveMessage(null);
     try {
       let isExtReady = extensionReady;
       if (!isExtReady) {
-        isExtReady = await probeGeminiExtension(500);
+        isExtReady = await probeGeminiExtension(900);
         setExtensionReady(isExtReady);
       }
 
-      const result =
-        stitchedComposite || (await stitchSubmissionPackageToComposite(detail, token));
-      setStitchedComposite(result);
-      try {
-        await copyImageBlobToClipboard(result.blob);
-      } catch {
-        // Non-fatal: Chrome extension delivers imageDataUrl directly
-      }
+      const pdfPkg = packagedPdf || (await buildSubmissionGradingPdf(detail, token));
+      setPackagedPdf(pdfPkg);
 
-      const cropNote =
-        result.croppedBlankPercent > 0
-          ? `, tự cắt ${result.croppedBlankPercent}% vùng trống`
-          : '';
+      const detailNotes: string[] = [];
+      if (pdfPkg.rotatedCount > 0) detailNotes.push(`tự xoay thẳng ${pdfPkg.rotatedCount} trang`);
+      if (pdfPkg.croppedBlankPercent > 0) detailNotes.push(`cắt ${pdfPkg.croppedBlankPercent}% lề trống`);
+      if (pdfPkg.studentPdfPageCount > 0) detailNotes.push(`gộp ${pdfPkg.studentPdfPageCount} trang PDF nộp`);
+      const summaryDetails = detailNotes.length > 0 ? ` (${detailNotes.join(', ')})` : '';
 
       if (!isExtReady) {
+        downloadBlobFile(pdfPkg.blob, pdfPkg.fileName);
+        try {
+          await copyTextToClipboard(
+            `${skillCommand} Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và trả về DUY NHẤT 1 khối \`\`\`json ... \`\`\`.`
+          );
+        } catch {
+          // Ignore clipboard write errors
+        }
         setBridgeFeedback({
           tone: 'warning',
           needsExtensionHelp: true,
-          text: `Đã ghép ảnh độ phân giải gốc (${result.width}×${result.height}px${cropNote}) & chép sẵn vào khay nhớ tạm. Để nút "AI chấm" tự mở Gemini và lấy kết quả về tự động, cô/thầy cài Tiện ích 1 chạm (Chrome) hoặc mở Gemini dán Ctrl+V + gõ ${skillCommand}.`,
+          text: `Đã tạo & tải 1 tệp PDF trọn bộ ${pdfPkg.totalPages} trang${summaryDetails}. Cô/thầy cài Tiện ích Chrome (để bấm AI chấm là tự mở Gemini) hoặc mở Gemini, kéo thả tệp PDF vừa tải vào và bấm Ctrl+V.`,
         });
         return;
       }
 
       const jobId = `job_${submissionId}_${Date.now()}`;
-      const safeStudent = detail.studentName.replace(/\s+/g, '_');
+      activeJobIdRef.current = jobId;
       setActiveJobId(jobId);
       setSkillAutoPending(true);
 
@@ -471,15 +490,16 @@ export function TeacherSubmissionReviewModal({
           studentName: detail.studentName,
           geminiUrl: gemUrl,
           skillCommand,
-          imageDataUrl: result.extensionDataUrl,
-          imageFileName: `${detail.className}_${safeStudent}_tron_bo_bai_lam.${result.extensionFileExt}`,
+          fileDataUrl: pdfPkg.dataUrl,
+          fileName: pdfPkg.fileName,
+          fileMimeType: 'application/pdf',
         },
         '*'
       );
 
       setBridgeFeedback({
         tone: 'info',
-        text: `Đang mở Google Gemini, dán ảnh trọn bộ độ phân giải gốc (${result.width}×${result.height}px${cropNote}) và gọi ${skillCommand}... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
+        text: `Đã đóng gói PDF ${pdfPkg.totalPages} trang${summaryDetails}. Đang mở Google Gemini, đính kèm PDF và gọi ${skillCommand} (chỉ 1 lần)... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
       });
     } catch (err) {
       if (jobStartTimeoutRef.current !== null) {
@@ -489,9 +509,10 @@ export function TeacherSubmissionReviewModal({
       setSkillAutoPending(false);
       setBridgeFeedback({
         tone: 'warning',
-        text: err instanceof Error ? err.message : 'Không thể gửi bài sang Google Gemini.',
+        text: err instanceof Error ? err.message : 'Không thể đóng gói PDF gửi sang Google Gemini.',
       });
     } finally {
+      startingAutoGradeRef.current = false;
       setStitchingImage(false);
     }
   }
@@ -503,7 +524,7 @@ export function TeacherSubmissionReviewModal({
       await downloadChromeExtensionZip();
       setBridgeFeedback({
         tone: 'info',
-        text: 'Đã tải nguvan_gemini_skill_extension.zip. Giải nén -> mở chrome://extensions -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
+        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.0.0). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
       });
     } catch (err) {
       setBridgeFeedback({
@@ -648,17 +669,27 @@ export function TeacherSubmissionReviewModal({
                     <span>Hỗ trợ chấm qua Google Gemini ({skillCommand})</span>
                   </div>
                   <span className="text-[11px] text-slate-500">
-                    {stitchedComposite
-                      ? `${stitchedComposite.width}×${stitchedComposite.height}px · nguyên nét${
-                          stitchedComposite.croppedBlankPercent > 0
-                            ? ` · đã cắt ${stitchedComposite.croppedBlankPercent}% vùng trống`
+                    {packagedPdf
+                      ? `PDF ${packagedPdf.totalPages} trang${
+                          packagedPdf.rotatedCount > 0
+                            ? ` · tự xoay ${packagedPdf.rotatedCount} trang`
+                            : ''
+                        }${
+                          packagedPdf.croppedBlankPercent > 0
+                            ? ` · cắt ${packagedPdf.croppedBlankPercent}% vùng trống`
                             : ''
                         }`
-                      : imageAttachmentCount > 0
-                        ? `Đề + Đáp án + ${imageAttachmentCount} ảnh (nguyên nét, tự cắt vùng trống)`
-                        : detail.status === 'confirmed'
-                          ? 'Bài đã chốt (ảnh đã dọn sau kỳ thi)'
-                          : 'Đề + Đáp án + Bài gõ sẵn'}
+                      : stitchedComposite
+                        ? `${stitchedComposite.width}×${stitchedComposite.height}px · nguyên nét${
+                            stitchedComposite.croppedBlankPercent > 0
+                              ? ` · cắt ${stitchedComposite.croppedBlankPercent}% vùng trống`
+                              : ''
+                          }`
+                        : imageAttachmentCount > 0
+                          ? `Đóng gói PDF: Đề + Đáp án + ${imageAttachmentCount} tệp (tự xoay 90° & cắt lề thừa)`
+                          : detail.status === 'confirmed'
+                            ? 'Bài đã chốt (ảnh đã dọn sau kỳ thi)'
+                            : 'Đóng gói PDF: Đề + Đáp án + Bài gõ sẵn'}
                   </span>
                 </div>
 
@@ -676,7 +707,7 @@ export function TeacherSubmissionReviewModal({
                     )}
                     <span>
                       {stitchingImage
-                        ? 'Đang ghép ảnh...'
+                        ? 'Đang tạo PDF trọn bộ...'
                         : skillAutoPending
                           ? 'Đang chờ Gemini trả điểm...'
                           : 'AI chấm'}

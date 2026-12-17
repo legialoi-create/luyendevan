@@ -1,13 +1,14 @@
-const JOB_STORAGE_KEY = 'nguvan_active_gemini_job';
-const JOB_TTL_MS = 10 * 60 * 1000;
+const JOB_STORAGE_KEY = 'nguvan_active_gemini_job_v2';
+const JOB_TTL_MS = 15 * 60 * 1000;
 let inMemoryJob = null;
+const claimedJobIds = new Set();
 
 async function saveActiveJob(job) {
   inMemoryJob = job;
   try {
     await chrome.storage.local.set({ [JOB_STORAGE_KEY]: job });
   } catch (err) {
-    console.warn('Could not persist job to chrome.storage.local, using in-memory job:', err);
+    console.warn('Could not persist job to chrome.storage.local, keeping inMemoryJob:', err);
   }
 }
 
@@ -45,12 +46,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'START_GEMINI_JOB') {
     (async () => {
       const payload = message.payload || {};
+      if (inMemoryJob && inMemoryJob.jobId === payload.jobId && inMemoryJob.geminiTabId) {
+        sendResponse({ ok: true, geminiTabId: inMemoryJob.geminiTabId, deduplicated: true });
+        return;
+      }
+
       const sourceTabId = sender.tab?.id ?? null;
       const sourceFrameId = sender.frameId ?? 0;
       const targetUrl =
         typeof payload.geminiUrl === 'string' && payload.geminiUrl.startsWith('https://gemini.google.com/')
           ? payload.geminiUrl
           : 'https://gemini.google.com/app';
+
+      const fileDataUrl = payload.fileDataUrl || payload.imageDataUrl || '';
+      const fileName = payload.fileName || payload.imageFileName || 'bai_lam_tron_bo.pdf';
+      const fileMimeType = payload.fileMimeType || 'application/pdf';
 
       const job = {
         jobId: payload.jobId,
@@ -61,8 +71,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ? payload.skillCommand
             : '@cham-ngu-van-thcs',
         promptText: payload.promptText || '',
-        imageDataUrl: payload.imageDataUrl || '',
-        imageFileName: payload.imageFileName || 'bai_lam_tron_bo.jpg',
+        fileDataUrl,
+        fileName,
+        fileMimeType,
         sourceTabId,
         sourceFrameId,
         geminiTabId: null,
@@ -70,7 +81,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         createdAt: Date.now(),
       };
 
-      // Cache in memory immediately before creating the tab so fast-loading Gemini tab finds it immediately
+      claimedJobIds.delete(job.jobId);
       inMemoryJob = job;
 
       const createdTab = await chrome.tabs.create({
@@ -89,7 +100,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === 'GET_ACTIVE_JOB_FOR_TAB') {
+  if (message.type === 'CLAIM_ACTIVE_JOB_FOR_TAB' || message.type === 'GET_ACTIVE_JOB_FOR_TAB') {
     (async () => {
       const job = await getActiveJob();
       const tabId = sender.tab?.id;
@@ -97,6 +108,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, job: null });
         return;
       }
+
+      // Atomic one-time claim so Gemini redirects or duplicate probes NEVER run the same job twice!
+      if (claimedJobIds.has(job.jobId) || job.stage !== 'awaiting_automation') {
+        sendResponse({ ok: false, job: null, alreadyClaimed: true });
+        return;
+      }
+
+      claimedJobIds.add(job.jobId);
+      job.stage = 'automation_claimed';
+      inMemoryJob = job;
+      // Persist asynchronously without blocking response
+      void saveActiveJob(job);
+
       sendResponse({ ok: true, job });
     })();
     return true;
@@ -191,10 +215,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === 'ATTACH_IMAGE_MAIN_WORLD') {
+  if (message.type === 'ATTACH_FILE_MAIN_WORLD' || message.type === 'ATTACH_IMAGE_MAIN_WORLD') {
     (async () => {
       const tabId = sender.tab?.id;
-      if (!tabId || !message.imageDataUrl) {
+      const fileDataUrl = message.fileDataUrl || message.imageDataUrl;
+      const fileName = message.fileName || 'bai_lam_tron_bo.pdf';
+      const fallbackMime = message.fileMimeType || 'application/pdf';
+
+      if (!tabId || !fileDataUrl) {
         sendResponse({ ok: false, attached: false });
         return;
       }
@@ -202,8 +230,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const results = await chrome.scripting.executeScript({
         target: { tabId },
         world: 'MAIN',
-        args: [message.imageDataUrl, message.fileName || 'bai_lam_tron_bo.jpg'],
-        func: async (dataUrl, fileName) => {
+        args: [fileDataUrl, fileName, fallbackMime],
+        func: async (dataUrl, fName, fMime) => {
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
           const queryAllDeep = (selector, root = document) => {
             const out = [];
@@ -223,10 +251,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return out;
           };
 
-          const countPreviews = () =>
-            queryAllDeep(
-              'uploader-file-preview, [data-test-id*="file-preview"], .file-preview, img[src^="blob:"], [data-test-id*="image-preview"], .attachment-preview'
-            ).length;
+          const countAttachments = () => {
+            const previewNodes = queryAllDeep(
+              [
+                'uploader-file-preview',
+                '[data-test-id*="file-preview"]',
+                '[data-test-id*="attachment"]',
+                '.file-preview',
+                '.attachment-preview',
+                '.new-file-preview',
+                'img[src^="blob:"]',
+                'button[aria-label*="Remove attachment"]',
+                'button[aria-label*="Remove file"]',
+                'button[aria-label*="Xóa tệp"]',
+                'button[aria-label*="Xóa"]',
+              ].join(', ')
+            );
+            const filenameHits = queryAllDeep('span, div, p').filter((el) => {
+              const t = (el.textContent || '').trim();
+              return t === fName || (t.includes('.pdf') && t.length < 120);
+            });
+            return previewNodes.length + filenameHits.length;
+          };
 
           const findComposer = () => {
             const sels = [
@@ -249,17 +295,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
           const parts = String(dataUrl).split(',');
           const mimeMatch = (parts[0] || '').match(/:(.*?);/);
-          const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+          const mime = mimeMatch ? mimeMatch[1] : fMime;
           const bstr = atob(parts[1] || '');
           const u8 = new Uint8Array(bstr.length);
           for (let i = 0; i < bstr.length; i++) u8[i] = bstr.charCodeAt(i);
-          const file = new File([u8], fileName, { type: mime });
+          const file = new File([u8], fName, { type: mime });
           const dt = new DataTransfer();
           dt.items.add(file);
 
-          const before = countPreviews();
+          const before = countAttachments();
+          if (before > 0) {
+            return { attached: true, via: 'already_present' };
+          }
 
-          // 1. MAIN-world Paste event on composer
+          const waitForAttachment = async (maxWaitMs) => {
+            const steps = Math.ceil(maxWaitMs / 250);
+            for (let i = 0; i < steps; i++) {
+              await sleep(250);
+              if (countAttachments() > before) return true;
+            }
+            return false;
+          };
+
+          // 1. MAIN-world Paste event on composer (wait patiently up to 3.75s before trying fallbacks!)
           composer.focus();
           const pasteEvt = new ClipboardEvent('paste', {
             bubbles: true,
@@ -267,8 +325,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             clipboardData: dt,
           });
           composer.dispatchEvent(pasteEvt);
-          await sleep(1100);
-          if (countPreviews() > before) return { attached: true, via: 'main_paste' };
+          if (await waitForAttachment(3750)) {
+            return { attached: true, via: 'main_paste' };
+          }
 
           // 2. MAIN-world Drop event on composer wrapper
           const dropTarget = composer.closest('rich-textarea') || composer.parentElement || composer;
@@ -278,8 +337,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             dataTransfer: dt,
           });
           dropTarget.dispatchEvent(dropEvt);
-          await sleep(1000);
-          if (countPreviews() > before) return { attached: true, via: 'main_drop' };
+          if (await waitForAttachment(3000)) {
+            return { attached: true, via: 'main_drop' };
+          }
 
           // 3. Deep file input search (existing or revealed via upload button)
           let inputs = queryAllDeep('input[type="file"]');
@@ -291,7 +351,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               const rect = btn.getBoundingClientRect();
               if (rect.width > 0 && rect.height > 0) {
                 btn.click();
-                await sleep(350);
+                await sleep(450);
                 inputs = queryAllDeep('input[type="file"]');
                 if (inputs.length > 0) break;
               }
@@ -301,8 +361,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const input = inputs[inputs.length - 1];
             input.files = dt.files;
             input.dispatchEvent(new Event('change', { bubbles: true }));
-            await sleep(900);
-            if (countPreviews() > before) return { attached: true, via: 'main_input' };
+            if (await waitForAttachment(3000)) {
+              return { attached: true, via: 'main_input' };
+            }
             return { attached: true, via: 'main_input_assumed' };
           }
 

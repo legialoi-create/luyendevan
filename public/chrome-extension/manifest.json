@@ -1,16 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Ngữ Văn THCS – Trợ lý chấm Skill Gemini",
-  "version": "1.0.4",
-  "description": "Tự động mở Google Gemini, dán ảnh trọn bộ bài làm, gọi skill @cham-ngu-van-thcs và gửi điểm JSON về lại ứng dụng Luyện tập Ngữ văn.",
+  "version": "2.0.0",
+  "description": "Tự động mở Google Gemini, đính kèm PDF/ảnh trọn bộ bài làm, gọi skill @cham-ngu-van-thcs đúng 1 lần và gửi điểm JSON về lại ứng dụng.",
   "permissions": ["tabs", "storage", "unlimitedStorage", "scripting"],
   "host_permissions": [
     "https://gemini.google.com/*",
-    "https://*.vercel.app/*",
-    "https://*.run.app/*",
-    "https://*.web.app/*",
-    "https://*.firebaseapp.com/*",
-    "https://*.usercontent.goog/*",
+    "https://*/*",
     "http://localhost/*",
     "http://127.0.0.1/*"
   ],
@@ -20,16 +16,15 @@
   "content_scripts": [
     {
       "matches": [
-        "https://*.vercel.app/*",
-        "https://*.run.app/*",
-        "https://*.web.app/*",
-        "https://*.firebaseapp.com/*",
-        "https://*.usercontent.goog/*",
+        "https://*/*",
         "http://localhost/*",
         "http://127.0.0.1/*"
       ],
+      "exclude_matches": [
+        "https://gemini.google.com/*"
+      ],
       "js": ["app_bridge.js"],
-      "run_at": "document_idle",
+      "run_at": "document_start",
       "all_frames": true
     },
     {

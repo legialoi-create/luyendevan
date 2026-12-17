@@ -1,3 +1,4 @@
+import { PDFDocument } from 'pdf-lib';
 import {
   QUESTION_DEFINITIONS,
   type CriterionGrade,
@@ -211,27 +212,39 @@ export function saveGeminiSkillCommand(cmd: string): string {
   return normalized;
 }
 
-export function probeGeminiExtension(timeoutMs = 700): Promise<boolean> {
+export function probeGeminiExtension(timeoutMs = 1400): Promise<boolean> {
   if (typeof window === 'undefined') return Promise.resolve(false);
   return new Promise((resolve) => {
     let done = false;
+    const timers: number[] = [];
+
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      for (const id of timers) window.clearTimeout(id);
+      window.removeEventListener('message', onMsg);
+      resolve(ok);
+    };
+
     const onMsg = (event: MessageEvent) => {
       if (event.source !== window) return;
       const d = event.data;
       if (d && typeof d === 'object' && d.source === 'NGU_VAN_EXT' && d.type === 'EXTENSION_READY') {
-        done = true;
-        window.removeEventListener('message', onMsg);
-        resolve(true);
+        finish(true);
       }
     };
+
     window.addEventListener('message', onMsg);
     window.postMessage({ source: 'NGU_VAN_APP', type: 'PING_EXTENSION' }, '*');
-    setTimeout(() => {
-      if (!done) {
-        window.removeEventListener('message', onMsg);
-        resolve(false);
-      }
-    }, timeoutMs);
+    timers.push(
+      window.setTimeout(() => {
+        if (!done) window.postMessage({ source: 'NGU_VAN_APP', type: 'PING_EXTENSION' }, '*');
+      }, 300),
+      window.setTimeout(() => {
+        if (!done) window.postMessage({ source: 'NGU_VAN_APP', type: 'PING_EXTENSION' }, '*');
+      }, 750),
+      window.setTimeout(() => finish(false), timeoutMs)
+    );
   });
 }
 
@@ -342,10 +355,23 @@ export interface StitchedCompositeResult {
   extensionDataUrl: string;
   extensionFileExt: 'jpg' | 'png';
   pageCount: number;
+  rotatedPageCount: number;
   width: number;
   height: number;
   croppedBlankPercent: number;
   preservedNativeResolution: boolean;
+}
+
+export interface SubmissionPdfPackageResult {
+  blob: Blob;
+  dataUrl: string;
+  fileName: string;
+  totalPages: number;
+  photoPageCount: number;
+  studentPdfPageCount: number;
+  rotatedCount: number;
+  croppedBlankPercent: number;
+  byteSize: number;
 }
 
 function getOrderedImageAttachments(images: SubmissionImageMeta[]): SubmissionImageMeta[] {
@@ -355,6 +381,22 @@ function getOrderedImageAttachments(images: SubmissionImageMeta[]): SubmissionIm
   ]);
   return images
     .filter((img) => img.mimeType.startsWith('image/') && Boolean(img.url))
+    .slice()
+    .sort((a, b) => {
+      const ra = scopeRank.get(a.questionId) ?? 99;
+      const rb = scopeRank.get(b.questionId) ?? 99;
+      if (ra !== rb) return ra - rb;
+      return (a.pageOrder || 1) - (b.pageOrder || 1);
+    });
+}
+
+function getOrderedPdfAttachments(images: SubmissionImageMeta[]): SubmissionImageMeta[] {
+  const scopeRank = new Map<string, number>([
+    ['full_submission', 0],
+    ...QUESTION_DEFINITIONS.map((q, idx) => [q.id, idx + 1] as const),
+  ]);
+  return images
+    .filter((img) => img.mimeType === 'application/pdf' && Boolean(img.url))
     .slice()
     .sort((a, b) => {
       const ra = scopeRank.get(a.questionId) ?? 99;
@@ -400,6 +442,316 @@ async function loadImageElement(src: string, token: string): Promise<{
   }
 }
 
+function getSourceDimensions(source: HTMLImageElement | HTMLCanvasElement): {
+  width: number;
+  height: number;
+} {
+  if (source instanceof HTMLCanvasElement) {
+    return {
+      width: Math.max(1, source.width || 1),
+      height: Math.max(1, source.height || 1),
+    };
+  }
+  return {
+    width: Math.max(1, source.naturalWidth || source.width || 1),
+    height: Math.max(1, source.naturalHeight || source.height || 1),
+  };
+}
+
+function computeProfileModulationScore(values: Int32Array, start: number, end: number): number {
+  const count = end - start + 1;
+  if (count < 8) return 0;
+
+  // Smooth with [1, 2, 1] / 4 to suppress single-row noise
+  const smoothed = new Float32Array(count);
+  let sum = 0;
+  for (let i = 0; i < count; i++) {
+    const idx = start + i;
+    const prev = values[Math.max(start, idx - 1)];
+    const cur = values[idx];
+    const next = values[Math.min(end, idx + 1)];
+    const v = 0.25 * prev + 0.5 * cur + 0.25 * next;
+    smoothed[i] = v;
+    sum += v;
+  }
+
+  const mean = sum / count;
+  if (mean <= 0.15) return 0;
+
+  let sqDiff = 0;
+  let valleyCount = 0;
+  const valleyThresh = mean * 0.28;
+  for (let i = 0; i < count; i++) {
+    const d = smoothed[i] - mean;
+    sqDiff += d * d;
+    if (smoothed[i] <= valleyThresh) valleyCount++;
+  }
+  const stdDev = Math.sqrt(sqDiff / count);
+  const cv = stdDev / mean;
+  const valleyFrac = valleyCount / count;
+  return cv * (0.55 + valleyFrac);
+}
+
+/**
+ * Detects whether a handwritten notebook photo was captured sideways (±90 degrees).
+ * Compares horizontal vs vertical ink-line projection profiles inside the writing bounding box,
+ * ruled-line orientation, and left-margin alignment / red notebook margin to pick +90° (CW) vs -90° (270°).
+ * Leaves image at 0° whenever upright or ambiguous ("không thì để nguyên để chấm cho chính xác").
+ */
+function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
+  const natW = Math.max(1, img.naturalWidth || img.width || 1);
+  const natH = Math.max(1, img.naturalHeight || img.height || 1);
+  if (natW < 220 || natH < 220) return 0;
+
+  const maxDim = 512;
+  const scale = Math.min(1, maxDim / Math.max(natW, natH));
+  const aW = Math.max(32, Math.round(natW * scale));
+  const aH = Math.max(32, Math.round(natH * scale));
+
+  const aCanvas = document.createElement('canvas');
+  aCanvas.width = aW;
+  aCanvas.height = aH;
+  const aCtx = aCanvas.getContext('2d', { willReadFrequently: true });
+  if (!aCtx) return 0;
+
+  aCtx.fillStyle = '#FFFFFF';
+  aCtx.fillRect(0, 0, aW, aH);
+  aCtx.drawImage(img, 0, 0, aW, aH);
+
+  let pixels: Uint8ClampedArray;
+  try {
+    pixels = aCtx.getImageData(0, 0, aW, aH).data;
+  } catch {
+    return 0;
+  }
+
+  const totalPx = aW * aH;
+  const lum = new Float32Array(totalPx);
+  const sat = new Uint8Array(totalPx);
+  const redMargin = new Uint8Array(totalPx);
+
+  for (let i = 0, p = 0; i < totalPx; i++, p += 4) {
+    const r = pixels[p];
+    const g = pixels[p + 1];
+    const b = pixels[p + 2];
+    lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    sat[i] = Math.max(r, g, b) - Math.min(r, g, b);
+    if (r > g + 22 && r > b + 20 && r > 110) {
+      redMargin[i] = 1;
+    }
+  }
+
+  const cellSize = 16;
+  const gridW = Math.ceil(aW / cellSize);
+  const gridH = Math.ceil(aH / cellSize);
+  const cellMax = new Float32Array(gridW * gridH);
+
+  for (let gy = 0; gy < gridH; gy++) {
+    const y0 = gy * cellSize;
+    const y1 = Math.min(aH, y0 + cellSize);
+    for (let gx = 0; gx < gridW; gx++) {
+      const x0 = gx * cellSize;
+      const x1 = Math.min(aW, x0 + cellSize);
+      let mx = 0;
+      for (let y = y0; y < y1; y++) {
+        const rowOff = y * aW;
+        for (let x = x0; x < x1; x++) {
+          const v = lum[rowOff + x];
+          if (v > mx) mx = v;
+        }
+      }
+      cellMax[gy * gridW + gx] = mx;
+    }
+  }
+
+  const smoothBg = new Float32Array(gridW * gridH);
+  for (let gy = 0; gy < gridH; gy++) {
+    for (let gx = 0; gx < gridW; gx++) {
+      let mx = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = gy + dy;
+        if (ny < 0 || ny >= gridH) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = gx + dx;
+          if (nx < 0 || nx >= gridW) continue;
+          const v = cellMax[ny * gridW + nx];
+          if (v > mx) mx = v;
+        }
+      }
+      smoothBg[gy * gridW + gx] = mx;
+    }
+  }
+
+  const strokeMask = new Uint8Array(totalPx);
+  let totalStrokes = 0;
+  let minX = aW;
+  let maxX = -1;
+  let minY = aH;
+  let maxY = -1;
+
+  for (let y = 2; y < aH - 2; y++) {
+    const gy = y >> 4;
+    const rowOff = y * aW;
+    for (let x = 2; x < aW - 2; x++) {
+      const idx = rowOff + x;
+      const localBg = smoothBg[gy * gridW + (x >> 4)];
+      const contrast = localBg - lum[idx];
+      const dx = Math.abs(lum[idx + 1] - lum[idx - 1]);
+      const dy = Math.abs(lum[idx + aW] - lum[idx - aW]);
+      if ((dx >= 12 && dy >= 8) || contrast >= 34 || (sat[idx] >= 28 && contrast >= 15)) {
+        strokeMask[idx] = 1;
+        totalStrokes++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (totalStrokes < 80 || maxX - minX < 36 || maxY - minY < 36) {
+    return 0;
+  }
+
+  const rowInk = new Int32Array(aH);
+  const colInk = new Int32Array(aW);
+  for (let y = minY; y <= maxY; y++) {
+    const rowOff = y * aW;
+    for (let x = minX; x <= maxX; x++) {
+      if (strokeMask[rowOff + x]) {
+        rowInk[y]++;
+        colInk[x]++;
+      }
+    }
+  }
+
+  const rowScore = computeProfileModulationScore(rowInk, minY, maxY);
+  const colScore = computeProfileModulationScore(colInk, minX, maxX);
+  const isLandscape = natW > natH * 1.18;
+
+  const clearlySideways =
+    (colScore > rowScore * 1.42 && colScore >= 0.48) ||
+    (isLandscape && colScore > rowScore * 1.22 && colScore >= 0.42);
+
+  if (!clearlySideways) {
+    return 0;
+  }
+
+  // Decide +90° (CW: top of notebook is on the LEFT of image, left-margin is near bottom maxY)
+  // vs 270° (-90° CCW: top of notebook is on the RIGHT of image, left-margin is near top minY).
+  const boxH = Math.max(1, maxY - minY + 1);
+  const activeCols: number[] = [];
+  for (let x = minX; x <= maxX; x++) {
+    if (colInk[x] >= 3) activeCols.push(x);
+  }
+
+  // Group active columns into vertical text lines along X
+  const lineBands: Array<{ x0: number; x1: number }> = [];
+  if (activeCols.length > 0) {
+    let b0 = activeCols[0];
+    let b1 = activeCols[0];
+    for (let i = 1; i < activeCols.length; i++) {
+      if (activeCols[i] - b1 <= 6) {
+        b1 = activeCols[i];
+      } else {
+        lineBands.push({ x0: b0, x1: b1 });
+        b0 = activeCols[i];
+        b1 = activeCols[i];
+      }
+    }
+    lineBands.push({ x0: b0, x1: b1 });
+  }
+
+  const distFromBottomMaxY: number[] = [];
+  const distFromTopMinY: number[] = [];
+  for (const band of lineBands) {
+    let ly0 = aH;
+    let ly1 = -1;
+    for (let x = band.x0; x <= band.x1; x++) {
+      for (let y = minY; y <= maxY; y++) {
+        if (strokeMask[y * aW + x]) {
+          if (y < ly0) ly0 = y;
+          if (y > ly1) ly1 = y;
+        }
+      }
+    }
+    if (ly1 > ly0 && ly1 - ly0 >= boxH * 0.08) {
+      distFromBottomMaxY.push(maxY - ly1);
+      distFromTopMinY.push(ly0 - minY);
+    }
+  }
+
+  let cwScore = 0; // +90° (bottom maxY becomes left margin)
+  let ccwScore = 0; // 270° (top minY becomes left margin)
+
+  if (distFromBottomMaxY.length >= 2) {
+    const marginThresh = boxH * 0.14;
+    const cwAligned = distFromBottomMaxY.filter((d) => d <= marginThresh).length;
+    const ccwAligned = distFromTopMinY.filter((d) => d <= marginThresh).length;
+    if (cwAligned > ccwAligned) cwScore += 2;
+    else if (ccwAligned > cwAligned) ccwScore += 2;
+
+    const std = (arr: number[]) => {
+      const m = arr.reduce((a, b) => a + b, 0) / arr.length;
+      return Math.sqrt(arr.reduce((s, v) => s + (v - m) * (v - m), 0) / arr.length);
+    };
+    const stdCw = std(distFromBottomMaxY);
+    const stdCcw = std(distFromTopMinY);
+    if (stdCw + 4 < stdCcw) cwScore += 1.5;
+    else if (stdCcw + 4 < stdCw) ccwScore += 1.5;
+  }
+
+  // Check red vertical margin rule (in sideways image it runs horizontally near top vs bottom)
+  let redTop = 0;
+  let redBottom = 0;
+  const bandEdge = Math.max(8, Math.round(aH * 0.28));
+  for (let y = 4; y < bandEdge; y++) {
+    const rowOff = y * aW;
+    for (let x = minX; x <= maxX; x++) {
+      if (redMargin[rowOff + x]) redTop++;
+    }
+  }
+  for (let y = aH - bandEdge; y < aH - 4; y++) {
+    const rowOff = y * aW;
+    for (let x = minX; x <= maxX; x++) {
+      if (redMargin[rowOff + x]) redBottom++;
+    }
+  }
+  if (redBottom > redTop * 1.4 && redBottom > 18) cwScore += 2.5;
+  else if (redTop > redBottom * 1.4 && redTop > 18) ccwScore += 2.5;
+
+  // Mild tie-breaker: standard phone landscape capture most commonly puts top of page on left (+90° CW)
+  return ccwScore > cwScore + 0.5 ? 270 : 90;
+}
+
+function renderRotatedCanvasIfNeeded(
+  img: HTMLImageElement,
+  deg: 0 | 90 | 270
+): HTMLImageElement | HTMLCanvasElement {
+  if (deg === 0) return img;
+  const natW = Math.max(1, img.naturalWidth || img.width || 1);
+  const natH = Math.max(1, img.naturalHeight || img.height || 1);
+  const canvas = document.createElement('canvas');
+  canvas.width = natH;
+  canvas.height = natW;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return img;
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  if (deg === 90) {
+    ctx.translate(canvas.width, 0);
+    ctx.rotate(Math.PI / 2);
+  } else {
+    ctx.translate(0, canvas.height);
+    ctx.rotate(-Math.PI / 2);
+  }
+  ctx.drawImage(img, 0, 0, natW, natH);
+  ctx.restore();
+  return canvas;
+}
+
 interface TextSliceRect {
   sx: number;
   sy: number;
@@ -420,9 +772,8 @@ interface CroppedImageAnalysis {
  * crops outer empty margins (left/right/top/bottom) and collapses tall blank vertical bands
  * inside a page while keeping every written line at 100% native captured pixel resolution.
  */
-function extractCroppedTextSlices(img: HTMLImageElement): CroppedImageAnalysis {
-  const natW = Math.max(1, img.naturalWidth || img.width || 1);
-  const natH = Math.max(1, img.naturalHeight || img.height || 1);
+function extractCroppedTextSlices(source: HTMLImageElement | HTMLCanvasElement): CroppedImageAnalysis {
+  const { width: natW, height: natH } = getSourceDimensions(source);
   const originalArea = natW * natH;
   const fallback: CroppedImageAnalysis = {
     slices: [{ sx: 0, sy: 0, sw: natW, sh: natH }],
@@ -447,7 +798,7 @@ function extractCroppedTextSlices(img: HTMLImageElement): CroppedImageAnalysis {
 
   aCtx.fillStyle = '#FFFFFF';
   aCtx.fillRect(0, 0, aW, aH);
-  aCtx.drawImage(img, 0, 0, aW, aH);
+  aCtx.drawImage(source, 0, 0, aW, aH);
 
   let pixels: Uint8ClampedArray;
   try {
@@ -777,21 +1128,28 @@ export async function stitchSubmissionPackageToComposite(
   const loadedPages: Array<{
     meta: SubmissionImageMeta;
     label: string;
-    img: HTMLImageElement;
+    source: HTMLImageElement | HTMLCanvasElement;
+    rotatedDeg: 0 | 90 | 270;
     analysis: CroppedImageAnalysis;
     cleanup: () => void;
   }> = [];
 
   try {
+    let rotatedPageCount = 0;
     for (let i = 0; i < ordered.length; i++) {
       const meta = ordered[i];
       const loaded = await loadImageElement(meta.url, token);
       const scopeName = scopeTitleMap.get(meta.questionId) || meta.questionId;
-      const analysis = extractCroppedTextSlices(loaded.img);
+      const rotatedDeg = detectImageOrientation90(loaded.img);
+      if (rotatedDeg !== 0) rotatedPageCount++;
+      const oriented = renderRotatedCanvasIfNeeded(loaded.img, rotatedDeg);
+      const analysis = extractCroppedTextSlices(oriented);
+      const rotateTag = rotatedDeg !== 0 ? ' · đã xoay thẳng' : '';
       loadedPages.push({
         meta,
-        label: `4.${i + 1} · ẢNH BÀI LÀM (${i + 1}/${ordered.length}) · ${scopeName} (tờ ${meta.pageOrder || 1})`,
-        img: loaded.img,
+        label: `4.${i + 1} · ẢNH BÀI LÀM (${i + 1}/${ordered.length}) · ${scopeName} (tờ ${meta.pageOrder || 1}${rotateTag})`,
+        source: oriented,
+        rotatedDeg,
         analysis,
         cleanup: loaded.cleanup,
       });
@@ -853,7 +1211,6 @@ export async function stitchSubmissionPackageToComposite(
       Math.max(0, loadedPages.length - 1) * gapHeight;
 
     const rawPageHeights = loadedPages.map((p) => {
-      // Cap single page draw width at canvasWidth (2600px max), preserving exact 1:1 width when <= 2600px
       const baseScale = p.analysis.cropW > canvasWidth ? canvasWidth / p.analysis.cropW : 1;
       return Math.round(p.analysis.totalCropH * baseScale);
     });
@@ -901,13 +1258,11 @@ export async function stitchSubmissionPackageToComposite(
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
 
-    // Light slate canvas gutter
     ctx.fillStyle = '#E2E8F0';
     ctx.fillRect(0, 0, canvasWidth, canvasHeight);
 
     let y = 0;
 
-    // Draw all text sections cleanly at top of the composite image
     for (let i = 0; i < textSections.length; i++) {
       const sec = textSections[i];
 
@@ -936,7 +1291,6 @@ export async function stitchSubmissionPackageToComposite(
       y += bodyHeight + gapHeight;
     }
 
-    // Draw all cropped native-resolution student handwriting slices sequentially below
     for (let i = 0; i < drawnPages.length; i++) {
       const page = drawnPages[i];
 
@@ -954,11 +1308,10 @@ export async function stitchSubmissionPackageToComposite(
       for (let sIdx = 0; sIdx < page.slices.length; sIdx++) {
         const sl = page.slices[sIdx];
         const offsetX = Math.round((canvasWidth - sl.drawW) / 2);
-        ctx.drawImage(page.img, sl.sx, sl.sy, sl.sw, sl.sh, offsetX, y, sl.drawW, sl.drawH);
+        ctx.drawImage(page.source, sl.sx, sl.sy, sl.sw, sl.sh, offsetX, y, sl.drawW, sl.drawH);
         y += sl.drawH;
 
         if (sIdx < page.slices.length - 1) {
-          // Draw a thin clean dashed divider showing blank empty paper was trimmed here
           ctx.fillStyle = '#F8FAFC';
           ctx.fillRect(0, y, canvasWidth, sliceDividerH);
           ctx.save();
@@ -986,8 +1339,6 @@ export async function stitchSubmissionPackageToComposite(
       throw new Error('Không thể xuất ảnh ghép trọn bộ PNG.');
     }
 
-    // Deliver lossless PNG directly to Chrome extension when <= 6.5MB;
-    // otherwise use ultra-high-quality JPEG (0.94 -> 0.88) so handwriting stays razor sharp.
     let extensionDataUrl = '';
     let extensionFileExt: 'jpg' | 'png' = 'png';
     if (blob.size <= 6_500_000) {
@@ -1010,6 +1361,7 @@ export async function stitchSubmissionPackageToComposite(
       extensionDataUrl,
       extensionFileExt,
       pageCount: drawnPages.length,
+      rotatedPageCount,
       width: canvasWidth,
       height: canvasHeight,
       croppedBlankPercent,
@@ -1017,6 +1369,313 @@ export async function stitchSubmissionPackageToComposite(
     };
   } finally {
     for (const p of loadedPages) {
+      p.cleanup();
+    }
+  }
+}
+
+async function canvasToBytes(
+  canvas: HTMLCanvasElement,
+  mimeType: 'image/png' | 'image/jpeg',
+  quality?: number
+): Promise<Uint8Array> {
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob((b) => resolve(b), mimeType, quality)
+  );
+  if (!blob) {
+    throw new Error('Không thể mã hóa trang PDF từ Canvas.');
+  }
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+function renderA4TextPagesToCanvases(detail: SubmissionDetail): HTMLCanvasElement[] {
+  const pageW = 1654; // ~200 DPI A4 width
+  const pageH = 2339; // ~200 DPI A4 height
+  const padX = 72;
+  const topMargin = 64;
+  const bottomMargin = 64;
+  const maxContentY = pageH - bottomMargin;
+  const textMaxW = pageW - padX * 2;
+  const headerH = 54;
+  const bodyFont = '27px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  const headerFont = 'bold 28px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  const lineH = 40;
+  const blockPadY = 20;
+  const sectionGap = 24;
+
+  const measureCanvas = document.createElement('canvas');
+  const measureCtx = measureCanvas.getContext('2d');
+  if (!measureCtx) {
+    throw new Error('Trình duyệt không khởi tạo được Canvas dựng trang PDF.');
+  }
+  measureCtx.font = bodyFont;
+
+  const sections = buildTextSectionsForComposite(detail).map((sec) => ({
+    title: sec.title,
+    lines: wrapTextLines(measureCtx, sec.body, textMaxW),
+  }));
+
+  const pages: HTMLCanvasElement[] = [];
+
+  const createA4Page = (): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } => {
+    const pageCanvas = document.createElement('canvas');
+    pageCanvas.width = pageW;
+    pageCanvas.height = pageH;
+    const pageCtx = pageCanvas.getContext('2d');
+    if (!pageCtx) {
+      throw new Error('Trình duyệt không khởi tạo được trang PDF.');
+    }
+    pageCtx.fillStyle = '#FFFFFF';
+    pageCtx.fillRect(0, 0, pageW, pageH);
+    pages.push(pageCanvas);
+    return { canvas: pageCanvas, ctx: pageCtx };
+  };
+
+  let cur = createA4Page();
+  let y = topMargin;
+
+  for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+    const sec = sections[sIdx];
+    // Ensure section header + at least 2 lines fit on current page
+    if (y + headerH + blockPadY + lineH * 2 > maxContentY) {
+      cur = createA4Page();
+      y = topMargin;
+    }
+
+    const drawHeader = (titleText: string) => {
+      cur.ctx.fillStyle = sIdx === 0 ? '#1E3A8A' : '#1E293B';
+      cur.ctx.fillRect(padX, y, textMaxW, headerH);
+      cur.ctx.fillStyle = '#FFFFFF';
+      cur.ctx.font = headerFont;
+      cur.ctx.textBaseline = 'middle';
+      cur.ctx.fillText(titleText, padX + 20, y + headerH / 2);
+      y += headerH + blockPadY;
+    };
+
+    drawHeader(sec.title);
+
+    for (const line of sec.lines) {
+      if (y + lineH > maxContentY) {
+        cur = createA4Page();
+        y = topMargin;
+        drawHeader(`${sec.title} (tiếp)`);
+      }
+      if (line) {
+        cur.ctx.fillStyle = '#0F172A';
+        cur.ctx.font = bodyFont;
+        cur.ctx.textBaseline = 'top';
+        cur.ctx.fillText(line, padX + 12, y);
+      }
+      y += lineH;
+    }
+
+    y += sectionGap;
+  }
+
+  return pages;
+}
+
+/**
+ * Packages Student Info + Exam + Official Rubric + Typed Answers + All Auto-Rotated & Cropped
+ * Handwriting Photos + Any Student-Uploaded PDFs into ONE high-resolution PDF file for Gemini.
+ */
+export async function buildSubmissionGradingPdf(
+  detail: SubmissionDetail,
+  token: string
+): Promise<SubmissionPdfPackageResult> {
+  if (typeof document === 'undefined') {
+    throw new Error('Chức năng đóng gói PDF chỉ hoạt động trên trình duyệt.');
+  }
+
+  const orderedImages = getOrderedImageAttachments(detail.images || []);
+  const orderedPdfs = getOrderedPdfAttachments(detail.images || []);
+  const scopeTitleMap = new Map<string, string>(
+    QUESTION_DEFINITIONS.map((q) => [q.id, q.shortLabel])
+  );
+  scopeTitleMap.set('full_submission', 'Trọn bài');
+
+  const loadedImages: Array<{
+    meta: SubmissionImageMeta;
+    label: string;
+    source: HTMLImageElement | HTMLCanvasElement;
+    rotatedDeg: 0 | 90 | 270;
+    analysis: CroppedImageAnalysis;
+    cleanup: () => void;
+  }> = [];
+
+  try {
+    let rotatedCount = 0;
+    for (let i = 0; i < orderedImages.length; i++) {
+      const meta = orderedImages[i];
+      const loaded = await loadImageElement(meta.url, token);
+      const scopeName = scopeTitleMap.get(meta.questionId) || meta.questionId;
+      const rotatedDeg = detectImageOrientation90(loaded.img);
+      if (rotatedDeg !== 0) rotatedCount++;
+      const oriented = renderRotatedCanvasIfNeeded(loaded.img, rotatedDeg);
+      const analysis = extractCroppedTextSlices(oriented);
+      const rotateTag = rotatedDeg !== 0 ? ` · Đã tự xoay thẳng ${rotatedDeg === 90 ? '+90°' : '-90°'}` : '';
+      loadedImages.push({
+        meta,
+        label: `ẢNH BÀI LÀM (${i + 1}/${orderedImages.length}) · ${scopeName} · Tờ ${meta.pageOrder || 1}${rotateTag}`,
+        source: oriented,
+        rotatedDeg,
+        analysis,
+        cleanup: loaded.cleanup,
+      });
+    }
+
+    const totalOrigArea = loadedImages.reduce((sum, p) => sum + p.analysis.originalArea, 0);
+    const totalKeptArea = loadedImages.reduce((sum, p) => sum + p.analysis.keptArea, 0);
+    const croppedBlankPercent =
+      totalOrigArea > 0
+        ? Math.max(0, Math.min(90, Math.round((1 - totalKeptArea / totalOrigArea) * 100)))
+        : 0;
+
+    const textCanvases = renderA4TextPagesToCanvases(detail);
+
+    const buildPdfWithPhotoQuality = async (
+      maxPhotoWidth: number,
+      jpegQuality: number
+    ): Promise<{ bytes: Uint8Array; studentPdfPageCount: number }> => {
+      const pdfDoc = await PDFDocument.create();
+      const A4_W_PT = 595.28;
+      const A4_H_PT = 841.89;
+
+      // 1. Add crisp A4 text pages (Exam + Rubric + Typed answers)
+      for (const tc of textCanvases) {
+        const pngBytes = await canvasToBytes(tc, 'image/png');
+        const embedded = await pdfDoc.embedPng(pngBytes);
+        const page = pdfDoc.addPage([A4_W_PT, A4_H_PT]);
+        page.drawImage(embedded, { x: 0, y: 0, width: A4_W_PT, height: A4_H_PT });
+      }
+
+      // 2. Add each cropped, auto-rotated student handwriting page at native clarity
+      for (const item of loadedImages) {
+        const cropW = item.analysis.cropW;
+        const fitScale = cropW > maxPhotoWidth ? maxPhotoWidth / cropW : 1;
+        const pageCanvasW = Math.max(960, Math.min(maxPhotoWidth, Math.round(cropW * fitScale)));
+        const textScale = Math.max(1, Math.min(1.5, pageCanvasW / 1120));
+        const headerH = Math.round(44 * textScale);
+        const padX = Math.round(24 * textScale);
+        const sliceDividerH = Math.max(10, Math.round(12 * textScale));
+
+        const slices = item.analysis.slices.map((s) => ({
+          ...s,
+          drawW: Math.max(120, Math.round(s.sw * fitScale)),
+          drawH: Math.max(20, Math.round(s.sh * fitScale)),
+        }));
+        const bodyH =
+          slices.reduce((sum, s) => sum + s.drawH, 0) +
+          Math.max(0, slices.length - 1) * sliceDividerH;
+        const pageCanvasH = headerH + bodyH;
+
+        const pCanvas = document.createElement('canvas');
+        pCanvas.width = pageCanvasW;
+        pCanvas.height = pageCanvasH;
+        const pCtx = pCanvas.getContext('2d');
+        if (!pCtx) {
+          throw new Error('Trình duyệt không khởi tạo được trang ảnh PDF.');
+        }
+
+        pCtx.imageSmoothingEnabled = true;
+        pCtx.imageSmoothingQuality = 'high';
+        pCtx.fillStyle = '#FFFFFF';
+        pCtx.fillRect(0, 0, pageCanvasW, pageCanvasH);
+
+        pCtx.fillStyle = '#0F172A';
+        pCtx.fillRect(0, 0, pageCanvasW, headerH);
+        pCtx.fillStyle = '#FFFFFF';
+        pCtx.font = `bold ${Math.round(18 * textScale)}px system-ui, -apple-system, sans-serif`;
+        pCtx.textBaseline = 'middle';
+        pCtx.fillText(item.label, padX, headerH / 2);
+
+        let curY = headerH;
+        for (let sIdx = 0; sIdx < slices.length; sIdx++) {
+          const sl = slices[sIdx];
+          const offsetX = Math.round((pageCanvasW - sl.drawW) / 2);
+          pCtx.drawImage(item.source, sl.sx, sl.sy, sl.sw, sl.sh, offsetX, curY, sl.drawW, sl.drawH);
+          curY += sl.drawH;
+
+          if (sIdx < slices.length - 1) {
+            pCtx.fillStyle = '#F8FAFC';
+            pCtx.fillRect(0, curY, pageCanvasW, sliceDividerH);
+            pCtx.save();
+            pCtx.strokeStyle = '#94A3B8';
+            pCtx.lineWidth = 1.5;
+            pCtx.setLineDash([8, 8]);
+            pCtx.beginPath();
+            pCtx.moveTo(padX, curY + sliceDividerH / 2);
+            pCtx.lineTo(pageCanvasW - padX, curY + sliceDividerH / 2);
+            pCtx.stroke();
+            pCtx.restore();
+            curY += sliceDividerH;
+          }
+        }
+
+        const jpgBytes = await canvasToBytes(pCanvas, 'image/jpeg', jpegQuality);
+        const embedded = await pdfDoc.embedJpg(jpgBytes);
+        const pdfPageH = A4_W_PT * (pageCanvasH / pageCanvasW);
+        const page = pdfDoc.addPage([A4_W_PT, pdfPageH]);
+        page.drawImage(embedded, { x: 0, y: 0, width: A4_W_PT, height: pdfPageH });
+      }
+
+      // 3. Merge any student-uploaded PDF files directly into the grading PDF
+      let studentPdfPageCount = 0;
+      for (const pdfMeta of orderedPdfs) {
+        try {
+          const res = await fetch(
+            pdfMeta.url,
+            token && !pdfMeta.url.startsWith('data:') && !pdfMeta.url.startsWith('blob:')
+              ? { headers: { Authorization: `Bearer ${token}` } }
+              : undefined
+          );
+          if (!res.ok) continue;
+          const rawBytes = await res.arrayBuffer();
+          const studentPdf = await PDFDocument.load(rawBytes, { ignoreEncryption: true });
+          const indices = studentPdf.getPageIndices();
+          if (indices.length > 0) {
+            const copied = await pdfDoc.copyPages(studentPdf, indices);
+            for (const p of copied) {
+              pdfDoc.addPage(p);
+            }
+            studentPdfPageCount += copied.length;
+          }
+        } catch (err) {
+          console.warn('Could not merge student uploaded PDF attachment:', pdfMeta.id, err);
+        }
+      }
+
+      const bytes = await pdfDoc.save();
+      return { bytes, studentPdfPageCount };
+    };
+
+    // Pass 1: Maximum native resolution up to 2600px at JPEG 0.92
+    let built = await buildPdfWithPhotoQuality(2600, 0.92);
+
+    // Pass 2 (rare 12+ page edge case): stay comfortably under Chrome runtime message / Gemini transfer caps (~9.5 MB)
+    if (built.bytes.byteLength > 9_500_000) {
+      built = await buildPdfWithPhotoQuality(1900, 0.85);
+    }
+
+    const pdfCopy = new Uint8Array(built.bytes);
+    const blob = new Blob([pdfCopy.buffer], { type: 'application/pdf' });
+    const dataUrl = await blobToDataUrl(blob);
+    const safeStudent = detail.studentName.replace(/\s+/g, '_');
+    const fileName = `${detail.className}_${safeStudent}_tron_bo_bai_lam.pdf`;
+
+    return {
+      blob,
+      dataUrl,
+      fileName,
+      totalPages: textCanvases.length + loadedImages.length + built.studentPdfPageCount,
+      photoPageCount: loadedImages.length,
+      studentPdfPageCount: built.studentPdfPageCount,
+      rotatedCount,
+      croppedBlankPercent,
+      byteSize: blob.size,
+    };
+  } finally {
+    for (const p of loadedImages) {
       p.cleanup();
     }
   }

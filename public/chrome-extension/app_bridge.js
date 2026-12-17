@@ -1,120 +1,143 @@
-const EXT_VERSION = '1.0.4';
+(function () {
+  if (window.__NGUVAN_APP_BRIDGE_INSTALLED__) return;
+  window.__NGUVAN_APP_BRIDGE_INSTALLED__ = true;
 
-function postToPage(type, extra = {}) {
-  window.postMessage(
-    {
-      source: 'NGU_VAN_EXT',
-      type,
-      version: EXT_VERSION,
-      ...extra,
-    },
-    '*'
-  );
-}
+  const EXT_VERSION = '2.0.0';
+  const dispatchedJobIds = new Set();
 
-function isRuntimeAvailable() {
-  try {
-    return Boolean(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
-  } catch {
-    return false;
+  function postToPage(type, extra = {}) {
+    window.postMessage(
+      {
+        source: 'NGU_VAN_EXT',
+        type,
+        version: EXT_VERSION,
+        ...extra,
+      },
+      '*'
+    );
   }
-}
 
-// Announce presence proactively and respond to page pings
-if (isRuntimeAvailable()) {
-  postToPage('EXTENSION_READY');
-}
+  function isRuntimeAvailable() {
+    try {
+      return Boolean(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
 
-window.addEventListener('message', (event) => {
-  if (event.source !== window) return;
-  const data = event.data;
-  if (!data || typeof data !== 'object' || data.source !== 'NGU_VAN_APP') return;
-
-  if (data.type === 'PING_EXTENSION') {
+  function announceReady() {
     if (isRuntimeAvailable()) {
       postToPage('EXTENSION_READY');
     } else {
       postToPage('EXTENSION_STALE');
     }
-    return;
   }
 
-  if (data.type === 'START_GEMINI_SKILL_GRADE') {
-    if (!isRuntimeAvailable()) {
-      postToPage('JOB_START_FAILED', {
-        jobId: data.jobId,
-        error:
-          'Tiện ích vừa được cập nhật/tải lại. Cô/thầy bấm F5 tải lại trang web này rồi bấm lại nút 1 chạm nhé!',
-      });
+  announceReady();
+  window.addEventListener('DOMContentLoaded', announceReady);
+  window.addEventListener('load', announceReady);
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object' || data.source !== 'NGU_VAN_APP') return;
+
+    if (data.type === 'PING_EXTENSION') {
+      announceReady();
       return;
     }
 
-    try {
-      chrome.runtime.sendMessage(
-        {
-          type: 'START_GEMINI_JOB',
-          payload: {
-            jobId: data.jobId,
-            submissionId: data.submissionId,
-            studentName: data.studentName,
-            geminiUrl: data.geminiUrl,
-            skillCommand: data.skillCommand,
-            promptText: data.promptText,
-            imageDataUrl: data.imageDataUrl,
-            imageFileName: data.imageFileName,
-          },
-        },
-        (response) => {
-          if (chrome.runtime.lastError || !response?.ok) {
-            postToPage('JOB_START_FAILED', {
-              jobId: data.jobId,
-              error:
-                chrome.runtime.lastError?.message ||
-                response?.error ||
-                'Không thể khởi động tiện ích Chrome.',
-            });
-          } else {
-            postToPage('JOB_STARTED', { jobId: data.jobId });
-          }
-        }
-      );
-    } catch (err) {
-      postToPage('JOB_START_FAILED', {
-        jobId: data.jobId,
-        error:
-          err instanceof Error && err.message.includes('context invalidated')
-            ? 'Tiện ích vừa được tải lại. Cô/thầy bấm F5 tải lại trang web này rồi bấm lại nhé!'
-            : err?.message || 'Không gửi được lệnh tới tiện ích Chrome.',
-      });
-    }
-  }
-});
-
-if (isRuntimeAvailable()) {
-  try {
-    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-      if (!message || typeof message !== 'object') return;
-
-      if (message.type === 'DELIVER_GEMINI_RESULT') {
-        postToPage('GEMINI_SKILL_RESULT', {
-          jobId: message.jobId,
-          submissionId: message.submissionId,
-          rawText: message.rawText,
+    if (data.type === 'START_GEMINI_SKILL_GRADE') {
+      if (!isRuntimeAvailable()) {
+        postToPage('JOB_START_FAILED', {
+          jobId: data.jobId,
+          error:
+            'Tiện ích vừa được cập nhật/tải lại. Cô/thầy bấm F5 tải lại trang web này rồi bấm lại "AI chấm" nhé!',
         });
-        sendResponse({ ok: true });
         return;
       }
 
-      if (message.type === 'DELIVER_GEMINI_ERROR') {
-        postToPage('GEMINI_SKILL_ERROR', {
-          jobId: message.jobId,
-          submissionId: message.submissionId,
-          error: message.error,
-        });
-        sendResponse({ ok: true });
+      if (data.jobId && dispatchedJobIds.has(data.jobId)) {
+        return;
       }
-    });
-  } catch {
-    // Ignore stale runtime
+      if (data.jobId) {
+        dispatchedJobIds.add(data.jobId);
+      }
+
+      try {
+        const fileDataUrl = data.fileDataUrl || data.imageDataUrl || '';
+        const fileName = data.fileName || data.imageFileName || 'bai_lam_tron_bo.pdf';
+        const fileMimeType = data.fileMimeType || 'application/pdf';
+
+        chrome.runtime.sendMessage(
+          {
+            type: 'START_GEMINI_JOB',
+            payload: {
+              jobId: data.jobId,
+              submissionId: data.submissionId,
+              studentName: data.studentName,
+              geminiUrl: data.geminiUrl,
+              skillCommand: data.skillCommand,
+              promptText: data.promptText,
+              fileDataUrl,
+              fileName,
+              fileMimeType,
+            },
+          },
+          (response) => {
+            if (chrome.runtime.lastError || !response?.ok) {
+              if (data.jobId) dispatchedJobIds.delete(data.jobId);
+              postToPage('JOB_START_FAILED', {
+                jobId: data.jobId,
+                error:
+                  chrome.runtime.lastError?.message ||
+                  response?.error ||
+                  'Không thể khởi động tiện ích Chrome.',
+              });
+            } else {
+              postToPage('JOB_STARTED', { jobId: data.jobId });
+            }
+          }
+        );
+      } catch (err) {
+        if (data.jobId) dispatchedJobIds.delete(data.jobId);
+        postToPage('JOB_START_FAILED', {
+          jobId: data.jobId,
+          error:
+            err instanceof Error && err.message.includes('context invalidated')
+              ? 'Tiện ích vừa được tải lại. Cô/thầy bấm F5 tải lại trang web này rồi bấm lại nhé!'
+              : err?.message || 'Không gửi được lệnh tới tiện ích Chrome.',
+        });
+      }
+    }
+  });
+
+  if (isRuntimeAvailable()) {
+    try {
+      chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+        if (!message || typeof message !== 'object') return;
+
+        if (message.type === 'DELIVER_GEMINI_RESULT') {
+          postToPage('GEMINI_SKILL_RESULT', {
+            jobId: message.jobId,
+            submissionId: message.submissionId,
+            rawText: message.rawText,
+          });
+          sendResponse({ ok: true });
+          return;
+        }
+
+        if (message.type === 'DELIVER_GEMINI_ERROR') {
+          postToPage('GEMINI_SKILL_ERROR', {
+            jobId: message.jobId,
+            submissionId: message.submissionId,
+            error: message.error,
+          });
+          sendResponse({ ok: true });
+        }
+      });
+    } catch {
+      // Ignore stale runtime
+    }
   }
-}
+})();

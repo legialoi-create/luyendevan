@@ -1416,7 +1416,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   void downloadChromeExtensionZip()
                     .then(() =>
                       setPortalNotice(
-                        'Đã tải gói nguvan_gemini_skill_extension.zip. Giải nén rồi tải vào chrome://extensions để bật nút 1 chạm.'
+                        'Đã tải gói nguvan_gemini_skill_extension.zip (v2.0.0). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục) rồi tải vào chrome://extensions.'
                       )
                     )
                     .finally(() => setDownloadingExtZip(false));
@@ -1708,7 +1708,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       void downloadChromeExtensionZip()
                         .then(() =>
                           setGemSetupFeedback(
-                            'Đã tải nguvan_gemini_skill_extension.zip! Làm theo 3 bước: (1) Giải nén ZIP -> (2) Mở chrome://extensions bật Developer mode -> (3) Bấm Load unpacked chọn thư mục vừa giải nén rồi F5 trang này.'
+                            'Đã tải nguvan_gemini_skill_extension.zip (v2.0.0)! Lưu ý: Giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục này) -> mở chrome://extensions bật Developer mode -> Load unpacked -> F5 trang này.'
                           )
                         )
                         .catch((err) =>
@@ -1730,12 +1730,14 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 </div>
 
                 <ol className="text-xs text-blue-950 space-y-1 list-decimal list-inside">
-                  <li>Giải nén tệp <strong>nguvan_gemini_skill_extension.zip</strong> thành một thư mục.</li>
+                  <li>
+                    Giải nén tệp <strong>nguvan_gemini_skill_extension.zip</strong> vào <strong>thư mục cố định</strong> (ví dụ <code className="px-1 py-0.5 bg-white rounded border border-blue-200">D:\NguVanExtension</code> hoặc <code className="px-1 py-0.5 bg-white rounded border border-blue-200">Documents\NguVanExtension</code> — <strong>không xóa thư mục</strong> sau khi cài để hôm sau không bị mất).
+                  </li>
                   <li>
                     Mở tab Chrome mới vào <code className="px-1 py-0.5 bg-white rounded border border-blue-200">chrome://extensions</code>, bật <strong>Chế độ dành cho nhà phát triển (Developer mode)</strong> ở góc phải.
                   </li>
                   <li>
-                    Bấm <strong>Tải tiện ích đã giải nén (Load unpacked)</strong> chọn thư mục vừa giải nén, rồi bấm <strong>F5</strong> tải lại trang quản trị này.
+                    Bấm <strong>Tải tiện ích đã giải nén (Load unpacked)</strong> chọn thư mục vừa giải nén (nếu đã cài bản cũ thì xóa bản cũ trước), rồi bấm <strong>F5</strong> tải lại trang quản trị này.
                   </li>
                 </ol>
               </div>
