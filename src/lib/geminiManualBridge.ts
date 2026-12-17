@@ -9,6 +9,12 @@ import {
   type SubmissionImageMeta,
 } from '../types.ts';
 import { buildUncompressedZipBlob } from './zipBuilder.ts';
+import {
+  extractDriveFileIdFromUrl,
+  fetchFileFromDriveViaAppsScript,
+  isDriveStorageConfigured,
+  isExternalHttpUrl,
+} from './driveStorage.ts';
 
 const GEMINI_GEM_URL_STORAGE_KEY = 'nguvan_gemini_gem_url_v1';
 const GEMINI_SKILL_CMD_STORAGE_KEY = 'nguvan_gemini_skill_cmd_v1';
@@ -406,15 +412,31 @@ function getOrderedPdfAttachments(images: SubmissionImageMeta[]): SubmissionImag
     });
 }
 
-async function loadImageElement(src: string, token: string): Promise<{
+async function loadImageElement(
+  metaOrSrc: string | SubmissionImageMeta,
+  token: string
+): Promise<{
   img: HTMLImageElement;
   cleanup: () => void;
 }> {
+  const src = typeof metaOrSrc === 'string' ? metaOrSrc : metaOrSrc.url || '';
+  const explicitDriveId = typeof metaOrSrc === 'string' ? undefined : metaOrSrc.driveFileId;
+  const driveId = explicitDriveId || extractDriveFileIdFromUrl(src);
+
   let finalSrc = src;
   let objectUrl: string | null = null;
 
-  if (!src.startsWith('data:') && !src.startsWith('blob:')) {
-    const res = await fetch(src, token ? { headers: { Authorization: `Bearer ${token}` } } : undefined);
+  if (driveId && isDriveStorageConfigured()) {
+    // Always fetch Drive-hosted files via Apps Script so Canvas getImageData() never taints or hits Drive CORS!
+    const fetched = await fetchFileFromDriveViaAppsScript(driveId);
+    objectUrl = URL.createObjectURL(fetched.blob);
+    finalSrc = objectUrl;
+  } else if (!src.startsWith('data:') && !src.startsWith('blob:')) {
+    const fetchOpts =
+      token && !isExternalHttpUrl(src)
+        ? { headers: { Authorization: `Bearer ${token}` } }
+        : undefined;
+    const res = await fetch(src, fetchOpts);
     if (!res.ok) {
       throw new Error('Không thể tải ảnh gốc để ghép.');
     }
@@ -1138,7 +1160,7 @@ export async function stitchSubmissionPackageToComposite(
     let rotatedPageCount = 0;
     for (let i = 0; i < ordered.length; i++) {
       const meta = ordered[i];
-      const loaded = await loadImageElement(meta.url, token);
+      const loaded = await loadImageElement(meta, token);
       const scopeName = scopeTitleMap.get(meta.questionId) || meta.questionId;
       const rotatedDeg = detectImageOrientation90(loaded.img);
       if (rotatedDeg !== 0) rotatedPageCount++;
@@ -1507,7 +1529,7 @@ export async function buildSubmissionGradingPdf(
     let rotatedCount = 0;
     for (let i = 0; i < orderedImages.length; i++) {
       const meta = orderedImages[i];
-      const loaded = await loadImageElement(meta.url, token);
+      const loaded = await loadImageElement(meta, token);
       const scopeName = scopeTitleMap.get(meta.questionId) || meta.questionId;
       const rotatedDeg = detectImageOrientation90(loaded.img);
       if (rotatedDeg !== 0) rotatedCount++;
@@ -1623,14 +1645,24 @@ export async function buildSubmissionGradingPdf(
       let studentPdfPageCount = 0;
       for (const pdfMeta of orderedPdfs) {
         try {
-          const res = await fetch(
-            pdfMeta.url,
-            token && !pdfMeta.url.startsWith('data:') && !pdfMeta.url.startsWith('blob:')
-              ? { headers: { Authorization: `Bearer ${token}` } }
-              : undefined
-          );
-          if (!res.ok) continue;
-          const rawBytes = await res.arrayBuffer();
+          const pdfDriveId = pdfMeta.driveFileId || extractDriveFileIdFromUrl(pdfMeta.url);
+          let rawBytes: ArrayBuffer;
+          if (pdfDriveId && isDriveStorageConfigured()) {
+            const fetched = await fetchFileFromDriveViaAppsScript(pdfDriveId);
+            rawBytes = await fetched.blob.arrayBuffer();
+          } else {
+            const res = await fetch(
+              pdfMeta.url,
+              token &&
+                !pdfMeta.url.startsWith('data:') &&
+                !pdfMeta.url.startsWith('blob:') &&
+                !isExternalHttpUrl(pdfMeta.url)
+                ? { headers: { Authorization: `Bearer ${token}` } }
+                : undefined
+            );
+            if (!res.ok) continue;
+            rawBytes = await res.arrayBuffer();
+          }
           const studentPdf = await PDFDocument.load(rawBytes, { ignoreEncryption: true });
           const indices = studentPdf.getPageIndices();
           if (indices.length > 0) {

@@ -14,11 +14,13 @@ import {
   Eye,
   FileCheck2,
   FileSpreadsheet,
+  HardDrive,
   LayoutDashboard,
   Loader2,
   LogOut,
   Plus,
   Puzzle,
+  RefreshCw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -34,10 +36,20 @@ import {
   checkLocalSeedAvailable,
   getExamImageStorageStatsFirestore,
   purgeExamPendingImagesAdminFirestore,
+  syncDriveGradesToFirestoreAdminFirestore,
   syncLocalSqliteSeedToFirestore,
   type ExamImageStorageSummary,
   type LocalSeedCheckResult,
 } from '../../lib/firestoreStore.ts';
+import {
+  DEFAULT_DRIVE_SCRIPT_URL,
+  DRIVE_ROOT_FOLDER_NAME,
+  getEffectiveDriveScriptUrl,
+  GOOGLE_APPS_SCRIPT_CODE,
+  pingGoogleDriveAppsScript,
+  sanitizeDriveScriptUrl,
+  saveLocalDriveScriptUrlOverride,
+} from '../../lib/driveStorage.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
 import {
   copyTextToClipboard,
@@ -67,6 +79,7 @@ interface UngradedSubmissionRow {
   submitted_at: string;
   confirmed_at: string | null;
   pending_image_count: number;
+  storage_repo?: 'google_drive' | 'firestore' | 'mixed' | 'none';
   error_message: string | null;
   has_ai_alert?: boolean;
   integrity_alert_label?: string | null;
@@ -101,6 +114,7 @@ interface DashboardData {
     ai_retry_count?: number;
     next_ai_retry_at?: string | null;
     pending_image_count?: number;
+    storage_repo?: 'google_drive' | 'firestore' | 'mixed' | 'none';
     error_message?: string | null;
     has_ai_alert?: boolean;
     integrity_alert_label?: string | null;
@@ -122,6 +136,7 @@ interface SubmissionRow {
   next_ai_retry_at?: string | null;
   last_ai_retry_at?: string | null;
   pending_image_count?: number;
+  storage_repo?: 'google_drive' | 'firestore' | 'mixed' | 'none';
   error_message?: string | null;
   has_ai_alert?: boolean;
   integrity_alert_label?: string | null;
@@ -152,6 +167,31 @@ function statusVietnamese(status: string): string {
     default:
       return 'Chưa chấm · Chờ GV chấm';
   }
+}
+
+function renderStorageRepoBadge(repo?: string) {
+  if (repo === 'google_drive') {
+    return (
+      <span className="mt-1 inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-semibold">
+        Kho Drive
+      </span>
+    );
+  }
+  if (repo === 'mixed') {
+    return (
+      <span className="mt-1 inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-semibold">
+        Kho Drive + Firestore
+      </span>
+    );
+  }
+  if (repo === 'firestore') {
+    return (
+      <span className="mt-1 inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px] font-semibold">
+        Kho Firestore
+      </span>
+    );
+  }
+  return null;
 }
 
 export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps) {
@@ -204,6 +244,16 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [examToEndImages, setExamToEndImages] = useState<ExamImageStorageSummary | null>(null);
   const [purgingExamImages, setPurgingExamImages] = useState(false);
   const [purgeExamImagesErr, setPurgeExamImagesErr] = useState<string | null>(null);
+
+  // Google Drive 15 GB Web App Storage & Backup Grade Repo State (never stored in Firestore)
+  const [driveUrlInput, setDriveUrlInput] = useState(() => getEffectiveDriveScriptUrl());
+  const [driveTesting, setDriveTesting] = useState(false);
+  const [copiedDriveScript, setCopiedDriveScript] = useState(false);
+  const [driveFeedback, setDriveFeedback] = useState<{
+    tone: 'success' | 'warning' | 'danger';
+    text: string;
+  } | null>(null);
+  const [syncingDriveToFs, setSyncingDriveToFs] = useState(false);
 
   const unmountedRef = useRef(false);
 
@@ -688,11 +738,14 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                             <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                             <span>{statusVietnamese(item.status)}</span>
                           </span>
-                          {item.has_ai_alert && (
-                            <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
-                              {item.integrity_alert_label || 'Cảnh báo sử dụng AI'}
-                            </span>
-                          )}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {renderStorageRepoBadge(item.storage_repo)}
+                            {item.has_ai_alert && (
+                              <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                                {item.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-right">
                           <button
@@ -861,11 +914,14 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                             <span className={isUngraded ? 'text-red-700 font-bold' : 'text-emerald-700'}>
                               {statusVietnamese(s.status)}
                             </span>
-                            {s.has_ai_alert && (
-                              <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
-                                {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
-                              </span>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {renderStorageRepoBadge(s.storage_repo)}
+                              {s.has_ai_alert && (
+                                <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                                  {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2.5 px-4 text-right">
                             <button
@@ -1089,11 +1145,14 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                             <p className={isUngraded ? 'text-red-700 font-bold' : 'text-emerald-700'}>
                               {statusVietnamese(s.status)}
                             </p>
-                            {s.has_ai_alert && (
-                              <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
-                                {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
-                              </span>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {renderStorageRepoBadge(s.storage_repo)}
+                              {s.has_ai_alert && (
+                                <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
+                                  {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-right">
                             <div className="inline-flex items-center justify-end gap-1.5">
@@ -1358,6 +1417,47 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               </div>
             )}
 
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="space-y-1">
+                <p className="text-sm font-bold text-slate-900">
+                  Đồng bộ 2 kho: Kho Google Drive &harr; Firebase Firestore
+                </p>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Hệ thống tự động gộp và hiển thị điểm của <strong>cả 2 kho</strong> (Kho cũ trên Firestore + Kho mới trên Google Drive của Gmail khác). Nếu giáo viên chấm điểm khi Firestore hết hạn mức, điểm sẽ lưu an toàn sang <strong>Kho Google Drive</strong> trước và có thể đồng bộ ngược về Firestore bất cứ lúc nào khi hạn mức mở lại.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={syncingDriveToFs}
+                onClick={() => {
+                  setSyncingDriveToFs(true);
+                  setDriveFeedback(null);
+                  void syncDriveGradesToFirestoreAdminFirestore()
+                    .then(async (res) => {
+                      setPortalNotice(
+                        `Đã kiểm tra ${res.totalDriveSubmissions} bài trên Kho Google Drive và đồng bộ ${res.syncedCount} bài/điểm mới nhất về Firestore.`
+                      );
+                      await refreshCore();
+                    })
+                    .catch((err) => {
+                      setDriveFeedback({
+                        tone: 'warning',
+                        text: err instanceof Error ? err.message : 'Chưa thể đồng bộ từ Kho Drive về Firestore.',
+                      });
+                    })
+                    .finally(() => setSyncingDriveToFs(false));
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {syncingDriveToFs ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
+                ) : (
+                  <RefreshCw className="w-4 h-4 text-blue-700" />
+                )}
+                <span>Đồng bộ điểm từ Kho Drive về Firestore</span>
+              </button>
+            </div>
+
             <div className="pt-1">
               <button
                 type="button"
@@ -1370,86 +1470,267 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
-            <div className="space-y-1">
-              <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-                <Sparkles className="w-5 h-5 text-blue-700" />
-                Chấm bài bằng Skill trên Google Gemini
-              </h2>
-              <p className="text-sm text-slate-600 leading-relaxed">
-                Mọi bài học sinh nộp đều chờ giáo viên chấm. Khi mở từng bài, bấm nút <strong>AI chấm</strong> để Tiện ích Chrome tự mở Gemini, dán ảnh trọn bộ, gọi <strong>{skillCmdInput}</strong> và tự kéo kết quả JSON về cho giáo viên duyệt.
-              </p>
+          <div className="space-y-6">
+            {/* Google Drive 15 GB Storage & Backup Grade Repo Card (NO Firestore config reads/writes) */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <div className="space-y-1.5">
+                <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                  <HardDrive className="w-5 h-5 text-emerald-700 shrink-0" />
+                  <span>Kho lưu trữ ảnh &amp; điểm Google Drive (15 GB miễn phí)</span>
+                </h2>
+                <p className="text-sm text-slate-600 leading-relaxed">
+                  Đường dẫn Google Apps Script mặc định được <strong>gắn cứng trực tiếp vào mã nguồn</strong> (<code className="text-xs px-1 py-0.5 bg-slate-100 rounded">src/lib/driveStorage.ts</code>) và bật sẵn (<strong>không đọc/ghi cấu hình qua Firestore</strong>). Mọi ảnh bài làm và bảng điểm dự phòng (<code className="text-xs px-1 py-0.5 bg-slate-100 rounded">BangDiem_KhoDrive.csv</code>) có thể lưu sang <strong>Google Drive của một Gmail khác</strong> để giảm ~99% hạn mức Firestore và vẫn chấm lưu điểm bình thường ngay cả khi Firestore hết quota.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {getEffectiveDriveScriptUrl() ? (
+                  <span className="inline-flex items-center px-3 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold">
+                    Đang bật mặc định (Google Drive)
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center px-3 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
+                    Chưa gắn link /exec — đang nén dự phòng 150–200 KB vào Firestore
+                  </span>
+                )}
+                {!sanitizeDriveScriptUrl(DEFAULT_DRIVE_SCRIPT_URL) && sanitizeDriveScriptUrl(driveUrlInput) && (
+                  <span className="text-xs text-blue-800 font-medium">
+                    Đang chạy link lưu thử trên máy này (hãy dán vào DEFAULT_DRIVE_SCRIPT_URL để mọi học sinh cùng dùng)
+                  </span>
+                )}
+              </div>
+
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <p className="text-xs sm:text-sm font-bold text-slate-900">
+                  Mã Google Apps Script đang kết nối (dùng khi triển khai trên Gmail khác hoặc cập nhật lại):
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void copyTextToClipboard(GOOGLE_APPS_SCRIPT_CODE)
+                        .then(() => {
+                          setCopiedDriveScript(true);
+                          setDriveFeedback({
+                            tone: 'success',
+                            text: 'Đã sao chép toàn bộ mã Google Apps Script (Code.gs). Hãy mở script.google.com trên tài khoản Gmail muốn chứa kho bài làm, dán vào và Deploy dạng Web App (Execute as: Me, Anyone).',
+                          });
+                          setTimeout(() => setCopiedDriveScript(false), 2500);
+                        })
+                        .catch((err) =>
+                          setDriveFeedback({
+                            tone: 'danger',
+                            text: err instanceof Error ? err.message : 'Không thể sao chép mã Apps Script.',
+                          })
+                        );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold cursor-pointer"
+                  >
+                    {copiedDriveScript ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                    <span>{copiedDriveScript ? 'Đã sao chép mã' : 'Sao chép mã Apps Script'}</span>
+                  </button>
+                  <a
+                    href="https://script.google.com"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 text-xs sm:text-sm font-semibold"
+                  >
+                    <span>Mở script.google.com</span>
+                    <ExternalLink className="w-4 h-4" />
+                  </a>
+                </div>
+
+                <details className="text-xs text-slate-700">
+                  <summary className="font-semibold cursor-pointer hover:text-slate-900 select-none">
+                    Xem / chép thủ công mã Apps Script (thư mục {DRIVE_ROOT_FOLDER_NAME})
+                  </summary>
+                  <textarea
+                    readOnly
+                    rows={10}
+                    value={GOOGLE_APPS_SCRIPT_CODE}
+                    className="mt-2 w-full p-3 rounded-xl border border-slate-300 bg-white font-mono text-[11px] text-slate-800 leading-relaxed focus:outline-none"
+                  />
+                </details>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-800">
+                  Đường dẫn Web app Google Apps Script (/exec) —{' '}
+                  {sanitizeDriveScriptUrl(DEFAULT_DRIVE_SCRIPT_URL)
+                    ? 'Mặc định đã gắn sẵn trong mã nguồn'
+                    : 'Dán đường dẫn .../exec để kiểm tra ngay'}
+                </label>
+                <input
+                  type="url"
+                  value={driveUrlInput}
+                  onChange={(e) => setDriveUrlInput(e.target.value)}
+                  placeholder="https://script.google.com/macros/s/.../exec"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 font-mono text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={driveTesting}
+                    onClick={() => {
+                      const clean = sanitizeDriveScriptUrl(driveUrlInput);
+                      if (!clean) {
+                        setDriveFeedback({
+                          tone: 'warning',
+                          text: 'Vui lòng nhập đúng đường dẫn https://script.google.com/macros/s/.../exec trước khi kiểm tra.',
+                        });
+                        return;
+                      }
+                      setDriveTesting(true);
+                      setDriveFeedback(null);
+                      void pingGoogleDriveAppsScript(clean)
+                        .then((info) => {
+                          setDriveFeedback({
+                            tone: 'success',
+                            text: `Kết nối thành công tới Google Drive${info.ownerEmail ? ` (Gmail: ${info.ownerEmail})` : ''}! Thư mục lưu trữ: "${info.folderName}" (${info.version || 'v2'}).`,
+                          });
+                        })
+                        .catch((err) => {
+                          setDriveFeedback({
+                            tone: 'danger',
+                            text:
+                              err instanceof Error
+                                ? err.message
+                                : 'Không kết nối được tới Google Apps Script.',
+                          });
+                        })
+                        .finally(() => setDriveTesting(false));
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
+                  >
+                    {driveTesting ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-emerald-700" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                    )}
+                    <span>Kiểm tra kết nối</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const saved = saveLocalDriveScriptUrlOverride(driveUrlInput);
+                      setDriveUrlInput(saved);
+                      if (saved) {
+                        setDriveFeedback({
+                          tone: 'success',
+                          text: 'Đã lưu tạm trên trình duyệt này & bật kho Google Drive (không ghi Firestore). Để mọi học sinh tự động lưu vào Gmail này, hãy dán link /exec vào DEFAULT_DRIVE_SCRIPT_URL trong src/lib/driveStorage.ts và build/deploy lại.',
+                        });
+                        void refreshCore();
+                      } else {
+                        setDriveFeedback({
+                          tone: 'warning',
+                          text: 'Đã xóa link thử trên máy này (hoặc link không hợp lệ). Hệ thống dùng link mặc định trong mã nguồn.',
+                        });
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-bold cursor-pointer"
+                  >
+                    <CloudUpload className="w-4 h-4" />
+                    <span>Lưu trên máy &amp; Bật Drive</span>
+                  </button>
+                </div>
+              </div>
+
+              {driveFeedback && (
+                <div
+                  className={`p-3 rounded-xl border text-xs leading-relaxed ${
+                    driveFeedback.tone === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : driveFeedback.tone === 'danger'
+                        ? 'bg-red-50 border-red-200 text-red-800'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  {driveFeedback.text}
+                </div>
+              )}
             </div>
 
-            <div className="space-y-2">
-              <label className="block text-xs font-bold text-slate-700">
-                Lệnh gọi Skill trong khung chat Gemini
-              </label>
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={skillCmdInput}
-                  onChange={(e) => setSkillCmdInput(e.target.value)}
-                  placeholder={DEFAULT_GEMINI_SKILL_COMMAND}
-                  className="flex-1 px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                  <Sparkles className="w-5 h-5 text-blue-700" />
+                  Chấm bài bằng Skill trên Google Gemini
+                </h2>
+                <p className="text-sm text-slate-600 leading-relaxed">
+                  Mọi bài học sinh nộp đều chờ giáo viên chấm. Khi mở từng bài, bấm nút <strong>AI chấm</strong> để Tiện ích Chrome tự mở Gemini, dán ảnh trọn bộ, gọi <strong>{skillCmdInput}</strong> và tự kéo kết quả JSON về cho giáo viên duyệt.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-700">
+                  Lệnh gọi Skill trong khung chat Gemini
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={skillCmdInput}
+                    onChange={(e) => setSkillCmdInput(e.target.value)}
+                    placeholder={DEFAULT_GEMINI_SKILL_COMMAND}
+                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const saved = saveGeminiSkillCommand(skillCmdInput);
+                      setSkillCmdInput(saved);
+                      setPortalNotice(`Đã lưu lệnh gọi Skill: ${saved}`);
+                    }}
+                    className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    Lưu lệnh
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={downloadingExtZip}
+                  onClick={() => {
+                    setDownloadingExtZip(true);
+                    void downloadChromeExtensionZip()
+                      .then(() =>
+                        setPortalNotice(
+                          'Đã tải gói nguvan_gemini_skill_extension.zip (v2.0.1). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục) rồi tải vào chrome://extensions.'
+                        )
+                      )
+                      .finally(() => setDownloadingExtZip(false));
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {downloadingExtZip ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Puzzle className="w-4 h-4" />
+                  )}
+                  <span>Tải Tiện ích Chrome (.zip)</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
-                    const saved = saveGeminiSkillCommand(skillCmdInput);
-                    setSkillCmdInput(saved);
-                    setPortalNotice(`Đã lưu lệnh gọi Skill: ${saved}`);
+                    setGemSetupFeedback(null);
+                    setShowGemSkillModal(true);
                   }}
-                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs sm:text-sm font-semibold cursor-pointer"
                 >
-                  Lưu lệnh
+                  <Copy className="w-4 h-4" />
+                  Cấu hình &amp; hướng dẫn cài
                 </button>
+                <a
+                  href={DEFAULT_GEMINI_GEM_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs sm:text-sm font-semibold"
+                >
+                  <span>Mở Google Gemini</span>
+                  <ExternalLink className="w-4 h-4" />
+                </a>
               </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={downloadingExtZip}
-                onClick={() => {
-                  setDownloadingExtZip(true);
-                  void downloadChromeExtensionZip()
-                    .then(() =>
-                      setPortalNotice(
-                        'Đã tải gói nguvan_gemini_skill_extension.zip (v2.0.1). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục) rồi tải vào chrome://extensions.'
-                      )
-                    )
-                    .finally(() => setDownloadingExtZip(false));
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
-              >
-                {downloadingExtZip ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Puzzle className="w-4 h-4" />
-                )}
-                <span>Tải Tiện ích Chrome (.zip)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setGemSetupFeedback(null);
-                  setShowGemSkillModal(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs sm:text-sm font-semibold cursor-pointer"
-              >
-                <Copy className="w-4 h-4" />
-                Cấu hình &amp; hướng dẫn cài
-              </button>
-              <a
-                href={DEFAULT_GEMINI_GEM_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs sm:text-sm font-semibold"
-              >
-                <span>Mở Google Gemini</span>
-                <ExternalLink className="w-4 h-4" />
-              </a>
             </div>
           </div>
         </div>

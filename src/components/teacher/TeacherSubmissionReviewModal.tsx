@@ -53,7 +53,7 @@ export function TeacherSubmissionReviewModal({
   onClose,
   onUpdated,
 }: TeacherSubmissionReviewModalProps) {
-  const [detail, setDetail] = useState<SubmissionDetail | null>(null);
+  const [detail, setDetail] = useState<(SubmissionDetail & { storageRepo?: string }) | null>(null);
   const [history, setHistory] = useState<GradeHistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -279,7 +279,9 @@ export function TeacherSubmissionReviewModal({
   const imageAttachmentCount = useMemo(
     () =>
       (detail?.images || []).filter(
-        (i) => (i.mimeType.startsWith('image/') || i.mimeType === 'application/pdf') && Boolean(i.url)
+        (i) =>
+          (i.mimeType.startsWith('image/') || i.mimeType === 'application/pdf') &&
+          (Boolean(i.url) || Boolean(i.driveFileId))
       ).length,
     [detail]
   );
@@ -343,7 +345,7 @@ export function TeacherSubmissionReviewModal({
     setError(null);
     setSaveMessage(null);
     try {
-      await apiJson(
+      const res = await apiJson<{ ok: boolean; savedTo?: string; message?: string }>(
         `/api/teacher/submissions/${encodeURIComponent(submissionId)}/confirm`,
         {
           method: 'PUT',
@@ -362,7 +364,7 @@ export function TeacherSubmissionReviewModal({
         },
         token
       );
-      setSaveMessage('Đã lưu và xác nhận điểm chính thức vào sổ điểm lớp.');
+      setSaveMessage(res?.message || 'Đã lưu và xác nhận điểm chính thức vào sổ điểm lớp.');
       await loadDetail();
       onUpdated();
     } catch (err) {
@@ -606,18 +608,33 @@ export function TeacherSubmissionReviewModal({
                 : 'Kiểm tra và xác nhận bài làm'}
             </h2>
             {detail && (
-              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                Nộp lúc {formatVnDateTime(detail.submittedAt)} · Điểm AI ban đầu:{' '}
-                <strong>
-                  {detail.aiScores.total !== null ? formatVnScore(detail.aiScores.total) : 'Chưa có'}
-                </strong>{' '}
-                · Điểm chính thức:{' '}
-                <strong className="text-blue-800">
-                  {detail.officialScores.total !== null
-                    ? formatVnScore(detail.officialScores.total)
-                    : 'Chưa xác nhận'}
-                </strong>
-              </p>
+              <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                <p className="text-xs text-slate-500 tabular-nums">
+                  Nộp lúc {formatVnDateTime(detail.submittedAt)} · Điểm AI ban đầu:{' '}
+                  <strong>
+                    {detail.aiScores.total !== null ? formatVnScore(detail.aiScores.total) : 'Chưa có'}
+                  </strong>{' '}
+                  · Điểm chính thức:{' '}
+                  <strong className="text-blue-800">
+                    {detail.officialScores.total !== null
+                      ? formatVnScore(detail.officialScores.total)
+                      : 'Chưa xác nhận'}
+                  </strong>
+                </p>
+                {detail.storageRepo === 'google_drive' ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold">
+                    Kho Google Drive
+                  </span>
+                ) : detail.storageRepo === 'mixed' ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-semibold">
+                    Cả 2 kho (Drive + Firestore)
+                  </span>
+                ) : detail.storageRepo === 'firestore' ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-semibold">
+                    Kho Firestore
+                  </span>
+                ) : null}
+              </div>
             )}
           </div>
 
@@ -846,6 +863,7 @@ export function TeacherSubmissionReviewModal({
                           </p>
                           <ProtectedImage
                             src={item.url}
+                            driveFileId={item.driveFileId}
                             token={token}
                             alt={`${labelPrefix} – Trang ${item.pageOrder}`}
                             className="w-full rounded-lg border border-slate-200 object-contain bg-slate-100 max-h-[520px]"
@@ -875,7 +893,12 @@ export function TeacherSubmissionReviewModal({
                         <button
                           type="button"
                           onClick={() =>
-                            void downloadProtectedFile(item.url, token, fallbackName).catch((err) =>
+                            void downloadProtectedFile(
+                              item.url,
+                              token,
+                              fallbackName,
+                              item.driveFileId
+                            ).catch((err) =>
                               setError(
                                 err instanceof Error ? err.message : 'Không thể tải tệp bài làm.'
                               )

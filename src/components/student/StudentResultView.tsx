@@ -37,7 +37,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'feedback' | 'submission' | 'ocr'>('feedback');
-  const [zoomImgUrl, setZoomImgUrl] = useState<{ src: string; alt: string } | null>(null);
+  const [zoomImgUrl, setZoomImgUrl] = useState<{ src: string; alt: string; driveFileId?: string } | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
@@ -605,11 +605,13 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                       <p className="text-xs font-medium text-slate-500">Trang {img.pageOrder}</p>
                       <ProtectedImage
                         src={img.url}
+                        driveFileId={img.driveFileId}
                         token={receipt.accessToken}
                         alt={`Bài viết tay – Trang ${img.pageOrder}`}
                         onClick={() =>
                           setZoomImgUrl({
                             src: img.url,
+                            driveFileId: img.driveFileId,
                             alt: `Bài viết tay – Trang ${img.pageOrder}`,
                           })
                         }
@@ -643,11 +645,13 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                             </p>
                             <ProtectedImage
                               src={img.url}
+                              driveFileId={img.driveFileId}
                               token={receipt.accessToken}
                               alt={`${def.label} – Trang ${img.pageOrder}`}
                               onClick={() =>
                                 setZoomImgUrl({
                                   src: img.url,
+                                  driveFileId: img.driveFileId,
                                   alt: `${def.label} – Trang ${img.pageOrder}`,
                                 })
                               }
@@ -745,6 +749,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
             <div className="p-4 overflow-auto flex-1 bg-slate-100 flex items-center justify-center">
               <ProtectedImage
                 src={zoomImgUrl.src}
+                driveFileId={zoomImgUrl.driveFileId}
                 token={receipt.accessToken}
                 alt={zoomImgUrl.alt}
                 className="max-w-full max-h-[75vh] object-contain rounded-lg"

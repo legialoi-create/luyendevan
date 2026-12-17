@@ -1,40 +1,71 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FileCheck2, ImageOff } from 'lucide-react';
+import {
+  extractDriveFileIdFromUrl,
+  fetchFileFromDriveViaAppsScript,
+  getDriveDirectViewUrl,
+  isDriveStorageConfigured,
+  isExternalHttpUrl,
+} from '../../lib/driveStorage.ts';
 
 interface ProtectedImageProps {
   src: string;
   token: string;
   alt: string;
+  driveFileId?: string;
   className?: string;
   onClick?: () => void;
 }
 
 /**
- * Fetches protected submission images with Authorization Bearer header
- * so access tokens never appear in image URLs.
+ * Displays student handwriting images seamlessly from:
+ * - data: / blob: URLs (Firestore fallback compressed images)
+ * - Google Drive direct URLs (no-referrer) with automatic Apps Script fallback
+ * - Internal protected /api/* routes (fetched with Authorization Bearer header)
  */
-export function ProtectedImage({ src, token, alt, className, onClick }: ProtectedImageProps) {
+export function ProtectedImage({
+  src,
+  token,
+  alt,
+  driveFileId,
+  className,
+  onClick,
+}: ProtectedImageProps) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const fallbackAttemptedRef = useRef(false);
+
+  const resolvedDriveId = driveFileId || extractDriveFileIdFromUrl(src) || '';
 
   useEffect(() => {
-    if (!src) {
+    fallbackAttemptedRef.current = false;
+
+    if (!src && !resolvedDriveId) {
       setObjectUrl(null);
       setFailed(false);
       return;
     }
-    if (src.startsWith('data:')) {
+
+    if (src.startsWith('data:') || src.startsWith('blob:')) {
       setFailed(false);
       setObjectUrl(src);
       return;
     }
+
+    // External Google Drive / HTTPS URL: render directly first (never send Bearer token to external hosts!)
+    if (resolvedDriveId || isExternalHttpUrl(src)) {
+      setFailed(false);
+      setObjectUrl(src || getDriveDirectViewUrl(resolvedDriveId));
+      return;
+    }
+
     let cancelled = false;
     let createdUrl: string | null = null;
     setFailed(false);
     setObjectUrl(null);
 
     fetch(src, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     })
       .then((res) => {
         if (!res.ok) throw new Error('Image load failed');
@@ -53,9 +84,24 @@ export function ProtectedImage({ src, token, alt, className, onClick }: Protecte
       cancelled = true;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [src, token]);
+  }, [src, token, resolvedDriveId]);
 
-  if (!src) {
+  async function handleImgError() {
+    if (resolvedDriveId && isDriveStorageConfigured() && !fallbackAttemptedRef.current) {
+      fallbackAttemptedRef.current = true;
+      try {
+        const fetched = await fetchFileFromDriveViaAppsScript(resolvedDriveId);
+        setFailed(false);
+        setObjectUrl(fetched.dataUrl);
+        return;
+      } catch {
+        // Fall through to failed state
+      }
+    }
+    setFailed(true);
+  }
+
+  if (!src && !resolvedDriveId) {
     return (
       <div className="flex flex-col items-center justify-center gap-1.5 bg-slate-50 text-slate-600 p-4 rounded-lg border border-slate-200 min-h-[110px]">
         <FileCheck2 className="w-5 h-5 text-blue-700" />
@@ -86,6 +132,7 @@ export function ProtectedImage({ src, token, alt, className, onClick }: Protecte
       src={objectUrl}
       alt={alt}
       referrerPolicy="no-referrer"
+      onError={() => void handleImgError()}
       onClick={onClick}
       className={className}
     />

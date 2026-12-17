@@ -30,6 +30,11 @@ import {
   submitStudentExamFirestore,
   updateStudentFirestore,
 } from './firestoreStore.ts';
+import {
+  extractDriveFileIdFromUrl,
+  fetchFileFromDriveViaAppsScript,
+  isExternalHttpUrl,
+} from './driveStorage.ts';
 
 function parseBodyJson(body: BodyInit | null | undefined): Record<string, unknown> {
   if (typeof body === 'string') {
@@ -276,7 +281,8 @@ export async function apiJson<T>(
 export async function downloadProtectedFile(
   url: string,
   _bearerToken: string,
-  fallbackFilename: string
+  fallbackFilename: string,
+  driveFileId?: string
 ): Promise<void> {
   if (url.startsWith('/api/teacher/export/excel')) {
     await downloadGradebookExcelFirestore(url, fallbackFilename);
@@ -286,5 +292,40 @@ export async function downloadProtectedFile(
     await downloadBackupJsonFirestore(fallbackFilename);
     return;
   }
+
+  const triggerDownload = (href: string, filename: string, revokeAfter = false) => {
+    const anchor = document.createElement('a');
+    anchor.href = href;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    if (revokeAfter) {
+      setTimeout(() => URL.revokeObjectURL(href), 1500);
+    }
+  };
+
+  const resolvedDriveId = driveFileId || extractDriveFileIdFromUrl(url);
+  if (resolvedDriveId) {
+    const fetched = await fetchFileFromDriveViaAppsScript(resolvedDriveId);
+    const objectUrl = URL.createObjectURL(fetched.blob);
+    triggerDownload(objectUrl, fallbackFilename || fetched.fileName, true);
+    return;
+  }
+
+  if (url.startsWith('data:') || url.startsWith('blob:')) {
+    triggerDownload(url, fallbackFilename, false);
+    return;
+  }
+
+  if (isExternalHttpUrl(url)) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('Không thể tải tệp đính kèm.');
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    triggerDownload(objectUrl, fallbackFilename, true);
+    return;
+  }
+
   throw new Error('Không hỗ trợ tải đường dẫn này.');
 }

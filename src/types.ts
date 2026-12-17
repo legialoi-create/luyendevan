@@ -146,6 +146,8 @@ export interface SubmissionImageMeta {
   sizeBytes: number;
   originalName?: string;
   url: string;
+  driveFileId?: string;
+  storageProvider?: 'google_drive' | 'firestore_fallback' | 'firestore';
 }
 
 export interface OcrQuestionResult {
