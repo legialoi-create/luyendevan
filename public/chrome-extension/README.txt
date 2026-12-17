@@ -1,4 +1,4 @@
-HƯỚNG DẪN CÀI ĐẶT TIỆN ÍCH CHROME v2.0.0 (CHỈ LÀM 1 LẦN, DÙNG LÂU DÀI)
+HƯỚNG DẪN CÀI ĐẶT TIỆN ÍCH CHROME v2.0.1 (CHỈ LÀM 1 LẦN, DÙNG LÂU DÀI)
 ==========================================================================
 
 QUAN TRỌNG ĐỂ KHÔNG BỊ MẤT TIỆN ÍCH VÀO HÔM SAU:

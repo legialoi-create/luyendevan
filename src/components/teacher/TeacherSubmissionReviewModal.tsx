@@ -75,6 +75,8 @@ export function TeacherSubmissionReviewModal({
   const [gemUrl] = useState(() => getSavedGeminiGemUrl());
   const [skillCommand] = useState(() => getSavedGeminiSkillCommand());
   const [extensionReady, setExtensionReady] = useState(false);
+  const [extensionVersion, setExtensionVersion] = useState<string | null>(null);
+  const extensionVersionRef = useRef<string | null>(null);
   const [skillAutoPending, setSkillAutoPending] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
@@ -163,6 +165,10 @@ export function TeacherSubmissionReviewModal({
 
       if (d.type === 'EXTENSION_READY') {
         setExtensionReady(true);
+        if (typeof d.version === 'string' && d.version) {
+          extensionVersionRef.current = d.version;
+          setExtensionVersion(d.version);
+        }
         return;
       }
 
@@ -446,7 +452,13 @@ export function TeacherSubmissionReviewModal({
       if (pdfPkg.studentPdfPageCount > 0) detailNotes.push(`gộp ${pdfPkg.studentPdfPageCount} trang PDF nộp`);
       const summaryDetails = detailNotes.length > 0 ? ` (${detailNotes.join(', ')})` : '';
 
-      if (!isExtReady) {
+      const detectedVersion = extensionVersionRef.current || extensionVersion;
+      const isOutdatedExt =
+        isExtReady &&
+        detectedVersion !== null &&
+        detectedVersion.localeCompare('2.0.1', undefined, { numeric: true }) < 0;
+
+      if (!isExtReady || isOutdatedExt) {
         downloadBlobFile(pdfPkg.blob, pdfPkg.fileName);
         try {
           await copyTextToClipboard(
@@ -458,7 +470,9 @@ export function TeacherSubmissionReviewModal({
         setBridgeFeedback({
           tone: 'warning',
           needsExtensionHelp: true,
-          text: `Đã tạo & tải 1 tệp PDF trọn bộ ${pdfPkg.totalPages} trang${summaryDetails}. Cô/thầy cài Tiện ích Chrome (để bấm AI chấm là tự mở Gemini) hoặc mở Gemini, kéo thả tệp PDF vừa tải vào và bấm Ctrl+V.`,
+          text: isOutdatedExt
+            ? `Tiện ích Chrome trên máy đang ở bản cũ (${detectedVersion}), chưa gửi được file PDF sang Gemini. Hệ thống đã tải sẵn tệp PDF (${pdfPkg.totalPages} trang${summaryDetails}) về máy; cô/thầy bấm "Tải Tiện ích 1 chạm (Chrome)" bên dưới để cập nhật bản 2.0.1 (xóa bản cũ trong chrome://extensions rồi tải lại) hoặc kéo thả tệp PDF vừa tải vào Gemini.`
+            : `Đã tạo & tải 1 tệp PDF trọn bộ ${pdfPkg.totalPages} trang${summaryDetails}. Cô/thầy cài Tiện ích Chrome v2.0.1 (để bấm AI chấm là tự gửi PDF sang Gemini) hoặc mở Gemini, kéo thả tệp PDF vừa tải vào và bấm Ctrl+V.`,
         });
         return;
       }
@@ -493,6 +507,8 @@ export function TeacherSubmissionReviewModal({
           fileDataUrl: pdfPkg.dataUrl,
           fileName: pdfPkg.fileName,
           fileMimeType: 'application/pdf',
+          imageDataUrl: pdfPkg.dataUrl,
+          imageFileName: pdfPkg.fileName,
         },
         '*'
       );
@@ -524,7 +540,7 @@ export function TeacherSubmissionReviewModal({
       await downloadChromeExtensionZip();
       setBridgeFeedback({
         tone: 'info',
-        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.0.0). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
+        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.0.1). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
       });
     } catch (err) {
       setBridgeFeedback({

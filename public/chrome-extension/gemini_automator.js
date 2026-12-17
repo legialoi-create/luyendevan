@@ -139,12 +139,34 @@
     return spinners.some((el) => isElementVisible(el));
   }
 
-  function hasAnyAttachmentPreview() {
+  function getInputContainer(composer) {
+    if (!composer) return document.body;
     return (
-      document.querySelectorAll(
-        'uploader-file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment"], .file-preview, .attachment-preview, img[src^="blob:"]'
-      ).length > 0
+      composer.closest(
+        'input-container, .input-area, .input-area-container, [data-test-id*="input-area"], .text-input-field, form'
+      ) ||
+      composer.parentElement?.parentElement?.parentElement?.parentElement ||
+      document.body
     );
+  }
+
+  function hasAnyAttachmentPreview(composer, fileName) {
+    const scope = getInputContainer(composer);
+    const nodes = scope.querySelectorAll(
+      'uploader-file-preview, uploader-file-preview-container, [data-test-id*="file-preview"], [data-test-id*="attachment-preview"], .file-preview, .attachment-preview, .new-file-preview, img[src^="blob:"]'
+    );
+    if (nodes.length > 0) return true;
+    if (fileName && fileName.length > 8) {
+      const prefix = fileName.slice(0, 16);
+      const textEls = scope.querySelectorAll('span, div, p');
+      for (const el of textEls) {
+        const t = (el.textContent || '').trim();
+        if (t === fileName || (t.includes(prefix) && t.length < 140)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   function findSendButton() {
@@ -519,7 +541,7 @@
   async function tryAttachFile(composer, file, rawDataUrl, fileName, fileMimeType) {
     if (!rawDataUrl) return false;
 
-    // Strategy 0: MAIN-world injection via background scripting (waits patiently up to 3.75s per step)
+    // Strategy 0: MAIN-world injection via background scripting (intercepted +/Upload input + drag/drop + paste)
     try {
       const mainRes = await chrome.runtime.sendMessage({
         type: 'ATTACH_FILE_MAIN_WORLD',
@@ -534,37 +556,62 @@
       // Fall back to isolated-world strategies below
     }
 
-    if (hasAnyAttachmentPreview()) {
+    if (hasAnyAttachmentPreview(composer, fileName)) {
       return true;
     }
 
     const dt = new DataTransfer();
     dt.items.add(file);
 
-    composer.focus();
-    const pasteEvt = new ClipboardEvent('paste', {
-      bubbles: true,
-      cancelable: true,
-      clipboardData: dt,
-    });
-    composer.dispatchEvent(pasteEvt);
+    const dropTargets = [
+      getInputContainer(composer),
+      composer.closest('rich-textarea'),
+      composer,
+    ].filter(Boolean);
 
-    for (let i = 0; i < 10; i++) {
-      await sleep(300);
-      if (hasAnyAttachmentPreview()) return true;
+    for (const target of dropTargets) {
+      for (const evtName of ['dragenter', 'dragover', 'drop']) {
+        target.dispatchEvent(
+          new DragEvent(evtName, {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            dataTransfer: dt,
+          })
+        );
+        await sleep(90);
+      }
+      for (let i = 0; i < 8; i++) {
+        await sleep(250);
+        if (hasAnyAttachmentPreview(composer, fileName)) return true;
+      }
+    }
+
+    composer.focus();
+    composer.dispatchEvent(
+      new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      })
+    );
+
+    for (let i = 0; i < 8; i++) {
+      await sleep(250);
+      if (hasAnyAttachmentPreview(composer, fileName)) return true;
     }
 
     const fileInput = document.querySelector('input[type="file"]');
     if (fileInput) {
       fileInput.files = dt.files;
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      for (let i = 0; i < 10; i++) {
-        await sleep(300);
-        if (hasAnyAttachmentPreview()) return true;
+      for (let i = 0; i < 8; i++) {
+        await sleep(250);
+        if (hasAnyAttachmentPreview(composer, fileName)) return true;
       }
     }
 
-    return hasAnyAttachmentPreview();
+    return hasAnyAttachmentPreview(composer, fileName);
   }
 
   async function selectMatchingSkillSuggestionIfOpen(skillCmd) {
@@ -718,7 +765,7 @@
       await insertTextIntoComposerSafe(composer, shortGuidance);
       await sleep(300);
 
-      const previewExists = attached || hasAnyAttachmentPreview();
+      const previewExists = attached || hasAnyAttachmentPreview(composer, fileName);
       if (!previewExists) {
         showOverlay(
           `Đã điền lệnh chấm. Nếu chưa thấy tệp PDF đính kèm, cô/thầy kéo thả tệp PDF vào khung chat rồi bấm Gửi — hệ thống vẫn tự động đợi lấy điểm về!`,

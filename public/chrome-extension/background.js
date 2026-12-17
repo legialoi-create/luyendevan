@@ -109,7 +109,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
-      // Atomic one-time claim so Gemini redirects or duplicate probes NEVER run the same job twice!
       if (claimedJobIds.has(job.jobId) || job.stage !== 'awaiting_automation') {
         sendResponse({ ok: false, job: null, alreadyClaimed: true });
         return;
@@ -118,7 +117,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       claimedJobIds.add(job.jobId);
       job.stage = 'automation_claimed';
       inMemoryJob = job;
-      // Persist asynchronously without blocking response
       void saveActiveJob(job);
 
       sendResponse({ ok: true, job });
@@ -223,7 +221,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const fallbackMime = message.fileMimeType || 'application/pdf';
 
       if (!tabId || !fileDataUrl) {
-        sendResponse({ ok: false, attached: false });
+        sendResponse({ ok: false, attached: false, reason: 'missing_payload' });
         return;
       }
 
@@ -233,6 +231,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         args: [fileDataUrl, fileName, fallbackMime],
         func: async (dataUrl, fName, fMime) => {
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const isVisible = (el) => {
+            if (!el || !el.getBoundingClientRect) return false;
+            const r = el.getBoundingClientRect();
+            const st = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+          };
+
           const queryAllDeep = (selector, root = document) => {
             const out = [];
             const visit = (node) => {
@@ -240,7 +245,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               try {
                 out.push(...node.querySelectorAll(selector));
               } catch {
-                // ignore invalid selector in shadow root
+                // ignore invalid selector
               }
               const all = node.querySelectorAll('*');
               for (const el of all) {
@@ -249,29 +254,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             };
             visit(root);
             return out;
-          };
-
-          const countAttachments = () => {
-            const previewNodes = queryAllDeep(
-              [
-                'uploader-file-preview',
-                '[data-test-id*="file-preview"]',
-                '[data-test-id*="attachment"]',
-                '.file-preview',
-                '.attachment-preview',
-                '.new-file-preview',
-                'img[src^="blob:"]',
-                'button[aria-label*="Remove attachment"]',
-                'button[aria-label*="Remove file"]',
-                'button[aria-label*="Xóa tệp"]',
-                'button[aria-label*="Xóa"]',
-              ].join(', ')
-            );
-            const filenameHits = queryAllDeep('span, div, p').filter((el) => {
-              const t = (el.textContent || '').trim();
-              return t === fName || (t.includes('.pdf') && t.length < 120);
-            });
-            return previewNodes.length + filenameHits.length;
           };
 
           const findComposer = () => {
@@ -293,6 +275,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const composer = findComposer();
           if (!composer) return { attached: false, reason: 'no_composer' };
 
+          // Scope attachment detection STRICTLY to the composer/input container (never chat sidebar!)
+          const inputContainer =
+            composer.closest(
+              'input-container, .input-area, .input-area-container, [data-test-id*="input-area"], .text-input-field, form'
+            ) ||
+            composer.parentElement?.parentElement?.parentElement?.parentElement ||
+            document.body;
+
+          const countAttachments = () => {
+            const previewNodes = queryAllDeep(
+              [
+                'uploader-file-preview',
+                'uploader-file-preview-container',
+                '[data-test-id*="file-preview"]',
+                '[data-test-id*="attachment-preview"]',
+                '.file-preview',
+                '.attachment-preview',
+                '.new-file-preview',
+                'img[src^="blob:"]',
+                'button[aria-label*="Remove attachment"]',
+                'button[aria-label*="Remove file"]',
+                'button[aria-label*="Xóa tệp"]',
+                'button[aria-label*="Gỡ tệp"]',
+              ].join(', '),
+              inputContainer
+            );
+            const filenameHits = queryAllDeep('span, div, p', inputContainer).filter((el) => {
+              const t = (el.textContent || '').trim();
+              return t === fName || (fName.length > 8 && t.includes(fName.slice(0, 16)) && t.length < 140);
+            });
+            return previewNodes.length + filenameHits.length;
+          };
+
           const parts = String(dataUrl).split(',');
           const mimeMatch = (parts[0] || '').match(/:(.*?);/);
           const mime = mimeMatch ? mimeMatch[1] : fMime;
@@ -304,9 +319,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           dt.items.add(file);
 
           const before = countAttachments();
-          if (before > 0) {
-            return { attached: true, via: 'already_present' };
-          }
 
           const waitForAttachment = async (maxWaitMs) => {
             const steps = Math.ceil(maxWaitMs / 250);
@@ -317,57 +329,219 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return false;
           };
 
-          // 1. MAIN-world Paste event on composer (wait patiently up to 3.75s before trying fallbacks!)
-          composer.focus();
-          const pasteEvt = new ClipboardEvent('paste', {
-            bubbles: true,
-            cancelable: true,
-            clipboardData: dt,
-          });
-          composer.dispatchEvent(pasteEvt);
-          if (await waitForAttachment(3750)) {
-            return { attached: true, via: 'main_paste' };
-          }
+          const assignFilesToInput = (inputEl) => {
+            const nativeSetter = Object.getOwnPropertyDescriptor(
+              window.HTMLInputElement.prototype,
+              'files'
+            )?.set;
+            if (nativeSetter) {
+              nativeSetter.call(inputEl, dt.files);
+            } else {
+              inputEl.files = dt.files;
+            }
+            inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+            inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+          };
 
-          // 2. MAIN-world Drop event on composer wrapper
-          const dropTarget = composer.closest('rich-textarea') || composer.parentElement || composer;
-          const dropEvt = new DragEvent('drop', {
-            bubbles: true,
-            cancelable: true,
-            dataTransfer: dt,
-          });
-          dropTarget.dispatchEvent(dropEvt);
-          if (await waitForAttachment(3000)) {
-            return { attached: true, via: 'main_drop' };
-          }
+          // Helper: Intercept HTMLInputElement.prototype.click so clicking Gemini's "+ -> Upload files"
+          // captures the EXACT Angular-bound <input type="file"> without opening an OS file dialog!
+          const tryUploadViaInterceptedButton = async () => {
+            // First check if a compatible <input type="file"> already exists inside inputContainer
+            const existingInputs = queryAllDeep('input[type="file"]', document).filter((inp) => {
+              const acc = (inp.getAttribute('accept') || '').toLowerCase();
+              if (mime === 'application/pdf' && acc && acc.startsWith('image/') && !acc.includes('pdf') && !acc.includes('*')) {
+                return false;
+              }
+              return true;
+            });
 
-          // 3. Deep file input search (existing or revealed via upload button)
-          let inputs = queryAllDeep('input[type="file"]');
-          if (inputs.length === 0) {
-            const uploadBtns = queryAllDeep(
-              'button[aria-label*="Upload"], button[aria-label*="Tải"], button[aria-label*="Add file"], button[aria-label*="Thêm"], [data-test-id*="upload"], [data-test-id*="add-file"]'
-            );
-            for (const btn of uploadBtns) {
-              const rect = btn.getBoundingClientRect();
-              if (rect.width > 0 && rect.height > 0) {
-                btn.click();
-                await sleep(450);
-                inputs = queryAllDeep('input[type="file"]');
-                if (inputs.length > 0) break;
+            if (existingInputs.length > 0) {
+              const targetInp = existingInputs[existingInputs.length - 1];
+              assignFilesToInput(targetInp);
+              if (await waitForAttachment(2200)) {
+                return { attached: true, via: 'existing_input' };
               }
             }
-          }
-          if (inputs.length > 0) {
-            const input = inputs[inputs.length - 1];
-            input.files = dt.files;
-            input.dispatchEvent(new Event('change', { bubbles: true }));
-            if (await waitForAttachment(3000)) {
-              return { attached: true, via: 'main_input' };
+
+            const origClick = window.HTMLInputElement.prototype.click;
+            let capturedInput = null;
+            window.HTMLInputElement.prototype.click = function () {
+              if (this && String(this.type).toLowerCase() === 'file') {
+                capturedInput = this;
+                return;
+              }
+              return origClick.apply(this, arguments);
+            };
+
+            try {
+              const triggerBtns = queryAllDeep(
+                [
+                  'button[aria-label*="Open upload"]',
+                  'button[aria-label*="Mở trình đơn"]',
+                  'button[aria-label*="Upload"]',
+                  'button[aria-label*="Tải"]',
+                  'button[aria-label*="Add file"]',
+                  'button[aria-label*="Thêm"]',
+                  '[data-test-id*="upload-file"]',
+                  '[data-test-id*="add-file"]',
+                  'uploader button',
+                ].join(', '),
+                inputContainer
+              ).filter(isVisible);
+
+              // Also search for "+" icon button inside inputContainer if aria-labels differ
+              if (triggerBtns.length === 0) {
+                for (const btn of queryAllDeep('button', inputContainer)) {
+                  if (!isVisible(btn)) continue;
+                  const iconTxt = (btn.textContent || '').trim().toLowerCase();
+                  const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                  if (
+                    iconTxt === 'add' ||
+                    iconTxt === 'add_2' ||
+                    iconTxt === 'add_circle' ||
+                    iconTxt === 'attach_file' ||
+                    aria.includes('plus') ||
+                    aria.includes('thêm') ||
+                    aria.includes('upload') ||
+                    aria.includes('tải')
+                  ) {
+                    triggerBtns.push(btn);
+                  }
+                }
+              }
+
+              for (const trigger of triggerBtns) {
+                capturedInput = null;
+                trigger.click();
+                await sleep(380);
+
+                if (capturedInput) {
+                  assignFilesToInput(capturedInput);
+                  if (await waitForAttachment(2800)) {
+                    return { attached: true, via: 'intercepted_direct' };
+                  }
+                }
+
+                // Gemini "+" opens a CDK overlay popover menu: look for "Upload files" / "Tải tệp lên"
+                const menuCandidates = queryAllDeep(
+                  '[role="menuitem"], [role="option"], [data-test-id*="upload"], [data-test-id*="local"], .mat-mdc-menu-item, button',
+                  document.body
+                ).filter(isVisible);
+
+                for (const item of menuCandidates) {
+                  if (item === trigger) continue;
+                  const label = (
+                    (item.textContent || '') +
+                    ' ' +
+                    (item.getAttribute('aria-label') || '') +
+                    ' ' +
+                    (item.getAttribute('data-test-id') || '')
+                  ).toLowerCase();
+
+                  const isUploadMenuItem =
+                    label.includes('upload file') ||
+                    label.includes('upload image') ||
+                    label.includes('tải tệp') ||
+                    label.includes('tải lên') ||
+                    label.includes('từ máy tính') ||
+                    label.includes('from computer') ||
+                    label.includes('local-images-files') ||
+                    label.includes('hidden-local-file-upload');
+
+                  if (!isUploadMenuItem) continue;
+
+                  capturedInput = null;
+                  item.click();
+                  await sleep(380);
+
+                  if (capturedInput) {
+                    assignFilesToInput(capturedInput);
+                    if (await waitForAttachment(3000)) {
+                      return { attached: true, via: 'intercepted_menu_item' };
+                    }
+                  } else {
+                    const lateInputs = queryAllDeep('input[type="file"]', document);
+                    if (lateInputs.length > 0) {
+                      assignFilesToInput(lateInputs[lateInputs.length - 1]);
+                      if (await waitForAttachment(2500)) {
+                        return { attached: true, via: 'late_input_after_menu' };
+                      }
+                    }
+                  }
+                  break;
+                }
+              }
+            } finally {
+              window.HTMLInputElement.prototype.click = origClick;
             }
-            return { attached: true, via: 'main_input_assumed' };
+            return null;
+          };
+
+          const tryDragAndDropSequence = async () => {
+            const targets = [
+              inputContainer,
+              composer.closest('rich-textarea'),
+              composer,
+              document.querySelector('chat-window, main'),
+            ].filter(Boolean);
+
+            for (const target of targets) {
+              for (const evtName of ['dragenter', 'dragover', 'drop']) {
+                const dragEvt = new DragEvent(evtName, {
+                  bubbles: true,
+                  cancelable: true,
+                  composed: true,
+                  dataTransfer: dt,
+                });
+                target.dispatchEvent(dragEvt);
+                await sleep(90);
+              }
+              if (await waitForAttachment(2200)) {
+                return { attached: true, via: 'main_drop_sequence' };
+              }
+            }
+            return null;
+          };
+
+          const tryPasteSequence = async () => {
+            composer.focus();
+            const pasteEvt = new ClipboardEvent('paste', {
+              bubbles: true,
+              cancelable: true,
+              clipboardData: dt,
+            });
+            composer.dispatchEvent(pasteEvt);
+            if (await waitForAttachment(2500)) {
+              return { attached: true, via: 'main_paste' };
+            }
+            return null;
+          };
+
+          const isPdf = mime === 'application/pdf' || String(fName).toLowerCase().endsWith('.pdf');
+
+          if (isPdf) {
+            // For PDFs: Intercepted Angular file upload & full dragenter->dragover->drop are the native Gemini upload paths
+            const resHook = await tryUploadViaInterceptedButton();
+            if (resHook) return resHook;
+
+            const resDrop = await tryDragAndDropSequence();
+            if (resDrop) return resDrop;
+
+            const resPaste = await tryPasteSequence();
+            if (resPaste) return resPaste;
+          } else {
+            // For images: paste -> drop -> intercepted upload button
+            const resPaste = await tryPasteSequence();
+            if (resPaste) return resPaste;
+
+            const resDrop = await tryDragAndDropSequence();
+            if (resDrop) return resDrop;
+
+            const resHook = await tryUploadViaInterceptedButton();
+            if (resHook) return resHook;
           }
 
-          return { attached: false, reason: 'no_preview' };
+          return { attached: false, reason: 'all_strategies_exhausted' };
         },
       });
 

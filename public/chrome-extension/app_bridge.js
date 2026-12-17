@@ -2,7 +2,7 @@
   if (window.__NGUVAN_APP_BRIDGE_INSTALLED__) return;
   window.__NGUVAN_APP_BRIDGE_INSTALLED__ = true;
 
-  const EXT_VERSION = '2.0.0';
+  const EXT_VERSION = '2.0.1';
   const dispatchedJobIds = new Set();
 
   function postToPage(type, extra = {}) {
