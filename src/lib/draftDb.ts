@@ -1,5 +1,6 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { ClassName, QuestionId } from '../types.ts';
+import { detectImageOrientation90, renderRotatedCanvasIfNeeded } from './geminiManualBridge.ts';
 
 export interface DraftImageItem {
   id: string;
@@ -188,21 +189,26 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
         return;
       }
 
+      const rotatedDeg = detectImageOrientation90(img);
+      const oriented = renderRotatedCanvasIfNeeded(img, rotatedDeg);
+      const sourceW = oriented instanceof HTMLCanvasElement ? oriented.width : (oriented.naturalWidth || oriented.width);
+      const sourceH = oriented instanceof HTMLCanvasElement ? oriented.height : (oriented.naturalHeight || oriented.height);
+
       const maxDim = 2600;
-      const needsResize = origW > maxDim || origH > maxDim;
-      const needsCompress = file.size > 1200 * 1024;
+      const needsResize = sourceW > maxDim || sourceH > maxDim || rotatedDeg !== 0;
+      const needsCompress = file.size > 1200 * 1024 || rotatedDeg !== 0;
       if (!needsResize && !needsCompress) {
         URL.revokeObjectURL(url);
-        resolve({ blob: file, mimeType: mime, width: origW, height: origH });
+        resolve({ blob: file, mimeType: mime, width: sourceW, height: sourceH });
         return;
       }
 
-      let targetW = origW;
-      let targetH = origH;
+      let targetW = sourceW;
+      let targetH = sourceH;
       if (needsResize) {
-        const ratio = Math.min(maxDim / origW, maxDim / origH);
-        targetW = Math.max(120, Math.round(origW * ratio));
-        targetH = Math.max(120, Math.round(origH * ratio));
+        const ratio = Math.min(maxDim / sourceW, maxDim / sourceH);
+        targetW = Math.max(120, Math.round(sourceW * ratio));
+        targetH = Math.max(120, Math.round(sourceH * ratio));
       }
 
       const canvas = document.createElement('canvas');
@@ -211,12 +217,12 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
       const ctx = canvas.getContext('2d');
       if (!ctx) {
         URL.revokeObjectURL(url);
-        resolve({ blob: file, mimeType: mime, width: origW, height: origH });
+        resolve({ blob: file, mimeType: mime, width: sourceW, height: sourceH });
         return;
       }
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, targetW, targetH);
-      ctx.drawImage(img, 0, 0, targetW, targetH);
+      ctx.drawImage(oriented, 0, 0, targetW, targetH);
       URL.revokeObjectURL(url);
 
       const tryQuality = (qList: number[], idx: number) => {

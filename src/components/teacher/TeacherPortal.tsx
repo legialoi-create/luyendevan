@@ -210,6 +210,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
 
   // Review modal state
   const [reviewingSubmissionId, setReviewingSubmissionId] = useState<string | null>(null);
+  const [gradebookRefreshNonce, setGradebookRefreshNonce] = useState(0);
 
   // Local SQLite -> Firestore one-click migration state
   const [localSeedInfo, setLocalSeedInfo] = useState<LocalSeedCheckResult | null>(null);
@@ -956,6 +957,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
           exams={exams}
           onOpenSubmission={(id) => setReviewingSubmissionId(id)}
           onAddClass={openAddClassModal}
+          refreshNonce={gradebookRefreshNonce}
         />
       )}
 
@@ -2247,9 +2249,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
           token={token}
           onClose={() => setReviewingSubmissionId(null)}
           onUpdated={() => {
+            setGradebookRefreshNonce((p) => p + 1);
             void refreshCore();
             void loadExamImageStats();
             if (activeTab === 'submissions') void loadSubmissions();
+            if (activeTab === 'analytics') void loadAnalytics();
           }}
         />
       )}

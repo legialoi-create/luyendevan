@@ -520,7 +520,7 @@ function computeProfileModulationScore(values: Int32Array, start: number, end: n
  * ruled-line orientation, and left-margin alignment / red notebook margin to pick +90° (CW) vs -90° (270°).
  * Leaves image at 0° whenever upright or ambiguous ("không thì để nguyên để chấm cho chính xác").
  */
-function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
+export function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
   const natW = Math.max(1, img.naturalWidth || img.width || 1);
   const natH = Math.max(1, img.naturalHeight || img.height || 1);
   if (natW < 220 || natH < 220) return 0;
@@ -746,7 +746,7 @@ function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
   return ccwScore > cwScore + 0.5 ? 270 : 90;
 }
 
-function renderRotatedCanvasIfNeeded(
+export function renderRotatedCanvasIfNeeded(
   img: HTMLImageElement,
   deg: 0 | 90 | 270
 ): HTMLImageElement | HTMLCanvasElement {

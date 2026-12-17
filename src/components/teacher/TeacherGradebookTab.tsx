@@ -16,6 +16,7 @@ interface TeacherGradebookTabProps {
   exams: TeacherExam[];
   onOpenSubmission: (submissionId: string) => void;
   onAddClass?: () => void;
+  refreshNonce?: number;
 }
 
 type StatusFilter =
@@ -32,6 +33,7 @@ export function TeacherGradebookTab({
   exams,
   onOpenSubmission,
   onAddClass,
+  refreshNonce = 0,
 }: TeacherGradebookTabProps) {
   const [selectedClass, setSelectedClass] = useState<string>(classes[0]?.name || '7A5');
   const [viewMode, setViewMode] = useState<'exam' | 'summary'>('exam');
@@ -126,7 +128,7 @@ export function TeacherGradebookTab({
     return () => {
       active = false;
     };
-  }, [selectedClass, selectedExamId, viewMode, token]);
+  }, [selectedClass, selectedExamId, viewMode, token, refreshNonce]);
 
   const filteredExamRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

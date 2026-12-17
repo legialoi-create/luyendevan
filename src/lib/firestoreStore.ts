@@ -2661,11 +2661,28 @@ export async function confirmSubmissionAdminFirestore(
   ]);
 
   const fsExists = subSnapRes.status === 'fulfilled' && subSnapRes.value.exists();
-  const fsCurrent = fsExists ? (subSnapRes.value.data() as FirestoreSubmissionDoc) : null;
-  const driveCurrent = driveDocRes.status === 'fulfilled' ? driveDocRes.value : null;
+  let fsCurrent = fsExists ? (subSnapRes.value.data() as FirestoreSubmissionDoc) : null;
+  let driveCurrent = driveDocRes.status === 'fulfilled' ? driveDocRes.value : null;
+
+  if (!fsCurrent && !driveCurrent && adminSubmissionsMemCache) {
+    const cachedRow = adminSubmissionsMemCache.rows.find((r) => r.id === submissionId);
+    if (cachedRow) {
+      fsCurrent = cachedRow;
+    }
+  }
+
+  if (!fsCurrent && !driveCurrent && isDriveStorageConfigured()) {
+    try {
+      const allDrive = await listSubmissionsFromDriveViaAppsScript();
+      const match = allDrive.find((d) => d.id === submissionId);
+      if (match) driveCurrent = match;
+    } catch {
+      // Ignore
+    }
+  }
 
   if (!fsCurrent && !driveCurrent) {
-    throw new Error('Không tìm thấy bài nộp.');
+    throw new Error('Không tìm thấy bài nộp trong hệ thống.');
   }
 
   const current: FirestoreSubmissionDoc = fsCurrent

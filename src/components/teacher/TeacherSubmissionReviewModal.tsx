@@ -375,7 +375,7 @@ export function TeacherSubmissionReviewModal({
         token
       );
       setSaveMessage(res?.message || 'Đã lưu và xác nhận điểm chính thức vào sổ điểm lớp.');
-      await loadDetail();
+      await loadDetail().catch(() => {});
       onUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Lỗi xác nhận điểm.');
@@ -1408,23 +1408,35 @@ export function TeacherSubmissionReviewModal({
               </div>
 
               {/* Sticky Bottom Confirm Bar */}
-              <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
-                <p className="text-xs text-slate-500">
-                  Xác nhận sẽ cập nhật điểm chính thức vào sổ điểm lớp {detail.className}.
-                </p>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void handleConfirmGrades()}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {saving ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <CheckCircle2 className="w-4 h-4" />
-                  )}
-                  XÁC NHẬN ĐIỂM CHÍNH THỨC
-                </button>
+              <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 space-y-2">
+                {error && (
+                  <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                    {error}
+                  </div>
+                )}
+                {saveMessage && (
+                  <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                    {saveMessage}
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-xs text-slate-500">
+                    Xác nhận sẽ cập nhật điểm chính thức vào sổ điểm lớp {detail.className}.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleConfirmGrades()}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {saving ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
+                    XÁC NHẬN ĐIỂM CHÍNH THỨC
+                  </button>
+                </div>
               </div>
             </div>
           </div>

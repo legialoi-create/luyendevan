@@ -69,9 +69,9 @@ export function saveLocalDriveScriptUrlOverride(rawUrl: string): string {
 }
 
 export function getEffectiveDriveScriptUrl(): string {
-  const hardcoded = sanitizeDriveScriptUrl(DEFAULT_DRIVE_SCRIPT_URL);
-  if (hardcoded) return hardcoded;
-  return getLocalDriveScriptUrlOverride();
+  const override = getLocalDriveScriptUrlOverride();
+  if (override) return override;
+  return sanitizeDriveScriptUrl(DEFAULT_DRIVE_SCRIPT_URL);
 }
 
 export function isDriveStorageConfigured(): boolean {
@@ -507,7 +507,7 @@ export async function saveGradeToDriveViaAppsScript(params: {
       submission: params.submission,
       historyEntry: params.historyEntry || null,
     },
-    { timeoutMs: 20000 }
+    { timeoutMs: 35000 }
   );
   return true;
 }
