@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  DriveGradingPdfMeta,
   GradeHistoryEntry,
   QuestionGrade,
   SubmissionDetail,
@@ -22,6 +23,11 @@ import type {
 import { QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
+import {
+  isDriveStorageConfigured,
+  uploadGradingPdfToDriveViaAppsScript,
+} from '../../lib/driveStorage.ts';
+import { saveGradingPdfMetaAdminFirestore } from '../../lib/firestoreStore.ts';
 import {
   buildSubmissionGradingPdf,
   copyImageBlobToClipboard,
@@ -86,6 +92,9 @@ export function TeacherSubmissionReviewModal({
   const [stitchingImage, setStitchingImage] = useState(false);
   const [stitchedComposite, setStitchedComposite] = useState<StitchedCompositeResult | null>(null);
   const [packagedPdf, setPackagedPdf] = useState<SubmissionPdfPackageResult | null>(null);
+  const [savedGradingPdf, setSavedGradingPdf] = useState<DriveGradingPdfMeta | null>(null);
+  const [savingGradingPdf, setSavingGradingPdf] = useState(false);
+  const uploadedPdfSessionRef = useRef<string | null>(null);
   const [bridgeFeedback, setBridgeFeedback] = useState<{
     tone: 'success' | 'warning' | 'danger' | 'info';
     text: string;
@@ -109,6 +118,7 @@ export function TeacherSubmissionReviewModal({
         token
       );
       setDetail(res.submission);
+      setSavedGradingPdf(res.submission.gradingPdf ?? null);
       setHistory(res.history);
       setPrivateNote(res.submission.teacherPrivateNote || '');
       setAdjustmentReason(res.submission.adjustmentReason || '');
@@ -432,6 +442,34 @@ export function TeacherSubmissionReviewModal({
     }
   }
 
+  async function persistGradingPdfToDrive(
+    subDetail: SubmissionDetail,
+    pdfPkg: SubmissionPdfPackageResult
+  ) {
+    if (!isDriveStorageConfigured()) return;
+    const dedupKey = `${subDetail.id}:${pdfPkg.fileName}:${pdfPkg.byteSize}`;
+    if (uploadedPdfSessionRef.current === dedupKey) return;
+    uploadedPdfSessionRef.current = dedupKey;
+    setSavingGradingPdf(true);
+    try {
+      const meta = await uploadGradingPdfToDriveViaAppsScript({
+        blob: pdfPkg.blob,
+        fileName: pdfPkg.fileName,
+        className: subDetail.className,
+        examId: subDetail.examId,
+        studentName: subDetail.studentName,
+        submissionId: subDetail.id,
+      });
+      await saveGradingPdfMetaAdminFirestore(subDetail.id, meta).catch(() => false);
+      setSavedGradingPdf(meta);
+    } catch (drivePdfErr) {
+      uploadedPdfSessionRef.current = null;
+      console.warn('Could not save grading PDF to Google Drive:', drivePdfErr);
+    } finally {
+      setSavingGradingPdf(false);
+    }
+  }
+
   async function handleOneClickAutoGradeViaExtension() {
     if (!detail || startingAutoGradeRef.current) return;
     startingAutoGradeRef.current = true;
@@ -448,6 +486,9 @@ export function TeacherSubmissionReviewModal({
       const pdfPkg = packagedPdf || (await buildSubmissionGradingPdf(detail, token));
       setPackagedPdf(pdfPkg);
 
+      // Save the packaged grading PDF to Google Drive concurrently (never delays Gemini)
+      void persistGradingPdfToDrive(detail, pdfPkg);
+
       const detailNotes: string[] = [];
       if (pdfPkg.rotatedCount > 0) detailNotes.push(`tự xoay thẳng ${pdfPkg.rotatedCount} trang`);
       if (pdfPkg.croppedBlankPercent > 0) detailNotes.push(`cắt ${pdfPkg.croppedBlankPercent}% lề trống`);
@@ -458,7 +499,7 @@ export function TeacherSubmissionReviewModal({
       const isOutdatedExt =
         isExtReady &&
         detectedVersion !== null &&
-        detectedVersion.localeCompare('2.0.1', undefined, { numeric: true }) < 0;
+        detectedVersion.localeCompare('2.1.0', undefined, { numeric: true }) < 0;
 
       if (!isExtReady || isOutdatedExt) {
         downloadBlobFile(pdfPkg.blob, pdfPkg.fileName);
@@ -473,8 +514,8 @@ export function TeacherSubmissionReviewModal({
           tone: 'warning',
           needsExtensionHelp: true,
           text: isOutdatedExt
-            ? `Tiện ích Chrome trên máy đang ở bản cũ (${detectedVersion}), chưa gửi được file PDF sang Gemini. Hệ thống đã tải sẵn tệp PDF (${pdfPkg.totalPages} trang${summaryDetails}) về máy; cô/thầy bấm "Tải Tiện ích 1 chạm (Chrome)" bên dưới để cập nhật bản 2.0.1 (xóa bản cũ trong chrome://extensions rồi tải lại) hoặc kéo thả tệp PDF vừa tải vào Gemini.`
-            : `Đã tạo & tải 1 tệp PDF trọn bộ ${pdfPkg.totalPages} trang${summaryDetails}. Cô/thầy cài Tiện ích Chrome v2.0.1 (để bấm AI chấm là tự gửi PDF sang Gemini) hoặc mở Gemini, kéo thả tệp PDF vừa tải vào và bấm Ctrl+V.`,
+            ? `Tiện ích Chrome trên máy đang ở bản cũ (${detectedVersion}). Hệ thống đã tải sẵn PDF (${pdfPkg.totalPages} trang${summaryDetails}) về máy và lưu vào Google Drive; cô/thầy bấm "Tải Tiện ích 1 chạm (Chrome)" bên dưới để cập nhật bản 2.1.0 (xóa bản cũ trong chrome://extensions rồi tải lại).`
+            : `Đã tạo & lưu PDF trọn bộ ${pdfPkg.totalPages} trang${summaryDetails} vào Google Drive (đồng thời tải 1 bản về máy). Cô/thầy cài Tiện ích Chrome v2.1.0 (để bấm AI chấm là tự gửi PDF sang Gemini) hoặc kéo thả tệp PDF vừa tải vào Gemini và bấm Ctrl+V.`,
         });
         return;
       }
@@ -495,7 +536,7 @@ export function TeacherSubmissionReviewModal({
           needsExtensionHelp: true,
           text: 'Tiện ích chưa phản hồi để mở tab Gemini (thường do vừa cập nhật/tải lại tiện ích). Cô/thầy bấm F5 tải lại trang web này rồi bấm lại "AI chấm" nhé!',
         });
-      }, 5000);
+      }, 12000);
 
       window.postMessage(
         {
@@ -517,7 +558,7 @@ export function TeacherSubmissionReviewModal({
 
       setBridgeFeedback({
         tone: 'info',
-        text: `Đã đóng gói PDF ${pdfPkg.totalPages} trang${summaryDetails}. Đang mở Google Gemini, đính kèm PDF và gọi ${skillCommand} (chỉ 1 lần)... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
+        text: `Đã đóng gói PDF ${pdfPkg.totalPages} trang${summaryDetails} (và đang lưu vào Google Drive). Đang mở Google Gemini, đính kèm PDF và gọi ${skillCommand} (chỉ 1 lần)... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
       });
     } catch (err) {
       if (jobStartTimeoutRef.current !== null) {
@@ -542,7 +583,7 @@ export function TeacherSubmissionReviewModal({
       await downloadChromeExtensionZip();
       setBridgeFeedback({
         tone: 'info',
-        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.0.1). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
+        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.1.0). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
       });
     } catch (err) {
       setBridgeFeedback({
@@ -761,6 +802,60 @@ export function TeacherSubmissionReviewModal({
                     <span>Chép trọn bộ</span>
                   </button>
                 </div>
+
+                {(savingGradingPdf || savedGradingPdf) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-emerald-50/80 border border-emerald-200 text-[11px] text-emerald-900">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      {savingGradingPdf ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-700 shrink-0" />
+                          <span>Đang lưu tệp PDF chấm lên Google Drive...</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                          <span>
+                            Đã lưu PDF chấm trên Google Drive ({savedGradingPdf?.fileName})
+                          </span>
+                        </>
+                      )}
+                    </span>
+                    {savedGradingPdf && !savingGradingPdf && (
+                      <div className="flex items-center gap-2">
+                        <a
+                          href={savedGradingPdf.viewUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-bold text-emerald-800 hover:underline"
+                        >
+                          <span>Mở Drive</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void downloadProtectedFile(
+                              savedGradingPdf.downloadUrl,
+                              token,
+                              savedGradingPdf.fileName,
+                              savedGradingPdf.fileId
+                            ).catch((err) =>
+                              setError(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Không thể tải tệp PDF chấm từ Drive.'
+                              )
+                            )
+                          }
+                          className="inline-flex items-center gap-1 font-bold text-blue-800 hover:underline cursor-pointer"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>Tải PDF</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {bridgeFeedback && (
                   <div

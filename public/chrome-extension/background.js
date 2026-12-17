@@ -1,7 +1,6 @@
 const JOB_STORAGE_KEY = 'nguvan_active_gemini_job_v2';
 const JOB_TTL_MS = 15 * 60 * 1000;
 let inMemoryJob = null;
-const claimedJobIds = new Set();
 
 async function saveActiveJob(job) {
   inMemoryJob = job;
@@ -81,7 +80,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         createdAt: Date.now(),
       };
 
-      claimedJobIds.delete(job.jobId);
       inMemoryJob = job;
 
       const createdTab = await chrome.tabs.create({
@@ -91,9 +89,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       job.geminiTabId = createdTab.id;
       job.stage = 'awaiting_automation';
-      await saveActiveJob(job);
+      inMemoryJob = job;
 
+      // Respond immediately so the web app never hits a timeout while multi-MB PDF persists in background
       sendResponse({ ok: true, geminiTabId: createdTab.id });
+      void saveActiveJob(job);
     })().catch((err) => {
       sendResponse({ ok: false, error: err?.message || 'Không thể mở tab Gemini.' });
     });
@@ -109,17 +109,49 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
-      if (claimedJobIds.has(job.jobId) || job.stage !== 'awaiting_automation') {
+      // Allow the SAME Gemini tab to re-claim across /app -> /u/0/app account redirects
+      // until the prompt has actually been submitted.
+      if (job.stage === 'prompt_submitted' || job.stage === 'waiting_for_reply') {
         sendResponse({ ok: false, job: null, alreadyClaimed: true });
         return;
       }
 
-      claimedJobIds.add(job.jobId);
       job.stage = 'automation_claimed';
       inMemoryJob = job;
       void saveActiveJob(job);
 
-      sendResponse({ ok: true, job });
+      // Omit bulky multi-MB fileDataUrl over IPC here; ATTACH_FILE_MAIN_WORLD reads it directly from memory.
+      sendResponse({
+        ok: true,
+        job: {
+          jobId: job.jobId,
+          submissionId: job.submissionId,
+          studentName: job.studentName,
+          skillCommand: job.skillCommand,
+          promptText: job.promptText,
+          fileName: job.fileName,
+          fileMimeType: job.fileMimeType,
+          hasFile: Boolean(job.fileDataUrl),
+          stage: job.stage,
+        },
+      });
+    })();
+    return true;
+  }
+
+  if (message.type === 'GET_JOB_FILE_DATA') {
+    (async () => {
+      const job = await getActiveJob();
+      if (!job || (message.jobId && job.jobId !== message.jobId)) {
+        sendResponse({ ok: false, fileDataUrl: '' });
+        return;
+      }
+      sendResponse({
+        ok: true,
+        fileDataUrl: job.fileDataUrl || '',
+        fileName: job.fileName || 'bai_lam_tron_bo.pdf',
+        fileMimeType: job.fileMimeType || 'application/pdf',
+      });
     })();
     return true;
   }
@@ -216,9 +248,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'ATTACH_FILE_MAIN_WORLD' || message.type === 'ATTACH_IMAGE_MAIN_WORLD') {
     (async () => {
       const tabId = sender.tab?.id;
-      const fileDataUrl = message.fileDataUrl || message.imageDataUrl;
-      const fileName = message.fileName || 'bai_lam_tron_bo.pdf';
-      const fallbackMime = message.fileMimeType || 'application/pdf';
+      const activeJob =
+        inMemoryJob && (!message.jobId || inMemoryJob.jobId === message.jobId)
+          ? inMemoryJob
+          : await getActiveJob();
+      const fileDataUrl =
+        message.fileDataUrl || message.imageDataUrl || activeJob?.fileDataUrl || '';
+      const fileName = message.fileName || activeJob?.fileName || 'bai_lam_tron_bo.pdf';
+      const fallbackMime = message.fileMimeType || activeJob?.fileMimeType || 'application/pdf';
 
       if (!tabId || !fileDataUrl) {
         sendResponse({ ok: false, attached: false, reason: 'missing_payload' });
@@ -275,10 +312,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const composer = findComposer();
           if (!composer) return { attached: false, reason: 'no_composer' };
 
-          // Scope attachment detection STRICTLY to the composer/input container (never chat sidebar!)
           const inputContainer =
             composer.closest(
-              'input-container, .input-area, .input-area-container, [data-test-id*="input-area"], .text-input-field, form'
+              'input-area-v2, input-container, chat-input, .input-area, .input-area-container, [data-test-id*="input-area"], .text-input-field, form'
             ) ||
             composer.parentElement?.parentElement?.parentElement?.parentElement ||
             document.body;
@@ -288,6 +324,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               [
                 'uploader-file-preview',
                 'uploader-file-preview-container',
+                'file-preview',
                 '[data-test-id*="file-preview"]',
                 '[data-test-id*="attachment-preview"]',
                 '.file-preview',
@@ -299,7 +336,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 'button[aria-label*="Xóa tệp"]',
                 'button[aria-label*="Gỡ tệp"]',
               ].join(', '),
-              inputContainer
+              document
             );
             const filenameHits = queryAllDeep('span, div, p', inputContainer).filter((el) => {
               const t = (el.textContent || '').trim();
@@ -343,10 +380,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             inputEl.dispatchEvent(new Event('change', { bubbles: true }));
           };
 
-          // Helper: Intercept HTMLInputElement.prototype.click so clicking Gemini's "+ -> Upload files"
-          // captures the EXACT Angular-bound <input type="file"> without opening an OS file dialog!
           const tryUploadViaInterceptedButton = async () => {
-            // First check if a compatible <input type="file"> already exists inside inputContainer
             const existingInputs = queryAllDeep('input[type="file"]', document).filter((inp) => {
               const acc = (inp.getAttribute('accept') || '').toLowerCase();
               if (mime === 'application/pdf' && acc && acc.startsWith('image/') && !acc.includes('pdf') && !acc.includes('*')) {
@@ -389,7 +423,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 inputContainer
               ).filter(isVisible);
 
-              // Also search for "+" icon button inside inputContainer if aria-labels differ
               if (triggerBtns.length === 0) {
                 for (const btn of queryAllDeep('button', inputContainer)) {
                   if (!isVisible(btn)) continue;
@@ -422,7 +455,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   }
                 }
 
-                // Gemini "+" opens a CDK overlay popover menu: look for "Upload files" / "Tải tệp lên"
                 const menuCandidates = queryAllDeep(
                   '[role="menuitem"], [role="option"], [data-test-id*="upload"], [data-test-id*="local"], .mat-mdc-menu-item, button',
                   document.body
@@ -438,11 +470,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     (item.getAttribute('data-test-id') || '')
                   ).toLowerCase();
 
+                  if (
+                    label.includes('google drive') ||
+                    label.includes('github') ||
+                    label.includes('import code') ||
+                    label.includes('canvas')
+                  ) {
+                    continue;
+                  }
+
                   const isUploadMenuItem =
                     label.includes('upload file') ||
                     label.includes('upload image') ||
+                    label.includes('upload from') ||
+                    label.includes('add file') ||
                     label.includes('tải tệp') ||
+                    label.includes('tải ảnh') ||
                     label.includes('tải lên') ||
+                    label.includes('thêm tệp') ||
+                    label.includes('chọn tệp') ||
                     label.includes('từ máy tính') ||
                     label.includes('from computer') ||
                     label.includes('local-images-files') ||
@@ -452,7 +498,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
                   capturedInput = null;
                   item.click();
-                  await sleep(380);
+                  await sleep(420);
 
                   if (capturedInput) {
                     assignFilesToInput(capturedInput);
@@ -468,7 +514,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                       }
                     }
                   }
-                  break;
                 }
               }
             } finally {
@@ -520,7 +565,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const isPdf = mime === 'application/pdf' || String(fName).toLowerCase().endsWith('.pdf');
 
           if (isPdf) {
-            // For PDFs: Intercepted Angular file upload & full dragenter->dragover->drop are the native Gemini upload paths
             const resHook = await tryUploadViaInterceptedButton();
             if (resHook) return resHook;
 
@@ -530,7 +574,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const resPaste = await tryPasteSequence();
             if (resPaste) return resPaste;
           } else {
-            // For images: paste -> drop -> intercepted upload button
             const resPaste = await tryPasteSequence();
             if (resPaste) return resPaste;
 

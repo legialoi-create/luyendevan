@@ -3,11 +3,29 @@
   window.__NGUVAN_GEMINI_AUTOMATOR_BOOTED__ = true;
 
   const OVERLAY_ID = 'nguvan-gemini-skill-overlay';
-  const SESSION_PREFIX = 'nguvan_handled_job_v2_';
+  const SESSION_PREFIX = 'nguvan_submitted_job_v2_';
   let isRunning = false;
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function queryAllDeep(selector, root = document) {
+    const out = [];
+    const visit = (node) => {
+      if (!node || !node.querySelectorAll) return;
+      try {
+        out.push(...node.querySelectorAll(selector));
+      } catch {
+        // Ignore invalid selector
+      }
+      const all = node.querySelectorAll('*');
+      for (const el of all) {
+        if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(root);
+    return out;
   }
 
   function dataUrlToFile(dataUrl, fileName, fallbackMime) {
@@ -101,7 +119,7 @@
       'textarea[aria-label]',
     ];
     for (const sel of selectors) {
-      const nodes = document.querySelectorAll(sel);
+      const nodes = queryAllDeep(sel);
       for (const el of nodes) {
         const rect = el.getBoundingClientRect();
         if (rect.width > 40 && rect.height > 15) {
@@ -131,10 +149,8 @@
   }
 
   function hasPendingUploadSpinner() {
-    const spinners = Array.from(
-      document.querySelectorAll(
-        'uploader-file-preview mat-spinner, uploader-file-preview [role="progressbar"], [data-test-id*="file-preview"] [role="progressbar"]'
-      )
+    const spinners = queryAllDeep(
+      'uploader-file-preview mat-spinner, uploader-file-preview [role="progressbar"], [data-test-id*="file-preview"] [role="progressbar"]'
     );
     return spinners.some((el) => isElementVisible(el));
   }
@@ -143,7 +159,7 @@
     if (!composer) return document.body;
     return (
       composer.closest(
-        'input-container, .input-area, .input-area-container, [data-test-id*="input-area"], .text-input-field, form'
+        'input-area-v2, input-container, chat-input, .input-area, .input-area-container, [data-test-id*="input-area"], .text-input-field, form'
       ) ||
       composer.parentElement?.parentElement?.parentElement?.parentElement ||
       document.body
@@ -152,13 +168,19 @@
 
   function hasAnyAttachmentPreview(composer, fileName) {
     const scope = getInputContainer(composer);
-    const nodes = scope.querySelectorAll(
-      'uploader-file-preview, uploader-file-preview-container, [data-test-id*="file-preview"], [data-test-id*="attachment-preview"], .file-preview, .attachment-preview, .new-file-preview, img[src^="blob:"]'
+    const nodes = queryAllDeep(
+      'uploader-file-preview, uploader-file-preview-container, file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment-preview"], .file-preview, .attachment-preview, .new-file-preview, img[src^="blob:"]',
+      scope
     );
     if (nodes.length > 0) return true;
+    const docNodes = queryAllDeep(
+      'uploader-file-preview, uploader-file-preview-container, [data-test-id*="file-preview"]',
+      document
+    );
+    if (docNodes.length > 0) return true;
     if (fileName && fileName.length > 8) {
       const prefix = fileName.slice(0, 16);
-      const textEls = scope.querySelectorAll('span, div, p');
+      const textEls = queryAllDeep('span, div, p', scope);
       for (const el of textEls) {
         const t = (el.textContent || '').trim();
         if (t === fileName || (t.includes(prefix) && t.length < 140)) {
@@ -170,7 +192,7 @@
   }
 
   function findSendButton() {
-    const candidates = Array.from(document.querySelectorAll('button'));
+    const candidates = queryAllDeep('button');
     for (const btn of candidates) {
       if (!isElementVisible(btn)) continue;
       const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
@@ -199,7 +221,7 @@
   }
 
   function isGeminiStreaming() {
-    const candidates = Array.from(document.querySelectorAll('button'));
+    const candidates = queryAllDeep('button');
     for (const btn of candidates) {
       if (!isElementVisible(btn)) continue;
       const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
@@ -220,8 +242,8 @@
         return true;
       }
     }
-    const spinners = Array.from(
-      document.querySelectorAll('[aria-busy="true"][role="progressbar"], .loading-spinner, mat-spinner')
+    const spinners = queryAllDeep(
+      '[aria-busy="true"][role="progressbar"], .loading-spinner, mat-spinner'
     );
     if (spinners.some((el) => isElementVisible(el))) {
       return true;
@@ -237,7 +259,7 @@
       '.model-response-text',
     ];
     for (const sel of selectors) {
-      const found = Array.from(document.querySelectorAll(sel));
+      const found = queryAllDeep(sel);
       if (found.length > 0) return found;
     }
     return [];
@@ -394,8 +416,9 @@
     const texts = [];
     if (!root) return texts;
 
-    const codeNodes = root.querySelectorAll(
-      'code-block, pre, code, .code-container, .cm-content, [data-test-id*="code"]'
+    const codeNodes = queryAllDeep(
+      'code-block, pre, code, .code-container, .cm-content, [data-test-id*="code"]',
+      root
     );
     for (let i = codeNodes.length - 1; i >= 0; i--) {
       const node = codeNodes[i];
@@ -405,7 +428,7 @@
       if (tc && tc !== deep) texts.push(tc);
     }
 
-    const bodyNodes = root.querySelectorAll('message-content, .model-response-text, .markdown');
+    const bodyNodes = queryAllDeep('message-content, .model-response-text, .markdown', root);
     for (let i = bodyNodes.length - 1; i >= 0; i--) {
       const node = bodyNodes[i];
       const deep = collectTextDeep(node).trim();
@@ -433,7 +456,7 @@
       }
     }
 
-    const pageCodeNodes = document.querySelectorAll(
+    const pageCodeNodes = queryAllDeep(
       'immersive-editor, [class*="canvas"], code-block, pre, .cm-content'
     );
     for (let i = pageCodeNodes.length - 1; i >= 0; i--) {
@@ -455,7 +478,7 @@
     const before = getComposerText(composer);
     const needle = text.trim().slice(0, 28);
     if (needle && before.includes(needle)) {
-      return; // Already present — never insert twice!
+      return;
     }
 
     composer.focus();
@@ -485,13 +508,11 @@
     document.execCommand('insertText', false, text);
     await sleep(80);
 
-    // Check ACTUAL text change in composer rather than trusting execCommand boolean return!
     const afterExec = getComposerText(composer);
     if (afterExec.length > before.length) {
       return;
     }
 
-    // Genuine fallback only when composer length did NOT increase at all
     try {
       const dt = new DataTransfer();
       dt.setData('text/plain', text);
@@ -538,16 +559,14 @@
     return true;
   }
 
-  async function tryAttachFile(composer, file, rawDataUrl, fileName, fileMimeType) {
-    if (!rawDataUrl) return false;
-
-    // Strategy 0: MAIN-world injection via background scripting (intercepted +/Upload input + drag/drop + paste)
+  async function tryAttachFile(composer, jobId, fileName, fileMimeType) {
+    // Strategy 0: MAIN-world injection reads file bytes directly from background memory (zero double IPC transfer)
     try {
       const mainRes = await chrome.runtime.sendMessage({
         type: 'ATTACH_FILE_MAIN_WORLD',
-        fileDataUrl: rawDataUrl,
-        fileName: fileName || file.name,
-        fileMimeType: fileMimeType || file.type,
+        jobId,
+        fileName,
+        fileMimeType,
       });
       if (mainRes?.ok && mainRes?.attached) {
         return true;
@@ -560,6 +579,22 @@
       return true;
     }
 
+    // Fetch file bytes on demand only if MAIN-world attachment needed fallback
+    let fileDataUrl = '';
+    try {
+      const fileRes = await chrome.runtime.sendMessage({
+        type: 'GET_JOB_FILE_DATA',
+        jobId,
+      });
+      if (fileRes?.ok && fileRes.fileDataUrl) {
+        fileDataUrl = fileRes.fileDataUrl;
+      }
+    } catch {
+      return false;
+    }
+    if (!fileDataUrl) return false;
+
+    const file = dataUrlToFile(fileDataUrl, fileName, fileMimeType);
     const dt = new DataTransfer();
     dt.items.add(file);
 
@@ -621,8 +656,8 @@
     if (!cleanNeedle) return false;
 
     for (let attempt = 0; attempt < 5; attempt++) {
-      const options = Array.from(
-        document.querySelectorAll('[role="option"], mat-option, .mention-menu-item, [role="menuitem"]')
+      const options = queryAllDeep(
+        '[role="option"], mat-option, .mention-menu-item, [role="menuitem"]'
       ).filter(isElementVisible);
 
       const match = options.find((opt) =>
@@ -650,7 +685,7 @@
       '.mat-mdc-button-touch-target',
     ];
     for (const sel of dismissSels) {
-      for (const btn of document.querySelectorAll(sel)) {
+      for (const btn of queryAllDeep(sel)) {
         if (isElementVisible(btn)) {
           const txt = (btn.textContent || btn.getAttribute('aria-label') || '').toLowerCase();
           if (
@@ -681,7 +716,6 @@
       if (sessionStorage.getItem(sessionKey) === '1') {
         return;
       }
-      sessionStorage.setItem(sessionKey, '1');
     } catch {
       // Ignore sessionStorage restrictions
     }
@@ -738,14 +772,19 @@
         return;
       }
 
+      // Only lock this tab's session once the live composer is ready (survives /app -> /u/0/app redirects!)
+      try {
+        sessionStorage.setItem(sessionKey, '1');
+      } catch {
+        // Ignore sessionStorage restrictions
+      }
+
       const initialResponseCount = getModelResponseElements().length;
-      const fileDataUrl = job.fileDataUrl || job.imageDataUrl || '';
       const fileName = job.fileName || job.imageFileName || 'bai_lam_tron_bo.pdf';
       const fileMimeType = job.fileMimeType || 'application/pdf';
 
       showOverlay(`Đang đính kèm tệp trọn bộ (${fileName}) vào Gemini...`, { onCancel });
-      const fileObj = dataUrlToFile(fileDataUrl, fileName, fileMimeType);
-      const attached = await tryAttachFile(composer, fileObj, fileDataUrl, fileName, fileMimeType);
+      const attached = await tryAttachFile(composer, job.jobId, fileName, fileMimeType);
 
       if (cancelled) return;
 
@@ -753,17 +792,21 @@
       const skillCmd = rawSkillCmd === '@@cham-ngu-van-thcs' ? '@cham-ngu-van-thcs' : rawSkillCmd;
       showOverlay(`Đang nhập lệnh chấm (${skillCmd}) đúng 1 lần...`, { onCancel });
 
-      // Step 1: Insert skill command alone first so Gemini @mention chip resolves cleanly (if Gem exists)
       await insertTextIntoComposerSafe(composer, `${skillCmd} `);
       await sleep(550);
       await selectMatchingSkillSuggestionIfOpen(skillCmd);
       await sleep(250);
 
-      // Step 2: Append concise instruction fallback for clean accounts without the saved Custom Gem
       const shortGuidance =
         'Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và các trang bài làm bên trong PDF; trả về DUY NHẤT 1 khối ```json ... ``` hoàn chỉnh (gồm ocr, scores, questions, summary).';
       await insertTextIntoComposerSafe(composer, shortGuidance);
       await sleep(300);
+
+      await chrome.runtime.sendMessage({
+        type: 'UPDATE_JOB_STAGE',
+        jobId: job.jobId,
+        stage: 'prompt_submitted',
+      });
 
       const previewExists = attached || hasAnyAttachmentPreview(composer, fileName);
       if (!previewExists) {
@@ -776,7 +819,6 @@
           onCancel,
         });
 
-        // Wait up to 18s for PDF upload spinner to finish and Send button to become enabled
         let sendBtn = null;
         for (let i = 0; i < 40 && !cancelled; i++) {
           const uploading = hasPendingUploadSpinner();
@@ -851,7 +893,6 @@
           } else {
             settledTicks = 0;
 
-            // If Gemini finished answering without JSON, automatically nudge once before showing buttons
             if (!autoFollowUpSent && !streaming && stableTextTicks >= 6) {
               autoFollowUpSent = true;
               stableTextTicks = 0;
@@ -927,7 +968,7 @@
       if (res?.ok && res.job) {
         clearInterval(probeTimer);
         void runAutomation(res.job);
-      } else if (res?.alreadyClaimed || attempts >= 24) {
+      } else if (res?.alreadyClaimed || attempts >= 60) {
         clearInterval(probeTimer);
       }
     });

@@ -1,4 +1,5 @@
 import type {
+  DriveGradingPdfMeta,
   GradeHistoryEntry,
   GradingResult,
   OcrResult,
@@ -10,12 +11,11 @@ import type {
 /**
  * HARDCODED GOOGLE APPS SCRIPT WEB APP URL (/exec)
  * - Tuyệt đối KHÔNG đọc/ghi đường dẫn này từ Firestore để tránh lỗi hết quota.
- * - Cô/thầy triển khai mã Code.gs trên tài khoản Google (Gmail khác mail quản trị Firebase),
- *   chọn "Thực thi dưới danh nghĩa: Tôi" và "Ai có quyền truy cập: Bất kỳ ai",
- *   sau đó dán đường dẫn .../exec vào hằng số DEFAULT_DRIVE_SCRIPT_URL bên dưới
- *   để mọi máy học sinh & giáo viên tự động dùng chung kho Drive đó.
+ * - Đường dẫn Web App trên tài khoản Google Drive dùng làm kho lưu trữ (thuyloi1979@gmail.com)
+ *   đã gắn cứng trực tiếp vào mã nguồn để mọi học sinh & giáo viên tự động dùng chung.
  */
-export const DEFAULT_DRIVE_SCRIPT_URL = '';
+export const DEFAULT_DRIVE_SCRIPT_URL =
+  'https://script.google.com/macros/s/AKfycbylEi-EeSz5ZaMyqOTUzUe_KrM-AvCXOdF1w5dxPGxHH2JYfipYbs60-r3-ZI5qmQ/exec';
 
 export const DRIVE_STORAGE_ENABLED_BY_DEFAULT = true;
 export const DRIVE_ROOT_FOLDER_NAME = 'NguVanTHCS_BaiLam';
@@ -444,7 +444,40 @@ export interface DriveSubmissionRecord {
   errorMessage?: string | null;
   updatedAtIso?: string;
   history?: GradeHistoryEntry[];
+  gradingPdf?: DriveGradingPdfMeta | null;
   storageRepo?: 'google_drive';
+}
+
+export async function uploadGradingPdfToDriveViaAppsScript(params: {
+  blob: Blob;
+  fileName: string;
+  className: string;
+  examId: string;
+  studentName: string;
+  submissionId: string;
+}): Promise<DriveGradingPdfMeta> {
+  const safeName = params.fileName.startsWith('ChamPDF_')
+    ? params.fileName
+    : `ChamPDF_${params.fileName}`;
+  const res = await uploadFileToDriveViaAppsScript({
+    blob: params.blob,
+    fileName: safeName,
+    className: params.className,
+    examId: params.examId,
+    studentName: params.studentName,
+    submissionId: params.submissionId,
+    questionId: 'grading_pdf',
+    pageOrder: 1,
+  });
+  return {
+    fileId: res.fileId,
+    fileName: safeName,
+    url: res.url,
+    viewUrl: res.viewUrl,
+    downloadUrl: res.downloadUrl,
+    sizeBytes: res.sizeBytes,
+    savedAt: new Date().toISOString(),
+  };
 }
 
 export async function saveSubmissionToDriveViaAppsScript(

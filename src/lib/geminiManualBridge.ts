@@ -386,7 +386,7 @@ function getOrderedImageAttachments(images: SubmissionImageMeta[]): SubmissionIm
     ...QUESTION_DEFINITIONS.map((q, idx) => [q.id, idx + 1] as const),
   ]);
   return images
-    .filter((img) => img.mimeType.startsWith('image/') && Boolean(img.url))
+    .filter((img) => img.mimeType.startsWith('image/') && Boolean(img.url || img.driveFileId))
     .slice()
     .sort((a, b) => {
       const ra = scopeRank.get(a.questionId) ?? 99;
@@ -402,7 +402,7 @@ function getOrderedPdfAttachments(images: SubmissionImageMeta[]): SubmissionImag
     ...QUESTION_DEFINITIONS.map((q, idx) => [q.id, idx + 1] as const),
   ]);
   return images
-    .filter((img) => img.mimeType === 'application/pdf' && Boolean(img.url))
+    .filter((img) => img.mimeType === 'application/pdf' && Boolean(img.url || img.driveFileId))
     .slice()
     .sort((a, b) => {
       const ra = scopeRank.get(a.questionId) ?? 99;
@@ -1684,9 +1684,12 @@ export async function buildSubmissionGradingPdf(
     // Pass 1: Maximum native resolution up to 2600px at JPEG 0.92
     let built = await buildPdfWithPhotoQuality(2600, 0.92);
 
-    // Pass 2 (rare 12+ page edge case): stay comfortably under Chrome runtime message / Gemini transfer caps (~9.5 MB)
-    if (built.bytes.byteLength > 9_500_000) {
+    // Pass 2 & 3 (multi-page edge cases): keep PDF comfortably under ~7.5 MB for Chrome extension & Gemini transfer
+    if (built.bytes.byteLength > 7_500_000) {
       built = await buildPdfWithPhotoQuality(1900, 0.85);
+    }
+    if (built.bytes.byteLength > 7_500_000) {
+      built = await buildPdfWithPhotoQuality(1450, 0.76);
     }
 
     const pdfCopy = new Uint8Array(built.bytes);

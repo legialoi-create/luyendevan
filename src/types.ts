@@ -229,6 +229,16 @@ export type SubmissionStatus =
   | 'confirmed'
   | 'error';
 
+export interface DriveGradingPdfMeta {
+  fileId: string;
+  fileName: string;
+  url: string;
+  viewUrl: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  savedAt: string;
+}
+
 export interface SubmissionDetail {
   id: string;
   studentId: number;
@@ -270,6 +280,7 @@ export interface SubmissionDetail {
   pendingImageCount?: number;
   rubricText?: string;
   examFullText?: string;
+  gradingPdf?: DriveGradingPdfMeta | null;
 }
 
 export interface GradebookRow {

@@ -18,6 +18,7 @@ import type {
   AuditLogEntry,
   ClassExamStats,
   ClassInfo,
+  DriveGradingPdfMeta,
   ExamQuestion,
   GradebookRow,
   GradeHistoryEntry,
@@ -2579,9 +2580,62 @@ export async function getSubmissionDetailAdminFirestore(
         hydratedImages,
       }),
       storageRepo,
+      gradingPdf: driveDoc?.gradingPdf ?? null,
     },
     history,
   };
+}
+
+export async function saveGradingPdfMetaAdminFirestore(
+  submissionId: string,
+  gradingPdf: DriveGradingPdfMeta
+): Promise<boolean> {
+  if (!isDriveStorageConfigured()) return false;
+  const [fsSnapRes, driveDocRes] = await Promise.allSettled([
+    getDoc(doc(db, 'submissions', submissionId)),
+    getSubmissionFromDriveViaAppsScript(submissionId),
+  ]);
+  const driveDoc = driveDocRes.status === 'fulfilled' ? driveDocRes.value : null;
+  const fsDoc =
+    fsSnapRes.status === 'fulfilled' && fsSnapRes.value.exists()
+      ? (fsSnapRes.value.data() as FirestoreSubmissionDoc)
+      : null;
+
+  const baseRecord: DriveSubmissionRecord | null = driveDoc
+    ? { ...driveDoc, gradingPdf }
+    : fsDoc
+      ? {
+          id: fsDoc.id,
+          studentDocId: fsDoc.studentDocId,
+          studentId: fsDoc.studentId,
+          gradeLevel: fsDoc.gradeLevel,
+          className: fsDoc.className,
+          studentName: fsDoc.studentName,
+          examId: fsDoc.examId,
+          examTitle: fsDoc.examTitle,
+          status: fsDoc.status,
+          progressStep: fsDoc.progressStep,
+          progressMessage: fsDoc.progressMessage,
+          submittedAt: fsDoc.submittedAt,
+          durationUsedSec: fsDoc.durationUsedSec,
+          typedAnswers: fsDoc.typedAnswers,
+          images: Array.isArray(fsDoc.images) ? fsDoc.images : [],
+          ocrResult: fsDoc.ocrResult ?? null,
+          aiResult: fsDoc.aiResult ?? null,
+          teacherAdjustedResult: fsDoc.teacherAdjustedResult ?? null,
+          aiScores: sanitizeScoreSummary(fsDoc.aiScores),
+          officialScores: sanitizeScoreSummary(fsDoc.officialScores),
+          confirmedBy: fsDoc.confirmedBy ?? null,
+          confirmedAt: fsDoc.confirmedAt ?? null,
+          adjustmentReason: fsDoc.adjustmentReason ?? null,
+          errorMessage: fsDoc.errorMessage ?? null,
+          gradingPdf,
+          storageRepo: 'google_drive',
+        }
+      : null;
+
+  if (!baseRecord) return false;
+  return saveSubmissionToDriveViaAppsScript(baseRecord);
 }
 
 export async function confirmSubmissionAdminFirestore(
@@ -2779,6 +2833,7 @@ export async function confirmSubmissionAdminFirestore(
           errorMessage: null,
           updatedAtIso: nowIso,
           history: mergedDriveHistory,
+          gradingPdf: driveCurrent?.gradingPdf ?? null,
           storageRepo: 'google_drive',
         },
         historyEntry: histEntry,
@@ -3382,7 +3437,7 @@ export async function regradeSubmissionAdminFirestore(
 
   const sanitizedAiScores = sanitizeScoreSummary(aiOutcome.aiScores);
   let savedRegradeToDrive = false;
-  if (isDriveStorageConfigured() && (driveDoc || !fsExists)) {
+  if (isDriveStorageConfigured()) {
     try {
       savedRegradeToDrive = await saveSubmissionToDriveViaAppsScript({
         id: sub.id,
@@ -3410,6 +3465,7 @@ export async function regradeSubmissionAdminFirestore(
         adjustmentReason: sub.adjustmentReason ?? null,
         errorMessage: clampOptStr(aiOutcome.errorMessage, 1000),
         updatedAtIso: nowIso,
+        gradingPdf: driveDoc?.gradingPdf ?? null,
         storageRepo: 'google_drive',
       });
     } catch {
@@ -3473,6 +3529,9 @@ export async function deleteSubmissionAdminFirestore(submissionId: string): Prom
   for (const img of [...(fsSubData?.images || []), ...(driveDoc?.images || [])]) {
     const id = img.driveFileId || extractDriveFileIdFromUrl(img.url);
     if (id) driveFileIds.add(id);
+  }
+  if (driveDoc?.gradingPdf?.fileId) {
+    driveFileIds.add(driveDoc.gradingPdf.fileId);
   }
 
   let deletedDrive = false;
