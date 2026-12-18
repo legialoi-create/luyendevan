@@ -13,6 +13,7 @@ interface ProtectedImageProps {
   token: string;
   alt: string;
   driveFileId?: string;
+  status?: string;
   className?: string;
   onClick?: () => void;
 }
@@ -28,6 +29,7 @@ export function ProtectedImage({
   token,
   alt,
   driveFileId,
+  status,
   className,
   onClick,
 }: ProtectedImageProps) {
@@ -52,10 +54,13 @@ export function ProtectedImage({
       return;
     }
 
-    // External Google Drive / HTTPS URL: render directly first (never send Bearer token to external hosts!)
+    // External Google Drive / HTTPS URL: render thumbnail directly first (never send Bearer token to external hosts!)
     if (resolvedDriveId || isExternalHttpUrl(src)) {
       setFailed(false);
-      setObjectUrl(src || getDriveDirectViewUrl(resolvedDriveId));
+      const isDriveHtmlView =
+        Boolean(resolvedDriveId) &&
+        (!src || /drive\.google\.com\/(?:file\/d\/|open\?)/i.test(src));
+      setObjectUrl(isDriveHtmlView ? getDriveDirectViewUrl(resolvedDriveId) : src);
       return;
     }
 
@@ -102,11 +107,22 @@ export function ProtectedImage({
   }
 
   if (!src && !resolvedDriveId) {
+    const isCleanedConfirmed = status === 'confirmed';
     return (
-      <div className="flex flex-col items-center justify-center gap-1.5 bg-slate-50 text-slate-600 p-4 rounded-lg border border-slate-200 min-h-[110px]">
-        <FileCheck2 className="w-5 h-5 text-blue-700" />
+      <div
+        className={`flex flex-col items-center justify-center gap-1.5 p-4 rounded-lg border min-h-[110px] ${
+          isCleanedConfirmed
+            ? 'bg-slate-50 text-slate-600 border-slate-200'
+            : 'bg-amber-50 text-amber-900 border-amber-200'
+        }`}
+      >
+        <FileCheck2
+          className={`w-5 h-5 ${isCleanedConfirmed ? 'text-slate-500' : 'text-amber-700'}`}
+        />
         <span className="text-xs text-center leading-relaxed">
-          {alt} — Ảnh bài làm đã được lưu an toàn trên hệ thống.
+          {isCleanedConfirmed
+            ? `${alt} — Ảnh bài làm đã được dọn gọn sau khi chốt điểm.`
+            : `${alt} — Thiếu dữ liệu ảnh trên Google Drive / Firebase (tệp ảnh chưa kịp tải lên khi học sinh nộp bài).`}
         </span>
       </div>
     );

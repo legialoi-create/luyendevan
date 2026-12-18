@@ -57,6 +57,7 @@ import {
   deleteSubmissionFromDriveViaAppsScript,
   extractDriveFileIdFromUrl,
   fetchFileFromDriveViaAppsScript,
+  getDriveDirectViewUrl,
   getFallbackSubmissionsFromSheets,
   getSubmissionFromDriveViaAppsScript,
   isDriveStorageConfigured,
@@ -777,6 +778,54 @@ function mapPublicExamDoc(d: FirestoreExamDoc): PublicExam {
   };
 }
 
+function mergeSubmissionImages(
+  primaryImages: SubmissionImageMeta[] | undefined,
+  secondaryImages: SubmissionImageMeta[] | undefined,
+  fallbackUrls?: string[] | undefined,
+  fallbackIds?: string[] | undefined
+): SubmissionImageMeta[] {
+  const baseList = Array.isArray(primaryImages) && primaryImages.length > 0
+    ? primaryImages
+    : Array.isArray(secondaryImages)
+      ? secondaryImages
+      : [];
+  const altList = Array.isArray(secondaryImages) ? secondaryImages : [];
+  const urls = Array.isArray(fallbackUrls) ? fallbackUrls : [];
+  const ids = Array.isArray(fallbackIds) ? fallbackIds : [];
+
+  return baseList.map((img, idx) => {
+    const matchAlt =
+      altList.find((a) => a.id && img.id && a.id === img.id) ||
+      altList.find((a) => a.questionId === img.questionId && a.pageOrder === img.pageOrder) ||
+      altList[idx];
+
+    const rawUrl =
+      img.url ||
+      matchAlt?.url ||
+      urls[idx] ||
+      '';
+    const resolvedDriveId =
+      img.driveFileId ||
+      matchAlt?.driveFileId ||
+      extractDriveFileIdFromUrl(rawUrl) ||
+      ids[idx] ||
+      '';
+    const resolvedUrl =
+      rawUrl ||
+      (resolvedDriveId ? getDriveDirectViewUrl(resolvedDriveId) : '');
+
+    return {
+      ...img,
+      url: resolvedUrl,
+      ...(resolvedDriveId ? { driveFileId: resolvedDriveId } : {}),
+      storageProvider:
+        img.storageProvider ||
+        matchAlt?.storageProvider ||
+        (resolvedDriveId ? 'google_drive' : undefined),
+    };
+  });
+}
+
 function mapSubmissionDetail(
   d: FirestoreSubmissionDoc,
   options?: {
@@ -787,11 +836,12 @@ function mapSubmissionDetail(
     gradingPdf?: DriveGradingPdfMeta | null;
   }
 ): SubmissionDetail {
-  const imagesList = options?.hydratedImages
+  const rawImages = options?.hydratedImages
     ? options.hydratedImages
     : Array.isArray(d.images)
       ? d.images
       : [];
+  const imagesList = mergeSubmissionImages(rawImages, undefined, d.imageUrls, d.imageFileIds);
   const derivedUrls =
     Array.isArray(d.imageUrls) && d.imageUrls.length > 0
       ? d.imageUrls
@@ -1393,7 +1443,12 @@ export async function getPublicSubmissionFirestore(
       submittedAt: driveDoc.submittedAt,
       durationUsedSec: driveDoc.durationUsedSec,
       typedAnswers: driveDoc.typedAnswers,
-      images: driveDoc.images?.length ? driveDoc.images : base.images || [],
+      images: mergeSubmissionImages(
+        base.images,
+        driveDoc.images,
+        base.imageUrls,
+        base.imageFileIds
+      ),
       ocrResult: driveDoc.ocrResult ?? base.ocrResult ?? null,
       aiResult: driveDoc.aiResult ?? base.aiResult ?? null,
       teacherAdjustedResult: driveDoc.teacherAdjustedResult ?? base.teacherAdjustedResult ?? null,
@@ -1407,7 +1462,17 @@ export async function getPublicSubmissionFirestore(
     return { submission: mapSubmissionDetail(merged) };
   }
 
-  return { submission: mapSubmissionDetail(fsDoc!) };
+  return {
+    submission: mapSubmissionDetail({
+      ...fsDoc!,
+      images: mergeSubmissionImages(
+        fsDoc?.images,
+        driveDoc?.images,
+        fsDoc?.imageUrls,
+        fsDoc?.imageFileIds
+      ),
+    }),
+  };
 }
 
 export async function lookupStudentSubmissionFirestore(params: {
@@ -1615,9 +1680,20 @@ async function fetchAllAdminSubmissions(forceRefresh = false): Promise<MergedAdm
           (driveIsConfirmed && !fsIsConfirmed) ||
           Boolean(dr.confirmedAt && (!existing.confirmedAt || dr.confirmedAt > existing.confirmedAt));
 
+        const mergedImages = mergeSubmissionImages(
+          existing.images,
+          dr.images,
+          existing.imageUrls,
+          existing.imageFileIds
+        );
+
         mergedMap.set(dr.id, {
           ...existing,
-          images: existing.images?.length ? existing.images : dr.images || [],
+          images: mergedImages,
+          typedAnswers:
+            existing.typedAnswers && Object.values(existing.typedAnswers).some((v) => Boolean(v?.trim()))
+              ? existing.typedAnswers
+              : sanitizeTypedAnswers(dr.typedAnswers || {}),
           status: driveNewer ? dr.status : existing.status,
           officialScores: driveNewer
             ? sanitizeScoreSummary(dr.officialScores)
@@ -1631,7 +1707,7 @@ async function fetchAllAdminSubmissions(forceRefresh = false): Promise<MergedAdm
             ? dr.adjustmentReason ?? existing.adjustmentReason
             : existing.adjustmentReason,
           storageRepo: resolveSubmissionStorageRepo(
-            existing.images?.length ? existing.images : dr.images,
+            mergedImages,
             existing.pendingImageCount,
             'google_drive'
           ),
@@ -2526,9 +2602,12 @@ export async function getSubmissionDetailAdminFirestore(
         adjustmentReason: driveDoc.adjustmentReason ?? subDoc.adjustmentReason ?? null,
       };
     }
-    if ((!subDoc.images || subDoc.images.length === 0) && Array.isArray(driveDoc.images)) {
-      subDoc.images = driveDoc.images;
-    }
+    subDoc.images = mergeSubmissionImages(
+      subDoc.images,
+      driveDoc.images,
+      subDoc.imageUrls,
+      subDoc.imageFileIds
+    );
   }
 
   let teacherPrivateNote = driveDoc?.teacherPrivateNote || '';
@@ -2543,7 +2622,12 @@ export async function getSubmissionDetailAdminFirestore(
     getStaleCachedValue<TeacherExam[]>(CACHE_KEYS.ADMIN_EXAMS)?.find((e) => e.id === subDoc.examId);
   let examFullText = cachedExam?.fullText || '';
   let history: GradeHistoryEntry[] = Array.isArray(driveDoc?.history) ? [...driveDoc.history] : [];
-  let hydratedImages: SubmissionImageMeta[] = Array.isArray(subDoc.images) ? [...subDoc.images] : [];
+  let hydratedImages: SubmissionImageMeta[] = mergeSubmissionImages(
+    subDoc.images,
+    driveDoc?.images,
+    subDoc.imageUrls,
+    subDoc.imageFileIds
+  );
 
   const needPendingImagesRead =
     Boolean(fsDoc) &&
@@ -2582,7 +2666,9 @@ export async function getSubmissionDetailAdminFirestore(
     );
   }
 
-  if (pendingImgRes.status === 'fulfilled' && pendingImgRes.value) {
+  if (pendingImgRes.status === 'rejected') {
+    console.warn('Could not read pendingImages subcollection:', pendingImgRes.reason);
+  } else if (pendingImgRes.status === 'fulfilled' && pendingImgRes.value) {
     const pendingImgs = pendingImgRes.value.docs
       .map((d) => d.data() as PendingImageDoc)
       .sort((a, b) => (a.pageOrder || 1) - (b.pageOrder || 1));

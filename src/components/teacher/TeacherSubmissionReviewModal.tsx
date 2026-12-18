@@ -119,6 +119,7 @@ export function TeacherSubmissionReviewModal({
     needsExtensionHelp?: boolean;
     canRetryAutoGrade?: boolean;
     canManualDownloadPdf?: boolean;
+    canProceedWithoutPhotos?: boolean;
   } | null>(null);
   const [geminiOcrWarnings, setGeminiOcrWarnings] = useState<string[]>([]);
   const [scoreWarning, setScoreWarning] = useState<string | null>(null);
@@ -352,6 +353,11 @@ export function TeacherSubmissionReviewModal({
     [detail]
   );
 
+  const missingAttachmentCount = useMemo(
+    () => (detail?.images || []).filter((i) => !i.url && !i.driveFileId).length,
+    [detail]
+  );
+
   // Live auto-recalculated section & total scores using each exam's dynamic maxScore
   const calculatedScores = useMemo(() => {
     const readingQuestions = editableQuestions.filter((q) => q.questionId.startsWith('reading_'));
@@ -531,7 +537,7 @@ export function TeacherSubmissionReviewModal({
 
   function getPdfCacheSignature(subDetail: SubmissionDetail): string {
     const imgKey = (subDetail.images || [])
-      .map((img) => `${img.id}:${img.driveFileId || img.url || ''}`)
+      .map((img) => `${img.id}:${img.driveFileId || img.url || 'missing'}`)
       .join('|');
     return `${subDetail.submittedAt || ''}:${subDetail.images.length}:${subDetail.pdfFileId || ''}:${imgKey}`;
   }
@@ -640,6 +646,7 @@ export function TeacherSubmissionReviewModal({
   // so clicking "AI chấm" pushes directly to Gemini without delay or Save-As prompts.
   useEffect(() => {
     if (!detail) return;
+    if (detail.images.length > 0 && imageAttachmentCount === 0) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       if (cancelled) return;
@@ -651,12 +658,29 @@ export function TeacherSubmissionReviewModal({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [detail?.id, detail?.submittedAt, detail?.images.length, detail?.pdfFileId]);
+  }, [detail?.id, detail?.submittedAt, detail?.images.length, detail?.pdfFileId, imageAttachmentCount]);
 
-  async function handleOneClickAutoGradeViaExtension(forceRegenerate = false) {
+  async function handleOneClickAutoGradeViaExtension(
+    forceRegenerate = false,
+    allowMissingImages = false
+  ) {
     if (!detail || startingAutoGradeRef.current) return;
     if (skillAutoPending && !forceRegenerate) return;
-    if (!forceRegenerate && Date.now() - lastDispatchAtRef.current < 2500) return;
+    if (!forceRegenerate && !allowMissingImages && Date.now() - lastDispatchAtRef.current < 2500) return;
+
+    if (
+      detail.images.length > 0 &&
+      imageAttachmentCount === 0 &&
+      !allowMissingImages &&
+      detail.status !== 'confirmed'
+    ) {
+      setBridgeFeedback({
+        tone: 'danger',
+        canProceedWithoutPhotos: true,
+        text: `Bài nộp này ghi nhận ${detail.images.length} ảnh nhưng KHÔNG tìm thấy tệp ảnh thật trên Google Drive hay Firebase (do lỗi tải ảnh lúc học sinh nộp trước đó). Nếu tạo PDF lúc này, tệp PDF sẽ thiếu phần ảnh viết tay của học sinh. Cô/thầy nên yêu cầu học sinh nộp lại ảnh rõ nét hoặc bấm nút bên dưới nếu vẫn muốn chấm riêng phần đã gõ chữ.`,
+      });
+      return;
+    }
 
     startingAutoGradeRef.current = true;
     setStitchingImage(true);
@@ -944,7 +968,12 @@ export function TeacherSubmissionReviewModal({
                 <div className="flex items-center gap-1.5">
                   {(
                     [
-                      ['images', `Bài làm gốc (${detail.images.length})`],
+                      [
+                        'images',
+                        missingAttachmentCount > 0
+                          ? `Bài làm gốc (${imageAttachmentCount}/${detail.images.length})`
+                          : `Bài làm gốc (${detail.images.length})`,
+                      ],
                       ['ocr', 'Văn bản OCR'],
                       ['rubric', 'Hướng dẫn chấm (Mật)'],
                     ] as const
@@ -1111,8 +1140,20 @@ export function TeacherSubmissionReviewModal({
                     <p>{bridgeFeedback.text}</p>
                     {(bridgeFeedback.canRetryAutoGrade ||
                       bridgeFeedback.needsExtensionHelp ||
-                      bridgeFeedback.canManualDownloadPdf) && (
+                      bridgeFeedback.canManualDownloadPdf ||
+                      bridgeFeedback.canProceedWithoutPhotos) && (
                       <div className="flex flex-wrap items-center gap-2">
+                        {bridgeFeedback.canProceedWithoutPhotos && (
+                          <button
+                            type="button"
+                            disabled={stitchingImage || skillAutoPending}
+                            onClick={() => void handleOneClickAutoGradeViaExtension(true, true)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-700 hover:bg-red-800 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>Vẫn tạo PDF & chấm phần đã gõ chữ</span>
+                          </button>
+                        )}
                         {bridgeFeedback.canRetryAutoGrade && (
                           <button
                             type="button"
@@ -1225,6 +1266,7 @@ export function TeacherSubmissionReviewModal({
                           <ProtectedImage
                             src={item.url}
                             driveFileId={item.driveFileId}
+                            status={detail.status}
                             token={token}
                             alt={`${labelPrefix} – Trang ${item.pageOrder}`}
                             className="w-full rounded-lg border border-slate-200 object-contain bg-slate-100 max-h-[520px]"
@@ -1276,6 +1318,16 @@ export function TeacherSubmissionReviewModal({
 
                   return (
                     <>
+                      {missingAttachmentCount > 0 && detail.status !== 'confirmed' && (
+                        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1">
+                          <p className="font-bold text-amber-900">
+                            Thiếu {missingAttachmentCount}/{detail.images.length} tệp ảnh thật trên Google Drive / Firebase
+                          </p>
+                          <p className="leading-relaxed">
+                            Bài nộp này được gửi lúc mạng/kho cũ bị gián đoạn (ảnh gốc nặng &gt; 1MB nên chưa lưu được lên máy chủ). Hệ thống chỉ hiển thị được phần chữ đã gõ và không thể ghép ảnh vào PDF — cô/thầy vui lòng nhắc học sinh nộp lại ảnh bài làm.
+                          </p>
+                        </div>
+                      )}
                       {fullFiles.length > 0 && (
                         <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
                           <h4 className="text-sm font-bold text-blue-900">
