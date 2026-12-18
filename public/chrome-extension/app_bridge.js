@@ -2,8 +2,16 @@
   if (window.__NGUVAN_APP_BRIDGE_INSTALLED__) return;
   window.__NGUVAN_APP_BRIDGE_INSTALLED__ = true;
 
-  const EXT_VERSION = '2.2.0';
+  const EXT_VERSION = '2.2.1';
   const dispatchedJobIds = new Set();
+
+  function getExtId() {
+    try {
+      return (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id) || '';
+    } catch {
+      return '';
+    }
+  }
 
   function postToPage(type, extra = {}) {
     window.postMessage(
@@ -11,6 +19,8 @@
         source: 'NGU_VAN_EXT',
         type,
         version: EXT_VERSION,
+        protocol: 'v2',
+        extId: getExtId(),
         ...extra,
       },
       '*'
@@ -47,7 +57,15 @@
       return;
     }
 
-    if (data.type === 'START_GEMINI_SKILL_GRADE') {
+    if (
+      data.type === 'START_GEMINI_SKILL_GRADE' ||
+      data.type === 'START_GEMINI_SKILL_GRADE_V2'
+    ) {
+      const myExtId = getExtId();
+      if (data.targetExtId && myExtId && data.targetExtId !== myExtId) {
+        return;
+      }
+
       if (!isRuntimeAvailable()) {
         postToPage('JOB_START_FAILED', {
           jobId: data.jobId,
@@ -60,6 +78,16 @@
       if (data.jobId && dispatchedJobIds.has(data.jobId)) {
         return;
       }
+
+      // Shared DOM lock across all isolated worlds so two copies of the extension never both fire
+      if (data.jobId && document.documentElement) {
+        const existingClaim = document.documentElement.dataset.nguvanJobClaim;
+        if (existingClaim && existingClaim.startsWith(`${data.jobId}:`)) {
+          return;
+        }
+        document.documentElement.dataset.nguvanJobClaim = `${data.jobId}:${myExtId || EXT_VERSION}`;
+      }
+
       if (data.jobId) {
         dispatchedJobIds.add(data.jobId);
       }

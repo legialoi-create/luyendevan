@@ -92,6 +92,10 @@ export function TeacherSubmissionReviewModal({
   const [extensionReady, setExtensionReady] = useState(false);
   const [extensionVersion, setExtensionVersion] = useState<string | null>(null);
   const extensionVersionRef = useRef<string | null>(null);
+  const allResponderKeysRef = useRef<Set<string>>(new Set());
+  const v2ResponderIdsRef = useRef<Set<string>>(new Set());
+  const preferredExtIdRef = useRef<string | null>(null);
+  const lastDispatchAtRef = useRef<number>(0);
   const [skillAutoPending, setSkillAutoPending] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
@@ -210,9 +214,27 @@ export function TeacherSubmissionReviewModal({
 
       if (d.type === 'EXTENSION_READY') {
         setExtensionReady(true);
-        if (typeof d.version === 'string' && d.version) {
-          extensionVersionRef.current = d.version;
-          setExtensionVersion(d.version);
+        const ver = typeof d.version === 'string' && d.version ? d.version : null;
+        const extId = typeof d.extId === 'string' && d.extId ? d.extId : null;
+        const responderKey = extId || `legacy:${ver || 'unknown'}`;
+        allResponderKeysRef.current.add(responderKey);
+
+        if (d.protocol === 'v2' && extId) {
+          v2ResponderIdsRef.current.add(extId);
+          if (!preferredExtIdRef.current) {
+            preferredExtIdRef.current = extId;
+          }
+        }
+
+        if (ver) {
+          const curVer = extensionVersionRef.current;
+          if (!curVer || curVer.localeCompare(ver, undefined, { numeric: true }) < 0) {
+            extensionVersionRef.current = ver;
+            setExtensionVersion(ver);
+            if (d.protocol === 'v2' && extId) {
+              preferredExtIdRef.current = extId;
+            }
+          }
         }
         return;
       }
@@ -633,6 +655,9 @@ export function TeacherSubmissionReviewModal({
 
   async function handleOneClickAutoGradeViaExtension(forceRegenerate = false) {
     if (!detail || startingAutoGradeRef.current) return;
+    if (skillAutoPending && !forceRegenerate) return;
+    if (!forceRegenerate && Date.now() - lastDispatchAtRef.current < 2500) return;
+
     startingAutoGradeRef.current = true;
     setStitchingImage(true);
     setBridgeFeedback(null);
@@ -661,7 +686,7 @@ export function TeacherSubmissionReviewModal({
       const isOutdatedExt =
         isExtReady &&
         detectedVersion !== null &&
-        detectedVersion.localeCompare('2.2.0', undefined, { numeric: true }) < 0;
+        detectedVersion.localeCompare('2.2.1', undefined, { numeric: true }) < 0;
 
       const promptText = `${skillCommand} Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và trả về DUY NHẤT 1 khối \`\`\`json ... \`\`\`.`;
 
@@ -718,10 +743,16 @@ export function TeacherSubmissionReviewModal({
         });
       }, 90000);
 
+      lastDispatchAtRef.current = Date.now();
+      const useV2Protocol = v2ResponderIdsRef.current.size > 0;
+      const hasDuplicateLegacyExts =
+        allResponderKeysRef.current.size >= 2 && !useV2Protocol;
+
       window.postMessage(
         {
           source: 'NGU_VAN_APP',
-          type: 'START_GEMINI_SKILL_GRADE',
+          type: useV2Protocol ? 'START_GEMINI_SKILL_GRADE_V2' : 'START_GEMINI_SKILL_GRADE',
+          targetExtId: useV2Protocol ? preferredExtIdRef.current || undefined : undefined,
           jobId,
           submissionId,
           studentName: detail.studentName,
@@ -742,12 +773,15 @@ export function TeacherSubmissionReviewModal({
         '*'
       );
 
-      const outdatedNote = isOutdatedExt
-        ? ` (Gợi ý: Tiện ích đang ở bản ${detectedVersion}, có thể cập nhật lên v2.2.0 để ổn định hơn).`
-        : '';
+      const outdatedNote = hasDuplicateLegacyExts
+        ? ' (Lưu ý: Đang bật 2 bản Tiện ích cũ cùng lúc trong chrome://extensions nên dễ mở 2 tab — hãy xóa bớt bản cũ và cập nhật lên v2.2.1).'
+        : isOutdatedExt
+          ? ` (Gợi ý: Tiện ích đang ở bản ${detectedVersion}, có thể cập nhật lên v2.2.1 để tự động tái sử dụng đúng 1 tab Gemini).`
+          : '';
 
       setBridgeFeedback({
-        tone: 'info',
+        tone: hasDuplicateLegacyExts ? 'warning' : 'info',
+        needsExtensionHelp: hasDuplicateLegacyExts,
         text: `Đã sẵn sàng PDF ${pdfPkg.totalPages} trang${summaryDetails}. Đang đẩy thẳng sang Google Gemini kèm ${skillCommand}... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.${outdatedNote}`,
       });
     } catch (err) {
@@ -778,7 +812,7 @@ export function TeacherSubmissionReviewModal({
       await downloadChromeExtensionZip();
       setBridgeFeedback({
         tone: 'info',
-        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.2.0). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
+        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.2.1). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
       });
     } catch (err) {
       setBridgeFeedback({

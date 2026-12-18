@@ -1,6 +1,37 @@
 const JOB_STORAGE_KEY = 'nguvan_active_gemini_job_v2';
+const MANAGED_GEMINI_TAB_KEY = 'nguvan_managed_gemini_tab_id_v1';
 const JOB_TTL_MS = 15 * 60 * 1000;
 let inMemoryJob = null;
+let managedGeminiTabId = null;
+let startJobMutex = Promise.resolve();
+let lastStartedSignature = { key: '', at: 0, tabId: null };
+
+async function getManagedGeminiTabId() {
+  if (typeof managedGeminiTabId === 'number') return managedGeminiTabId;
+  try {
+    const data = await chrome.storage.local.get(MANAGED_GEMINI_TAB_KEY);
+    if (typeof data[MANAGED_GEMINI_TAB_KEY] === 'number') {
+      managedGeminiTabId = data[MANAGED_GEMINI_TAB_KEY];
+      return managedGeminiTabId;
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return null;
+}
+
+async function setManagedGeminiTabId(tabId) {
+  managedGeminiTabId = typeof tabId === 'number' ? tabId : null;
+  try {
+    if (typeof tabId === 'number') {
+      await chrome.storage.local.set({ [MANAGED_GEMINI_TAB_KEY]: tabId });
+    } else {
+      await chrome.storage.local.remove(MANAGED_GEMINI_TAB_KEY);
+    }
+  } catch {
+    // Ignore storage write error
+  }
+}
 
 async function saveActiveJob(job) {
   inMemoryJob = job;
@@ -43,64 +74,120 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return;
 
   if (message.type === 'START_GEMINI_JOB') {
-    (async () => {
-      const payload = message.payload || {};
-      if (inMemoryJob && inMemoryJob.jobId === payload.jobId && inMemoryJob.geminiTabId) {
-        sendResponse({ ok: true, geminiTabId: inMemoryJob.geminiTabId, deduplicated: true });
-        return;
-      }
+    const payload = message.payload || {};
+    const dedupKey = `${payload.submissionId || ''}:${payload.jobId || ''}`;
+    const subOnlyKey = String(payload.submissionId || '');
 
-      const sourceTabId = sender.tab?.id ?? null;
-      const sourceFrameId = sender.frameId ?? 0;
-      const targetUrl =
-        typeof payload.geminiUrl === 'string' && payload.geminiUrl.startsWith('https://gemini.google.com/')
-          ? payload.geminiUrl
-          : 'https://gemini.google.com/app';
+    // Synchronous guard before entering async mutex
+    if (
+      inMemoryJob &&
+      inMemoryJob.jobId === payload.jobId &&
+      inMemoryJob.geminiTabId
+    ) {
+      sendResponse({ ok: true, geminiTabId: inMemoryJob.geminiTabId, deduplicated: true });
+      return;
+    }
+    if (
+      Date.now() - lastStartedSignature.at < 3000 &&
+      (lastStartedSignature.key === dedupKey ||
+        (subOnlyKey && lastStartedSignature.key.startsWith(`${subOnlyKey}:`))) &&
+      lastStartedSignature.tabId
+    ) {
+      sendResponse({ ok: true, geminiTabId: lastStartedSignature.tabId, deduplicated: true });
+      return;
+    }
 
-      const fileDataUrl = payload.fileDataUrl || payload.imageDataUrl || '';
-      const fileName = payload.fileName || payload.imageFileName || 'bai_lam_tron_bo.pdf';
-      const fileMimeType = payload.fileMimeType || 'application/pdf';
+    startJobMutex = startJobMutex
+      .catch(() => {})
+      .then(async () => {
+        const current = await getActiveJob();
+        if (current && current.jobId === payload.jobId && current.geminiTabId) {
+          sendResponse({ ok: true, geminiTabId: current.geminiTabId, deduplicated: true });
+          return;
+        }
+        if (
+          Date.now() - lastStartedSignature.at < 3000 &&
+          (lastStartedSignature.key === dedupKey ||
+            (subOnlyKey && lastStartedSignature.key.startsWith(`${subOnlyKey}:`))) &&
+          lastStartedSignature.tabId
+        ) {
+          sendResponse({ ok: true, geminiTabId: lastStartedSignature.tabId, deduplicated: true });
+          return;
+        }
 
-      const job = {
-        jobId: payload.jobId,
-        submissionId: payload.submissionId,
-        studentName: payload.studentName || '',
-        className: payload.className || '',
-        examTitle: payload.examTitle || '',
-        expectedMaxScore: Number(payload.expectedMaxScore) > 0 ? Number(payload.expectedMaxScore) : 10,
-        pdfUrl: payload.pdfUrl || '',
-        skillCommand:
-          payload.skillCommand && payload.skillCommand !== '@@cham-ngu-van-thcs'
-            ? payload.skillCommand
-            : '@cham-ngu-van-thcs',
-        promptText: payload.promptText || '',
-        fileDataUrl,
-        fileName,
-        fileMimeType,
-        sourceTabId,
-        sourceFrameId,
-        geminiTabId: null,
-        stage: 'opening_tab',
-        createdAt: Date.now(),
-      };
+        const sourceTabId = sender.tab?.id ?? null;
+        const sourceFrameId = sender.frameId ?? 0;
+        const targetUrl =
+          typeof payload.geminiUrl === 'string' && payload.geminiUrl.startsWith('https://gemini.google.com/')
+            ? payload.geminiUrl
+            : 'https://gemini.google.com/app';
 
-      inMemoryJob = job;
+        const fileDataUrl = payload.fileDataUrl || payload.imageDataUrl || '';
+        const fileName = payload.fileName || payload.imageFileName || 'bai_lam_tron_bo.pdf';
+        const fileMimeType = payload.fileMimeType || 'application/pdf';
 
-      const createdTab = await chrome.tabs.create({
-        url: targetUrl,
-        active: true,
+        const job = {
+          jobId: payload.jobId,
+          submissionId: payload.submissionId,
+          studentName: payload.studentName || '',
+          className: payload.className || '',
+          examTitle: payload.examTitle || '',
+          expectedMaxScore: Number(payload.expectedMaxScore) > 0 ? Number(payload.expectedMaxScore) : 10,
+          pdfUrl: payload.pdfUrl || '',
+          skillCommand:
+            payload.skillCommand && payload.skillCommand !== '@@cham-ngu-van-thcs'
+              ? payload.skillCommand
+              : '@cham-ngu-van-thcs',
+          promptText: payload.promptText || '',
+          fileDataUrl,
+          fileName,
+          fileMimeType,
+          sourceTabId,
+          sourceFrameId,
+          geminiTabId: null,
+          stage: 'opening_tab',
+          createdAt: Date.now(),
+        };
+
+        inMemoryJob = job;
+
+        // Reuse the extension's single managed Gemini tab if still open so Chrome never accumulates multiple Gemini tabs
+        let targetTab = null;
+        const prevManagedTabId = await getManagedGeminiTabId();
+        if (typeof prevManagedTabId === 'number') {
+          try {
+            const existing = await chrome.tabs.get(prevManagedTabId);
+            if (existing && existing.id) {
+              targetTab = await chrome.tabs.update(existing.id, {
+                url: targetUrl,
+                active: true,
+              });
+            }
+          } catch {
+            await setManagedGeminiTabId(null);
+          }
+        }
+
+        if (!targetTab) {
+          targetTab = await chrome.tabs.create({
+            url: targetUrl,
+            active: true,
+          });
+        }
+
+        job.geminiTabId = targetTab.id;
+        job.stage = 'awaiting_automation';
+        inMemoryJob = job;
+        lastStartedSignature = { key: dedupKey, at: Date.now(), tabId: targetTab.id };
+        await setManagedGeminiTabId(targetTab.id);
+
+        // Respond immediately so the web app never hits a timeout while multi-MB PDF persists in background
+        sendResponse({ ok: true, geminiTabId: targetTab.id });
+        void saveActiveJob(job);
+      })
+      .catch((err) => {
+        sendResponse({ ok: false, error: err?.message || 'Không thể mở tab Gemini.' });
       });
-
-      job.geminiTabId = createdTab.id;
-      job.stage = 'awaiting_automation';
-      inMemoryJob = job;
-
-      // Respond immediately so the web app never hits a timeout while multi-MB PDF persists in background
-      sendResponse({ ok: true, geminiTabId: createdTab.id });
-      void saveActiveJob(job);
-    })().catch((err) => {
-      sendResponse({ ok: false, error: err?.message || 'Không thể mở tab Gemini.' });
-    });
     return true;
   }
 

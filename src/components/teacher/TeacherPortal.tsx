@@ -1788,7 +1788,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     void downloadChromeExtensionZip()
                       .then(() =>
                         setPortalNotice(
-                          'Đã tải gói nguvan_gemini_skill_extension.zip (v2.2.0). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục) rồi tải vào chrome://extensions.'
+                          'Đã tải gói nguvan_gemini_skill_extension.zip (v2.2.1). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục) rồi tải vào chrome://extensions.'
                         )
                       )
                       .finally(() => setDownloadingExtZip(false));
@@ -2081,7 +2081,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       void downloadChromeExtensionZip()
                         .then(() =>
                           setGemSetupFeedback(
-                            'Đã tải nguvan_gemini_skill_extension.zip (v2.2.0)! Lưu ý: Giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục này) -> mở chrome://extensions xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 trang này.'
+                            'Đã tải nguvan_gemini_skill_extension.zip (v2.2.1)! Lưu ý: Giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục này) -> mở chrome://extensions xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 trang này.'
                           )
                         )
                         .catch((err) =>
