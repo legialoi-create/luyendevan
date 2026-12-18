@@ -408,6 +408,7 @@
             "awaiting_confirmation",
             "needs_teacher_review",
             "confirmed",
+            "synced_from_sheet",
             "error"
           ],
           "description": "Grading lifecycle status."
@@ -437,6 +438,43 @@
         "images": {
           "type": "array",
           "description": "Bounded metadata array (max 20) of uploaded files (no binary data)."
+        },
+        "imageUrls": {
+          "type": "array",
+          "description": "List of Google Drive image URLs (max 20)."
+        },
+        "imageFileIds": {
+          "type": "array",
+          "description": "List of Google Drive file IDs (max 20)."
+        },
+        "driveFolderUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Google Drive folder URL for this student's submission."
+        },
+        "pdfUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Google Drive URL for merged grading PDF."
+        },
+        "pdfFileId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Google Drive File ID for merged grading PDF."
+        },
+        "gradingPdf": {
+          "type": "object",
+          "description": "Drive grading PDF metadata snapshot."
+        },
+        "storageMode": {
+          "type": "string",
+          "enum": ["firestore", "sheets_fallback", "synced_from_sheets"],
+          "description": "Submission synchronization storage mode."
+        },
+        "updatedAtIso": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of latest client/sync update."
         },
         "ocrResult": {
           "type": "object",

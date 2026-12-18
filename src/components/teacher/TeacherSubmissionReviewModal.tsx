@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Puzzle,
+  RefreshCw,
   Sparkles,
   Trash2,
   X,
@@ -24,11 +25,13 @@ import { QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
 import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
 import {
+  fetchFileFromDriveViaAppsScript,
   isDriveStorageConfigured,
   uploadGradingPdfToDriveViaAppsScript,
 } from '../../lib/driveStorage.ts';
 import { saveGradingPdfMetaAdminFirestore } from '../../lib/firestoreStore.ts';
 import {
+  blobToDataUrl,
   buildSubmissionGradingPdf,
   copyImageBlobToClipboard,
   copyTextToClipboard,
@@ -88,6 +91,7 @@ export function TeacherSubmissionReviewModal({
   const activeJobIdRef = useRef<string | null>(null);
   const startingAutoGradeRef = useRef(false);
   const jobStartTimeoutRef = useRef<number | null>(null);
+  const completionTimeoutRef = useRef<number | null>(null);
   const [downloadingExt, setDownloadingExt] = useState(false);
   const [stitchingImage, setStitchingImage] = useState(false);
   const [stitchedComposite, setStitchedComposite] = useState<StitchedCompositeResult | null>(null);
@@ -99,8 +103,10 @@ export function TeacherSubmissionReviewModal({
     tone: 'success' | 'warning' | 'danger' | 'info';
     text: string;
     needsExtensionHelp?: boolean;
+    canRetryAutoGrade?: boolean;
   } | null>(null);
   const [geminiOcrWarnings, setGeminiOcrWarnings] = useState<string[]>([]);
+  const [scoreWarning, setScoreWarning] = useState<string | null>(null);
   const [showGeminiImportBox, setShowGeminiImportBox] = useState(false);
   const [geminiPasteText, setGeminiPasteText] = useState('');
   const [geminiParseError, setGeminiParseError] = useState<string | null>(null);
@@ -111,6 +117,7 @@ export function TeacherSubmissionReviewModal({
     setStitchedComposite(null);
     setPackagedPdf(null);
     setBridgeFeedback(null);
+    setScoreWarning(null);
     try {
       const res = await apiJson<{ submission: SubmissionDetail; history: GradeHistoryEntry[] }>(
         `/api/teacher/submissions/${encodeURIComponent(submissionId)}`,
@@ -162,11 +169,27 @@ export function TeacherSubmissionReviewModal({
     void loadDetail();
   }, [submissionId, token]);
 
+  const expectedMaxScore = useMemo(() => {
+    const sum = editableQuestions.reduce((acc, q) => acc + (Number(q.maxScore) || 0), 0);
+    return sum > 0 ? Math.round(sum * 100) / 100 : 10;
+  }, [editableQuestions]);
+
   useEffect(() => {
     let mounted = true;
     void probeGeminiExtension(800).then((ok) => {
       if (mounted) setExtensionReady(ok);
     });
+
+    const clearAllJobTimers = () => {
+      if (jobStartTimeoutRef.current !== null) {
+        window.clearTimeout(jobStartTimeoutRef.current);
+        jobStartTimeoutRef.current = null;
+      }
+      if (completionTimeoutRef.current !== null) {
+        window.clearTimeout(completionTimeoutRef.current);
+        completionTimeoutRef.current = null;
+      }
+    };
 
     const onExtMessage = (event: MessageEvent) => {
       if (event.source !== window) return;
@@ -196,44 +219,45 @@ export function TeacherSubmissionReviewModal({
       }
 
       if (d.type === 'JOB_START_FAILED') {
-        if (jobStartTimeoutRef.current !== null) {
-          window.clearTimeout(jobStartTimeoutRef.current);
-          jobStartTimeoutRef.current = null;
-        }
+        clearAllJobTimers();
         const curJobId = activeJobIdRef.current || activeJobId;
         if (!curJobId || d.jobId === curJobId) {
           setSkillAutoPending(false);
           setBridgeFeedback({
             tone: 'warning',
+            canRetryAutoGrade: true,
             text: d.error || 'Không khởi động được tiện ích Chrome.',
           });
         }
         return;
       }
 
-      if (d.type === 'GEMINI_SKILL_ERROR') {
+      if (d.type === 'GEMINI_SKILL_ERROR' || d.type === 'GEMINI_JOB_ERROR') {
         const curJobId = activeJobIdRef.current || activeJobId;
         if (d.submissionId === submissionId || (curJobId && d.jobId === curJobId)) {
+          clearAllJobTimers();
           setSkillAutoPending(false);
           setBridgeFeedback({
             tone: 'warning',
-            text: d.error || 'Tác vụ tự động trên Gemini đã dừng.',
+            canRetryAutoGrade: true,
+            text: d.error || 'Tác vụ tự động trên Gemini đã dừng hoặc quá thời gian.',
           });
         }
         return;
       }
 
-      if (d.type === 'GEMINI_SKILL_RESULT') {
+      if (d.type === 'GEMINI_SKILL_RESULT' || d.type === 'GEMINI_RESULT_READY') {
         const curJobId = activeJobIdRef.current || activeJobId;
         if (d.submissionId !== submissionId && (!curJobId || d.jobId !== curJobId)) {
           return;
         }
+        clearAllJobTimers();
         setSkillAutoPending(false);
         const raw = String(d.rawText || '');
         setGeminiPasteText(raw);
         setGeminiParseError(null);
         try {
-          const parsed = parseGeminiManualResultJson(raw);
+          const parsed = parseGeminiManualResultJson(raw, expectedMaxScore);
           const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
           const alertCheck = extractIntegrityAlert({
             ocrWarnings: parsed.ocrWarnings,
@@ -241,6 +265,7 @@ export function TeacherSubmissionReviewModal({
             questionImprovements: parsed.questions.map((q) => q.improvements),
           });
           setGeminiOcrWarnings(parsed.ocrWarnings);
+          setScoreWarning(parsed.scoreWarning);
           setEditableQuestions(parsed.questions);
           setSummaryStrengths(parsed.summary.strengths);
           setSummaryMistakes(
@@ -278,13 +303,10 @@ export function TeacherSubmissionReviewModal({
     window.addEventListener('message', onExtMessage);
     return () => {
       mounted = false;
-      if (jobStartTimeoutRef.current !== null) {
-        window.clearTimeout(jobStartTimeoutRef.current);
-        jobStartTimeoutRef.current = null;
-      }
+      clearAllJobTimers();
       window.removeEventListener('message', onExtMessage);
     };
-  }, [submissionId, skillCommand]);
+  }, [submissionId, skillCommand, expectedMaxScore]);
 
   const imageAttachmentCount = useMemo(
     () =>
@@ -445,10 +467,10 @@ export function TeacherSubmissionReviewModal({
   async function persistGradingPdfToDrive(
     subDetail: SubmissionDetail,
     pdfPkg: SubmissionPdfPackageResult
-  ) {
-    if (!isDriveStorageConfigured()) return;
+  ): Promise<DriveGradingPdfMeta | null> {
+    if (!isDriveStorageConfigured()) return null;
     const dedupKey = `${subDetail.id}:${pdfPkg.fileName}:${pdfPkg.byteSize}`;
-    if (uploadedPdfSessionRef.current === dedupKey) return;
+    if (uploadedPdfSessionRef.current === dedupKey && savedGradingPdf) return savedGradingPdf;
     uploadedPdfSessionRef.current = dedupKey;
     setSavingGradingPdf(true);
     try {
@@ -457,20 +479,23 @@ export function TeacherSubmissionReviewModal({
         fileName: pdfPkg.fileName,
         className: subDetail.className,
         examId: subDetail.examId,
+        examName: subDetail.examTitle,
         studentName: subDetail.studentName,
         submissionId: subDetail.id,
       });
       await saveGradingPdfMetaAdminFirestore(subDetail.id, meta).catch(() => false);
       setSavedGradingPdf(meta);
+      return meta;
     } catch (drivePdfErr) {
       uploadedPdfSessionRef.current = null;
       console.warn('Could not save grading PDF to Google Drive:', drivePdfErr);
+      return null;
     } finally {
       setSavingGradingPdf(false);
     }
   }
 
-  async function handleOneClickAutoGradeViaExtension() {
+  async function handleOneClickAutoGradeViaExtension(forceRegenerate = false) {
     if (!detail || startingAutoGradeRef.current) return;
     startingAutoGradeRef.current = true;
     setStitchingImage(true);
@@ -483,13 +508,44 @@ export function TeacherSubmissionReviewModal({
         setExtensionReady(isExtReady);
       }
 
-      const pdfPkg = packagedPdf || (await buildSubmissionGradingPdf(detail, token));
-      setPackagedPdf(pdfPkg);
+      let pdfPkg: SubmissionPdfPackageResult | null = !forceRegenerate ? packagedPdf : null;
+      let reusedSavedDrivePdf = false;
+      const existingDrivePdfId = savedGradingPdf?.fileId || detail.pdfFileId || null;
 
-      // Save the packaged grading PDF to Google Drive concurrently (never delays Gemini)
-      void persistGradingPdfToDrive(detail, pdfPkg);
+      if (!pdfPkg && !forceRegenerate && existingDrivePdfId && isDriveStorageConfigured()) {
+        try {
+          const fetched = await fetchFileFromDriveViaAppsScript(existingDrivePdfId);
+          const dataUrl = await blobToDataUrl(fetched.blob);
+          const fallbackName =
+            savedGradingPdf?.fileName ||
+            `${detail.className}_${detail.studentName.replace(/\s+/g, '_')}_tron_bo_bai_lam.pdf`;
+          pdfPkg = {
+            blob: fetched.blob,
+            dataUrl,
+            fileName: fetched.fileName || fallbackName,
+            totalPages: detail.images.length + 1,
+            photoPageCount: detail.images.length,
+            studentPdfPageCount: 0,
+            rotatedCount: 0,
+            croppedBlankPercent: 0,
+            byteSize: fetched.blob.size,
+          };
+          setPackagedPdf(pdfPkg);
+          reusedSavedDrivePdf = true;
+        } catch (reuseErr) {
+          console.warn('Could not reuse existing Drive PDF, rebuilding fresh PDF:', reuseErr);
+        }
+      }
+
+      if (!pdfPkg) {
+        pdfPkg = await buildSubmissionGradingPdf(detail, token);
+        setPackagedPdf(pdfPkg);
+        // Save fresh PDF to Google Drive and update Firestore pdfUrl/pdfFileId
+        void persistGradingPdfToDrive(detail, pdfPkg);
+      }
 
       const detailNotes: string[] = [];
+      if (reusedSavedDrivePdf) detailNotes.push('dùng lại PDF đã lưu trên Drive');
       if (pdfPkg.rotatedCount > 0) detailNotes.push(`tự xoay thẳng ${pdfPkg.rotatedCount} trang`);
       if (pdfPkg.croppedBlankPercent > 0) detailNotes.push(`cắt ${pdfPkg.croppedBlankPercent}% lề trống`);
       if (pdfPkg.studentPdfPageCount > 0) detailNotes.push(`gộp ${pdfPkg.studentPdfPageCount} trang PDF nộp`);
@@ -499,14 +555,14 @@ export function TeacherSubmissionReviewModal({
       const isOutdatedExt =
         isExtReady &&
         detectedVersion !== null &&
-        detectedVersion.localeCompare('2.1.0', undefined, { numeric: true }) < 0;
+        detectedVersion.localeCompare('2.2.0', undefined, { numeric: true }) < 0;
+
+      const promptText = `${skillCommand} Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và trả về DUY NHẤT 1 khối \`\`\`json ... \`\`\`.`;
 
       if (!isExtReady || isOutdatedExt) {
         downloadBlobFile(pdfPkg.blob, pdfPkg.fileName);
         try {
-          await copyTextToClipboard(
-            `${skillCommand} Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và trả về DUY NHẤT 1 khối \`\`\`json ... \`\`\`.`
-          );
+          await copyTextToClipboard(promptText);
         } catch {
           // Ignore clipboard write errors
         }
@@ -514,8 +570,8 @@ export function TeacherSubmissionReviewModal({
           tone: 'warning',
           needsExtensionHelp: true,
           text: isOutdatedExt
-            ? `Tiện ích Chrome trên máy đang ở bản cũ (${detectedVersion}). Hệ thống đã tải sẵn PDF (${pdfPkg.totalPages} trang${summaryDetails}) về máy và lưu vào Google Drive; cô/thầy bấm "Tải Tiện ích 1 chạm (Chrome)" bên dưới để cập nhật bản 2.1.0 (xóa bản cũ trong chrome://extensions rồi tải lại).`
-            : `Đã tạo & lưu PDF trọn bộ ${pdfPkg.totalPages} trang${summaryDetails} vào Google Drive (đồng thời tải 1 bản về máy). Cô/thầy cài Tiện ích Chrome v2.1.0 (để bấm AI chấm là tự gửi PDF sang Gemini) hoặc kéo thả tệp PDF vừa tải vào Gemini và bấm Ctrl+V.`,
+            ? `Tiện ích Chrome trên máy đang ở bản cũ (${detectedVersion}). Hệ thống đã chuẩn bị sẵn PDF (${pdfPkg.totalPages} trang${summaryDetails}) về máy; cô/thầy bấm "Tải Tiện ích 1 chạm (Chrome)" bên dưới để cập nhật bản 2.2.0 (xóa bản cũ trong chrome://extensions rồi tải lại).`
+            : `Đã đóng gói & lưu PDF trọn bộ ${pdfPkg.totalPages} trang${summaryDetails} vào Google Drive (đồng thời tải 1 bản về máy). Cô/thầy cài Tiện ích Chrome v2.2.0 (để bấm AI chấm là tự gửi PDF sang Gemini) hoặc kéo thả tệp PDF vừa tải vào Gemini và bấm Ctrl+V.`,
         });
         return;
       }
@@ -528,15 +584,34 @@ export function TeacherSubmissionReviewModal({
       if (jobStartTimeoutRef.current !== null) {
         window.clearTimeout(jobStartTimeoutRef.current);
       }
+      if (completionTimeoutRef.current !== null) {
+        window.clearTimeout(completionTimeoutRef.current);
+      }
+
       jobStartTimeoutRef.current = window.setTimeout(() => {
         jobStartTimeoutRef.current = null;
+        if (completionTimeoutRef.current !== null) {
+          window.clearTimeout(completionTimeoutRef.current);
+          completionTimeoutRef.current = null;
+        }
         setSkillAutoPending(false);
         setBridgeFeedback({
           tone: 'warning',
           needsExtensionHelp: true,
+          canRetryAutoGrade: true,
           text: 'Tiện ích chưa phản hồi để mở tab Gemini (thường do vừa cập nhật/tải lại tiện ích). Cô/thầy bấm F5 tải lại trang web này rồi bấm lại "AI chấm" nhé!',
         });
       }, 12000);
+
+      completionTimeoutRef.current = window.setTimeout(() => {
+        completionTimeoutRef.current = null;
+        setSkillAutoPending(false);
+        setBridgeFeedback({
+          tone: 'warning',
+          canRetryAutoGrade: true,
+          text: 'Quá 90 giây nhưng chưa nhận được JSON điểm tự động từ Gemini (có thể Gemini đang trả lời chậm hoặc mất kết nối). Cô/thầy có thể bấm "Thử chấm lại" hoặc dán thủ công kết quả vào ô bên phải.',
+        });
+      }, 90000);
 
       window.postMessage(
         {
@@ -545,8 +620,14 @@ export function TeacherSubmissionReviewModal({
           jobId,
           submissionId,
           studentName: detail.studentName,
+          className: detail.className,
+          examTitle: detail.examTitle,
+          expectedMaxScore,
+          pdfUrl: savedGradingPdf?.viewUrl || savedGradingPdf?.url || detail.pdfUrl || '',
+          pdfBase64: pdfPkg.dataUrl,
           geminiUrl: gemUrl,
           skillCommand,
+          promptText,
           fileDataUrl: pdfPkg.dataUrl,
           fileName: pdfPkg.fileName,
           fileMimeType: 'application/pdf',
@@ -558,16 +639,21 @@ export function TeacherSubmissionReviewModal({
 
       setBridgeFeedback({
         tone: 'info',
-        text: `Đã đóng gói PDF ${pdfPkg.totalPages} trang${summaryDetails} (và đang lưu vào Google Drive). Đang mở Google Gemini, đính kèm PDF và gọi ${skillCommand} (chỉ 1 lần)... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
+        text: `Đã sẵn sàng PDF ${pdfPkg.totalPages} trang${summaryDetails}. Đang mở Google Gemini, đính kèm PDF và gọi ${skillCommand} (chỉ 1 lần)... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
       });
     } catch (err) {
       if (jobStartTimeoutRef.current !== null) {
         window.clearTimeout(jobStartTimeoutRef.current);
         jobStartTimeoutRef.current = null;
       }
+      if (completionTimeoutRef.current !== null) {
+        window.clearTimeout(completionTimeoutRef.current);
+        completionTimeoutRef.current = null;
+      }
       setSkillAutoPending(false);
       setBridgeFeedback({
         tone: 'warning',
+        canRetryAutoGrade: true,
         text: err instanceof Error ? err.message : 'Không thể đóng gói PDF gửi sang Google Gemini.',
       });
     } finally {
@@ -583,7 +669,7 @@ export function TeacherSubmissionReviewModal({
       await downloadChromeExtensionZip();
       setBridgeFeedback({
         tone: 'info',
-        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.1.0). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
+        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.2.0). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
       });
     } catch (err) {
       setBridgeFeedback({
@@ -599,7 +685,7 @@ export function TeacherSubmissionReviewModal({
     setGeminiParseError(null);
     setSaveMessage(null);
     try {
-      const parsed = parseGeminiManualResultJson(geminiPasteText);
+      const parsed = parseGeminiManualResultJson(geminiPasteText, expectedMaxScore);
       const warningsText = parsed.ocrWarnings.length > 0 ? parsed.ocrWarnings.join(' | ') : '';
       const alertCheck = extractIntegrityAlert({
         ocrWarnings: parsed.ocrWarnings,
@@ -607,6 +693,7 @@ export function TeacherSubmissionReviewModal({
         questionImprovements: parsed.questions.map((q) => q.improvements),
       });
       setGeminiOcrWarnings(parsed.ocrWarnings);
+      setScoreWarning(parsed.scoreWarning);
       setEditableQuestions(parsed.questions);
       setSummaryStrengths(parsed.summary.strengths);
       setSummaryMistakes(
@@ -771,7 +858,7 @@ export function TeacherSubmissionReviewModal({
                   <button
                     type="button"
                     disabled={stitchingImage || skillAutoPending}
-                    onClick={() => void handleOneClickAutoGradeViaExtension()}
+                    onClick={() => void handleOneClickAutoGradeViaExtension(false)}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap disabled:opacity-60 cursor-pointer"
                   >
                     {stitchingImage || skillAutoPending ? (
@@ -781,7 +868,7 @@ export function TeacherSubmissionReviewModal({
                     )}
                     <span>
                       {stitchingImage
-                        ? 'Đang tạo PDF trọn bộ...'
+                        ? 'Đang chuẩn bị PDF trọn bộ...'
                         : skillAutoPending
                           ? 'Đang chờ Gemini trả điểm...'
                           : 'AI chấm'}
@@ -821,7 +908,7 @@ export function TeacherSubmissionReviewModal({
                       )}
                     </span>
                     {savedGradingPdf && !savingGradingPdf && (
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2.5">
                         <a
                           href={savedGradingPdf.viewUrl}
                           target="_blank"
@@ -852,6 +939,15 @@ export function TeacherSubmissionReviewModal({
                           <Download className="w-3 h-3" />
                           <span>Tải PDF</span>
                         </button>
+                        <button
+                          type="button"
+                          disabled={stitchingImage || skillAutoPending}
+                          onClick={() => void handleOneClickAutoGradeViaExtension(true)}
+                          className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-blue-800 hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Tạo lại PDF mới</span>
+                        </button>
                       </div>
                     )}
                   </div>
@@ -870,30 +966,45 @@ export function TeacherSubmissionReviewModal({
                     }`}
                   >
                     <p>{bridgeFeedback.text}</p>
-                    {bridgeFeedback.needsExtensionHelp && (
+                    {(bridgeFeedback.canRetryAutoGrade || bridgeFeedback.needsExtensionHelp) && (
                       <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={downloadingExt}
-                          onClick={() => void handleDownloadExtensionFromModal()}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-[11px] font-bold cursor-pointer disabled:opacity-50"
-                        >
-                          {downloadingExt ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Puzzle className="w-3 h-3" />
-                          )}
-                          <span>Tải Tiện ích 1 chạm (Chrome)</span>
-                        </button>
-                        <a
-                          href={gemUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-bold"
-                        >
-                          <span>Mở Google Gemini</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
+                        {bridgeFeedback.canRetryAutoGrade && (
+                          <button
+                            type="button"
+                            disabled={stitchingImage || skillAutoPending}
+                            onClick={() => void handleOneClickAutoGradeViaExtension(false)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Thử chấm lại</span>
+                          </button>
+                        )}
+                        {bridgeFeedback.needsExtensionHelp && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={downloadingExt}
+                              onClick={() => void handleDownloadExtensionFromModal()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              {downloadingExt ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Puzzle className="w-3 h-3" />
+                              )}
+                              <span>Tải Tiện ích 1 chạm (Chrome)</span>
+                            </button>
+                            <a
+                              href={gemUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-bold"
+                            >
+                              <span>Mở Google Gemini</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1124,6 +1235,25 @@ export function TeacherSubmissionReviewModal({
                 {saveMessage && (
                   <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-800">
                     {saveMessage}
+                  </div>
+                )}
+                {scoreWarning && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs sm:text-sm text-amber-950 flex items-start justify-between gap-2.5">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold">Cảnh báo đối chiếu điểm số từ Gemini</p>
+                        <p className="mt-0.5 text-xs leading-relaxed">{scoreWarning}</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Ẩn cảnh báo điểm"
+                      onClick={() => setScoreWarning(null)}
+                      className="p-1 rounded-lg hover:bg-amber-100 text-amber-800 shrink-0 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
                   </div>
                 )}
                 {(() => {

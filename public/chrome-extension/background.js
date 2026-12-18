@@ -65,6 +65,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         jobId: payload.jobId,
         submissionId: payload.submissionId,
         studentName: payload.studentName || '',
+        className: payload.className || '',
+        examTitle: payload.examTitle || '',
+        expectedMaxScore: Number(payload.expectedMaxScore) > 0 ? Number(payload.expectedMaxScore) : 10,
+        pdfUrl: payload.pdfUrl || '',
         skillCommand:
           payload.skillCommand && payload.skillCommand !== '@@cham-ngu-van-thcs'
             ? payload.skillCommand
@@ -127,6 +131,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           jobId: job.jobId,
           submissionId: job.submissionId,
           studentName: job.studentName,
+          className: job.className,
+          examTitle: job.examTitle,
+          expectedMaxScore: job.expectedMaxScore || 10,
+          pdfUrl: job.pdfUrl || '',
           skillCommand: job.skillCommand,
           promptText: job.promptText,
           fileName: job.fileName,
@@ -218,24 +226,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === 'CANCEL_GEMINI_JOB') {
+  if (message.type === 'CANCEL_GEMINI_JOB' || message.type === 'GEMINI_JOB_ERROR') {
     (async () => {
       const job = await getActiveJob();
       if (job && (!message.jobId || job.jobId === message.jobId)) {
         if (job.sourceTabId) {
+          const errMsg = {
+            type: 'DELIVER_GEMINI_ERROR',
+            jobId: job.jobId,
+            submissionId: job.submissionId,
+            error: message.error || 'Đã hủy tác vụ chấm trên Gemini.',
+          };
+          let deliveredErr = false;
           try {
             await chrome.tabs.sendMessage(
               job.sourceTabId,
-              {
-                type: 'DELIVER_GEMINI_ERROR',
-                jobId: job.jobId,
-                submissionId: job.submissionId,
-                error: message.error || 'Đã hủy tác vụ chấm trên Gemini.',
-              },
+              errMsg,
               typeof job.sourceFrameId === 'number' ? { frameId: job.sourceFrameId } : undefined
             );
+            deliveredErr = true;
           } catch {
-            // Ignore closed source tab
+            // Try broadcasting to all frames on source tab
+          }
+          if (!deliveredErr) {
+            try {
+              await chrome.tabs.sendMessage(job.sourceTabId, errMsg);
+              deliveredErr = true;
+            } catch {
+              // Ignore closed source tab
+            }
+          }
+          if (deliveredErr && message.type === 'GEMINI_JOB_ERROR') {
+            try {
+              await chrome.tabs.update(job.sourceTabId, { active: true });
+            } catch {
+              // Ignore focus error
+            }
           }
         }
         await clearActiveJob();

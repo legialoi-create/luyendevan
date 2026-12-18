@@ -38,6 +38,7 @@ import {
   purgeExamPendingImagesAdminFirestore,
   syncDriveGradesToFirestoreAdminFirestore,
   syncLocalSqliteSeedToFirestore,
+  syncSheetsFallbackToFirestoreAdminFirestore,
   type ExamImageStorageSummary,
   type LocalSeedCheckResult,
 } from '../../lib/firestoreStore.ts';
@@ -255,6 +256,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     text: string;
   } | null>(null);
   const [syncingDriveToFs, setSyncingDriveToFs] = useState(false);
+  const [syncingSheetsFallback, setSyncingSheetsFallback] = useState(false);
+  const [sheetsSyncMessage, setSheetsSyncMessage] = useState<{
+    tone: 'success' | 'warning';
+    text: string;
+  } | null>(null);
 
   const unmountedRef = useRef(false);
 
@@ -464,6 +470,30 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       setSyncErr(err instanceof Error ? err.message : 'Không thể kích hoạt hệ thống.');
     } finally {
       setActivatingSystem(false);
+    }
+  }
+
+  async function handleSyncFromSheetsFallback() {
+    setSyncingSheetsFallback(true);
+    setSheetsSyncMessage(null);
+    try {
+      const res = await syncSheetsFallbackToFirestoreAdminFirestore();
+      setSheetsSyncMessage({
+        tone: 'success',
+        text: res.message,
+      });
+      setPortalNotice(res.message);
+      await Promise.all([
+        refreshCore(),
+        loadExamImageStats(),
+        activeTab === 'submissions' ? loadSubmissions() : Promise.resolve(),
+      ]);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Chưa thể đồng bộ bài nộp từ Google Sheets dự phòng.';
+      setSheetsSyncMessage({ tone: 'warning', text: msg });
+    } finally {
+      setSyncingSheetsFallback(false);
     }
   }
 
@@ -995,62 +1025,95 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             </div>
           )}
 
-          <div className="bg-white border border-slate-200 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-            <select
-              value={subClassFilter}
-              onChange={(e) => setSubClassFilter(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-            >
-              <option value="">Tất cả các lớp</option>
-              {classes.map((c) => (
-                <option key={c.name} value={c.name}>
-                  Lớp {c.name} (Khối {c.gradeLevel})
-                </option>
-              ))}
-            </select>
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <select
+                value={subClassFilter}
+                onChange={(e) => setSubClassFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+              >
+                <option value="">Tất cả các lớp</option>
+                {classes.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    Lớp {c.name} (Khối {c.gradeLevel})
+                  </option>
+                ))}
+              </select>
 
-            <select
-              value={subExamFilter}
-              onChange={(e) => setSubExamFilter(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-            >
-              <option value="">Tất cả các đề</option>
-              {exams.map((ex) => (
-                <option key={ex.id} value={ex.id}>
-                  Khối {ex.gradeLevel} · Đề {String(ex.examNumber).padStart(2, '0')} – {ex.title}
-                </option>
-              ))}
-            </select>
+              <select
+                value={subExamFilter}
+                onChange={(e) => setSubExamFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+              >
+                <option value="">Tất cả các đề</option>
+                {exams.map((ex) => (
+                  <option key={ex.id} value={ex.id}>
+                    Khối {ex.gradeLevel} · Đề {String(ex.examNumber).padStart(2, '0')} – {ex.title}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              value={subStatusFilter}
-              onChange={(e) => setSubStatusFilter(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-            >
-              <option value="">Tất cả trạng thái</option>
-              <option value="ungraded">Chưa chấm (Chờ GV chấm)</option>
-              <option value="needs_teacher_review">Mới nộp · Chờ GV chấm</option>
-              <option value="awaiting_confirmation">Đã có điểm tạm · Chờ xác nhận</option>
-              <option value="confirmed">Đã chấm &amp; xác nhận</option>
-            </select>
+              <select
+                value={subStatusFilter}
+                onChange={(e) => setSubStatusFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+              >
+                <option value="">Tất cả trạng thái</option>
+                <option value="ungraded">Chưa chấm (Chờ GV chấm)</option>
+                <option value="needs_teacher_review">Mới nộp · Chờ GV chấm</option>
+                <option value="awaiting_confirmation">Đã có điểm tạm · Chờ xác nhận</option>
+                <option value="confirmed">Đã chấm &amp; xác nhận</option>
+              </select>
 
-            <input
-              type="date"
-              value={subDate}
-              onChange={(e) => setSubDate(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-            />
-
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
-                type="text"
-                placeholder="Tên học sinh..."
-                value={subSearch}
-                onChange={(e) => setSubSearch(e.target.value)}
-                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 text-sm"
+                type="date"
+                value={subDate}
+                onChange={(e) => setSubDate(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
               />
+
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  placeholder="Tên học sinh..."
+                  value={subSearch}
+                  onChange={(e) => setSubSearch(e.target.value)}
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+              </div>
             </div>
+
+            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-slate-600">
+                Nếu học sinh nộp vào giờ cao điểm khi Firestore quá tải, bài được ghi an toàn vào Google Sheets dự phòng.
+              </p>
+              <button
+                type="button"
+                disabled={syncingSheetsFallback}
+                onClick={() => void handleSyncFromSheetsFallback()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+              >
+                {syncingSheetsFallback ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                <span>Đồng bộ bài từ Google Sheets dự phòng</span>
+              </button>
+            </div>
+
+            {sheetsSyncMessage && (
+              <div
+                className={`px-3 py-2 rounded-xl border text-xs ${
+                  sheetsSyncMessage.tone === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                {sheetsSyncMessage.text}
+              </div>
+            )}
           </div>
 
           {examImageStats.length > 0 && (
@@ -1428,36 +1491,63 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   Hệ thống tự động gộp và hiển thị điểm của <strong>cả 2 kho</strong> (Kho cũ trên Firestore + Kho mới trên Google Drive của Gmail khác). Nếu giáo viên chấm điểm khi Firestore hết hạn mức, điểm sẽ lưu an toàn sang <strong>Kho Google Drive</strong> trước và có thể đồng bộ ngược về Firestore bất cứ lúc nào khi hạn mức mở lại.
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={syncingDriveToFs}
-                onClick={() => {
-                  setSyncingDriveToFs(true);
-                  setDriveFeedback(null);
-                  void syncDriveGradesToFirestoreAdminFirestore()
-                    .then(async (res) => {
-                      setPortalNotice(
-                        `Đã kiểm tra ${res.totalDriveSubmissions} bài trên Kho Google Drive và đồng bộ ${res.syncedCount} bài/điểm mới nhất về Firestore.`
-                      );
-                      await refreshCore();
-                    })
-                    .catch((err) => {
-                      setDriveFeedback({
-                        tone: 'warning',
-                        text: err instanceof Error ? err.message : 'Chưa thể đồng bộ từ Kho Drive về Firestore.',
-                      });
-                    })
-                    .finally(() => setSyncingDriveToFs(false));
-                }}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
-              >
-                {syncingDriveToFs ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
-                ) : (
-                  <RefreshCw className="w-4 h-4 text-blue-700" />
-                )}
-                <span>Đồng bộ điểm từ Kho Drive về Firestore</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={syncingDriveToFs}
+                  onClick={() => {
+                    setSyncingDriveToFs(true);
+                    setDriveFeedback(null);
+                    void syncDriveGradesToFirestoreAdminFirestore()
+                      .then(async (res) => {
+                        setPortalNotice(
+                          `Đã kiểm tra ${res.totalDriveSubmissions} bài trên Kho Google Drive và đồng bộ ${res.syncedCount} bài/điểm mới nhất về Firestore.`
+                        );
+                        await refreshCore();
+                      })
+                      .catch((err) => {
+                        setDriveFeedback({
+                          tone: 'warning',
+                          text: err instanceof Error ? err.message : 'Chưa thể đồng bộ từ Kho Drive về Firestore.',
+                        });
+                      })
+                      .finally(() => setSyncingDriveToFs(false));
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {syncingDriveToFs ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
+                  ) : (
+                    <RefreshCw className="w-4 h-4 text-blue-700" />
+                  )}
+                  <span>Đồng bộ điểm từ Kho Drive về Firestore</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={syncingSheetsFallback}
+                  onClick={() => void handleSyncFromSheetsFallback()}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {syncingSheetsFallback ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <FileSpreadsheet className="w-4 h-4" />
+                  )}
+                  <span>Đồng bộ bài từ Google Sheets dự phòng</span>
+                </button>
+              </div>
+              {sheetsSyncMessage && (
+                <div
+                  className={`p-3 rounded-xl border text-xs ${
+                    sheetsSyncMessage.tone === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  {sheetsSyncMessage.text}
+                </div>
+              )}
             </div>
 
             <div className="pt-1">
@@ -1698,7 +1788,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     void downloadChromeExtensionZip()
                       .then(() =>
                         setPortalNotice(
-                          'Đã tải gói nguvan_gemini_skill_extension.zip (v2.1.0). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục) rồi tải vào chrome://extensions.'
+                          'Đã tải gói nguvan_gemini_skill_extension.zip (v2.2.0). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục) rồi tải vào chrome://extensions.'
                         )
                       )
                       .finally(() => setDownloadingExtZip(false));
@@ -1991,7 +2081,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       void downloadChromeExtensionZip()
                         .then(() =>
                           setGemSetupFeedback(
-                            'Đã tải nguvan_gemini_skill_extension.zip (v2.1.0)! Lưu ý: Giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục này) -> mở chrome://extensions xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 trang này.'
+                            'Đã tải nguvan_gemini_skill_extension.zip (v2.2.0)! Lưu ý: Giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục này) -> mở chrome://extensions xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 trang này.'
                           )
                         )
                         .catch((err) =>

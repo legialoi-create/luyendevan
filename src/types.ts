@@ -227,7 +227,10 @@ export type SubmissionStatus =
   | 'awaiting_confirmation'
   | 'needs_teacher_review'
   | 'confirmed'
+  | 'synced_from_sheet'
   | 'error';
+
+export type SubmissionStorageMode = 'firestore' | 'sheets_fallback' | 'synced_from_sheets';
 
 export interface DriveGradingPdfMeta {
   fileId: string;
@@ -253,6 +256,13 @@ export interface SubmissionDetail {
   durationUsedSec: number;
   typedAnswers: Record<QuestionId, string>;
   images: SubmissionImageMeta[];
+  imageUrls?: string[];
+  imageFileIds?: string[];
+  driveFolderUrl?: string | null;
+  pdfUrl?: string | null;
+  pdfFileId?: string | null;
+  storageMode?: SubmissionStorageMode;
+  storageRepo?: 'google_drive' | 'firestore' | 'mixed' | 'none';
   ocrResult: OcrResult | null;
   aiResult: GradingResult | null;
   teacherAdjustedResult: GradingResult | null;

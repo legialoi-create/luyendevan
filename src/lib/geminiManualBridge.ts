@@ -1030,11 +1030,11 @@ function extractCroppedTextSlices(source: HTMLImageElement | HTMLCanvasElement):
   };
 }
 
-function blobToDataUrl(blob: Blob): Promise<string> {
+export function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
-    reader.onerror = () => reject(new Error('Không thể chuyển đổi ảnh ghép sang DataURL.'));
+    reader.onerror = () => reject(new Error('Không thể chuyển đổi tệp sang DataURL.'));
     reader.readAsDataURL(blob);
   });
 }
@@ -1813,6 +1813,49 @@ function extractBalancedBraceSpans(text: string): string[] {
   return spans;
 }
 
+function repairRawJsonStringControlChars(snippet: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < snippet.length; i++) {
+    const ch = snippet[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      if (ch === '\n') {
+        out += '\\n';
+        continue;
+      }
+      if (ch === '\r') {
+        out += '\\r';
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        continue;
+      }
+      out += ch;
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function extractCandidateJsonObjects(rawText: string): Record<string, unknown>[] {
   const candidates: string[] = [];
 
@@ -1836,10 +1879,13 @@ function extractCandidateJsonObjects(rawText: string): Record<string, unknown>[]
       .replace(/[\u201C\u201D]/g, '"')
       .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
       .replace(/^\s*\/\/.*$/gm, '');
+    const newlineSafe = repairRawJsonStringControlChars(cleaned);
     const attempts = [
       cleaned,
       cleaned.replace(/,\s*([}\]])/g, '$1'),
-      cleaned
+      newlineSafe,
+      newlineSafe.replace(/,\s*([}\]])/g, '$1'),
+      newlineSafe
         .replace(/:\s*(\d+),(\d+)(\s*[,}\]])/g, ': $1.$2$3')
         .replace(/,\s*([}\]])/g, '$1'),
     ];
@@ -1876,6 +1922,7 @@ export interface ParsedGeminiManualGrade {
     total: number;
   };
   ocrWarnings: string[];
+  scoreWarning: string | null;
 }
 
 const AI_ALERT_PATTERN =
@@ -1939,7 +1986,10 @@ export function extractIntegrityAlert(input: {
   return { hasAlert, hasAiAlert, isHardViolation, title, shortLabel, reasons };
 }
 
-export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManualGrade {
+export function parseGeminiManualResultJson(
+  rawText: string,
+  expectedMaxScore = 10
+): ParsedGeminiManualGrade {
   const trimmed = rawText.trim();
   if (!trimmed) {
     throw new Error('Vui lòng dán kết quả từ Google Gemini vào ô bên trên trước khi áp dụng.');
@@ -1979,6 +2029,7 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
   }
 
   const hasQuestionList = questionById.size > 0;
+  const anomalyNotes: string[] = [];
 
   const questions: QuestionGrade[] = QUESTION_DEFINITIONS.map((def) => {
     if (!hasQuestionList) {
@@ -1996,8 +2047,6 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
 
     const rawQ = questionById.get(def.id);
     const parsedMax = rawQ ? parseFlexibleScore(rawQ.maxScore) : null;
-    // Use exam-specific maxScore returned by Gemini (including 0 when an exam omits a question);
-    // fall back to defaultMaxScore only when Gemini omitted maxScore.
     const maxScore =
       parsedMax !== null && parsedMax >= 0
         ? roundToTwo(parsedMax)
@@ -2005,6 +2054,13 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
           ? def.defaultMaxScore
           : 0;
     const rawScoreVal = rawQ ? parseFlexibleScore(rawQ.score) : null;
+    if (rawScoreVal !== null && rawScoreVal < 0) {
+      anomalyNotes.push(`${def.shortLabel} có điểm âm (${rawScoreVal}), đã đưa về 0`);
+    } else if (rawScoreVal !== null && rawScoreVal > maxScore + 0.01) {
+      anomalyNotes.push(
+        `${def.shortLabel} vượt điểm tối đa (${rawScoreVal} > ${maxScore}), đã giới hạn về ${maxScore}`
+      );
+    }
     const score =
       rawScoreVal !== null ? Math.max(0, Math.min(maxScore, roundToTwo(rawScoreVal))) : 0;
     const rawLabel = rawQ && typeof rawQ.label === 'string' ? rawQ.label.trim() : '';
@@ -2052,7 +2108,8 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
   const maxEssay = roundToTwo(
     questions.find((q) => q.questionId === 'writing_essay')?.maxScore ?? 0
   );
-  const maxTotal = roundToTwo(maxReading + maxParagraph + maxEssay) || 10;
+  const safeExpectedMax = expectedMaxScore > 0 ? roundToTwo(expectedMaxScore) : 10;
+  const maxTotal = roundToTwo(maxReading + maxParagraph + maxEssay) || safeExpectedMax;
 
   const readingSum = roundToTwo(
     questions
@@ -2069,8 +2126,52 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
   );
   const essay = maxEssay > 0 ? Math.min(maxEssay, essayVal) : essayVal;
 
+  const effectiveCeiling = Math.min(maxTotal, safeExpectedMax > 0 ? safeExpectedMax : maxTotal);
   const rawTotal = roundToTwo(reading + paragraph + essay);
-  const total = Math.min(maxTotal, Math.round(rawTotal * 4) / 4);
+  if (rawTotal > effectiveCeiling + 0.01) {
+    anomalyNotes.push(
+      `Tổng điểm thành phần (${rawTotal}) vượt thang điểm tối đa (${effectiveCeiling}), đã tự động giới hạn`
+    );
+  }
+  const total = Math.min(effectiveCeiling, Math.round(rawTotal * 4) / 4);
+
+  const rawScoresObj =
+    payload.scores && typeof payload.scores === 'object'
+      ? (payload.scores as Record<string, unknown>)
+      : null;
+  if (rawScoresObj) {
+    const reportedReading = parseFlexibleScore(rawScoresObj.reading);
+    const reportedParagraph = parseFlexibleScore(rawScoresObj.paragraph);
+    const reportedEssay = parseFlexibleScore(rawScoresObj.essay);
+    const reportedTotal = parseFlexibleScore(rawScoresObj.total);
+    const reportedRawTotal = parseFlexibleScore(rawScoresObj.rawTotal);
+
+    if (reportedReading !== null && Math.abs(reportedReading - reading) > 0.05) {
+      anomalyNotes.push(
+        `Điểm Đọc hiểu Gemini ghi (${reportedReading}) lệch với tổng 4 câu Đọc hiểu (${reading})`
+      );
+    }
+    if (reportedParagraph !== null && Math.abs(reportedParagraph - paragraph) > 0.05) {
+      anomalyNotes.push(
+        `Điểm Viết đoạn Gemini ghi (${reportedParagraph}) khác với câu Viết đoạn (${paragraph})`
+      );
+    }
+    if (reportedEssay !== null && Math.abs(reportedEssay - essay) > 0.05) {
+      anomalyNotes.push(
+        `Điểm Viết bài Gemini ghi (${reportedEssay}) khác với câu Viết bài (${essay})`
+      );
+    }
+    if (reportedRawTotal !== null && Math.abs(reportedRawTotal - rawTotal) > 0.05) {
+      anomalyNotes.push(
+        `Tổng thực Gemini ghi (${reportedRawTotal}) không khớp tổng thành phần (${rawTotal})`
+      );
+    }
+    if (reportedTotal !== null && Math.abs(reportedTotal - total) > 0.15) {
+      anomalyNotes.push(
+        `Tổng điểm Gemini trả về (${reportedTotal}) khác với tổng tính lại (${total})`
+      );
+    }
+  }
 
   const rawSummary =
     payload.summary && typeof payload.summary === 'object'
@@ -2092,6 +2193,11 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
     ? rawOcr.warnings.map((w) => String(w || '').trim()).filter(Boolean)
     : [];
 
+  const scoreWarning =
+    anomalyNotes.length > 0
+      ? `Hệ thống đã tự động kiểm tra và chuẩn hóa lại điểm từ các câu thành phần: ${anomalyNotes.join('; ')}.`
+      : null;
+
   return {
     questions,
     summary,
@@ -2103,5 +2209,6 @@ export function parseGeminiManualResultJson(rawText: string): ParsedGeminiManual
       total: maxTotal,
     },
     ocrWarnings,
+    scoreWarning,
   };
 }

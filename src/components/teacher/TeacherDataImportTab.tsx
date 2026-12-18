@@ -30,6 +30,7 @@ import {
   ServerJsonError,
   type DocSplitterAiStatus,
 } from '../../lib/firestoreStore.ts';
+import { invalidateExamCache } from '../../lib/firestoreCache.ts';
 import { formatVnDateTime } from '../../lib/draftDb.ts';
 
 const AI_DOC_COOLDOWN_STORAGE_KEY = 'nguvan_ai_doc_split_cooldown_v1';
@@ -223,6 +224,7 @@ export function TeacherDataImportTab({
       setNotice(summaryMsg);
       setDocxFeedback({ type: 'success', text: summaryMsg });
       setExamGradeFilter(uploadGradeLevel);
+      invalidateExamCache();
       await onRefreshAll();
       await loadAuditLogs();
     } catch (err) {
@@ -412,6 +414,7 @@ export function TeacherDataImportTab({
         token
       );
       setShowExamEditor(false);
+      invalidateExamCache(editExamId || undefined);
       setNotice(
         `Đã lưu Khối ${editExamGradeLevel} – Đề ${String(editExamNumber).padStart(2, '0')} và Hướng dẫn chấm.`
       );
@@ -425,6 +428,7 @@ export function TeacherDataImportTab({
     setError(null);
     try {
       await apiJson(`/api/teacher/exams/${encodeURIComponent(examId)}`, { method: 'DELETE' }, token);
+      invalidateExamCache(examId);
       setNotice('Đã xóa đề ôn luyện.');
       await onRefreshAll();
     } catch (err) {

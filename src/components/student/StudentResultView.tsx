@@ -94,6 +94,52 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
   }
 
   if (error || !submission) {
+    if (receipt.storageMode === 'sheets_fallback') {
+      return (
+        <div className="max-w-2xl mx-auto px-4 py-12 space-y-5">
+          <div className="bg-white border border-emerald-200 rounded-2xl p-6 sm:p-8 space-y-4">
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="w-7 h-7 text-emerald-600 shrink-0 mt-0.5" />
+              <div className="space-y-1.5">
+                <h2 className="text-xl font-bold text-slate-900">
+                  {receipt.fallbackMessage ||
+                    'Nộp bài thành công! Bài của em đã được lưu an toàn trên hệ thống dự phòng của giáo viên.'}
+                </h2>
+                <p className="text-sm text-slate-600">
+                  {receipt.studentName} · Lớp {receipt.className} · {receipt.examTitle}
+                </p>
+                <p className="text-xs text-slate-500">
+                  Nộp lúc {formatVnDateTime(receipt.submittedAt)} · Mã bài nộp: {receipt.submissionId}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setLoading(true);
+                  setRefreshTick((t) => t + 1);
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Kiểm tra kết quả
+              </button>
+              <button
+                type="button"
+                onClick={onDoAnotherExam}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Quay về trang chủ
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="max-w-xl mx-auto px-4 py-12 space-y-4">
         <div className="p-5 rounded-2xl bg-red-50 border border-red-200 text-red-800 text-sm">

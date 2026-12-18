@@ -2,7 +2,7 @@
   if (window.__NGUVAN_APP_BRIDGE_INSTALLED__) return;
   window.__NGUVAN_APP_BRIDGE_INSTALLED__ = true;
 
-  const EXT_VERSION = '2.1.0';
+  const EXT_VERSION = '2.2.0';
   const dispatchedJobIds = new Set();
 
   function postToPage(type, extra = {}) {
@@ -65,7 +65,7 @@
       }
 
       try {
-        const fileDataUrl = data.fileDataUrl || data.imageDataUrl || '';
+        const fileDataUrl = data.fileDataUrl || data.pdfBase64 || data.imageDataUrl || '';
         const fileName = data.fileName || data.imageFileName || 'bai_lam_tron_bo.pdf';
         const fileMimeType = data.fileMimeType || 'application/pdf';
 
@@ -76,6 +76,10 @@
               jobId: data.jobId,
               submissionId: data.submissionId,
               studentName: data.studentName,
+              className: data.className,
+              examTitle: data.examTitle,
+              expectedMaxScore: data.expectedMaxScore,
+              pdfUrl: data.pdfUrl,
               geminiUrl: data.geminiUrl,
               skillCommand: data.skillCommand,
               promptText: data.promptText,
@@ -128,7 +132,7 @@
         }
 
         if (message.type === 'DELIVER_GEMINI_ERROR') {
-          postToPage('GEMINI_SKILL_ERROR', {
+          postToPage('GEMINI_JOB_ERROR', {
             jobId: message.jobId,
             submissionId: message.submissionId,
             error: message.error,

@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ClipboardPaste,
   Clock,
+  Download,
   Eye,
   FileText,
   FileUp,
@@ -17,6 +18,7 @@ import {
   Send,
   Trash2,
   Upload,
+  WifiOff,
   X,
 } from 'lucide-react';
 import type {
@@ -27,6 +29,8 @@ import type {
 } from '../../types.ts';
 import { QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
+import { submitStudentSubmissionResilientFirestore } from '../../lib/firestoreStore.ts';
+import { buildUncompressedZipBlob, type ZipEntryInput } from '../../lib/zipBuilder.ts';
 import {
   clearStudentDraft,
   createEmptyDocumentsMap,
@@ -123,7 +127,14 @@ export function ExamWorkspace({
 
   const [saveNotice, setSaveNotice] = useState<string>('Tự động lưu trên máy');
   const [submitting, setSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState<{
+    current: number;
+    total: number;
+    message: string;
+  } | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [offlineRescueError, setOfflineRescueError] = useState<string | null>(null);
+  const [exportingZip, setExportingZip] = useState(false);
 
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
@@ -148,15 +159,15 @@ export function ExamWorkspace({
     };
   }, [fullPaperImages, imagesByQuestion]);
 
-  // Lock background scroll while sheet/confirm/camera modal is open
+  // Lock background scroll while sheet/confirm/camera/offline-rescue modal is open
   useEffect(() => {
-    if (!activeSheetScope && !showConfirmModal && !showCameraModal) return;
+    if (!activeSheetScope && !showConfirmModal && !showCameraModal && !offlineRescueError) return;
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prev;
     };
-  }, [activeSheetScope, showConfirmModal, showCameraModal]);
+  }, [activeSheetScope, showConfirmModal, showCameraModal, offlineRescueError]);
 
   // Countdown timer
   useEffect(() => {
@@ -493,6 +504,99 @@ export function ExamWorkspace({
     }
   }
 
+  async function handleDownloadOfflineRescueZip() {
+    setExportingZip(true);
+    try {
+      const entries: ZipEntryInput[] = [];
+      const summaryLines: string[] = [
+        'PHIẾU BÀI LÀM HỌC SINH (NỘP NGOẠI TUYẾN)',
+        `Họ và tên: ${student.fullName}`,
+        `Lớp: ${className}`,
+        `Đề số ${String(exam.examNumber).padStart(2, '0')}: ${exam.title}`,
+        `Thời gian xuất gói: ${new Date().toLocaleString('vi-VN')}`,
+        `Số ảnh đính kèm: ${totalPhotosCount}`,
+        `Số tệp Word/PDF: ${totalDocsCount}`,
+        '',
+        '=== NỘI DUNG GÕ TRỰC TIẾP THEO TỪNG CÂU ===',
+      ];
+
+      for (const def of QUESTION_DEFINITIONS) {
+        const ans = (typedAnswers[def.id] || '').trim();
+        summaryLines.push(`\n[${def.label}]`);
+        summaryLines.push(ans || '(Không có nội dung gõ trực tiếp)');
+
+        const imgs = [...(imagesByQuestion[def.id] || [])].sort(
+          (a, b) => a.pageOrder - b.pageOrder
+        );
+        for (let i = 0; i < imgs.length; i++) {
+          const item = imgs[i];
+          const buf = new Uint8Array(await item.blob.arrayBuffer());
+          const safeFile = item.name || `${def.id}_trang_${i + 1}.jpg`;
+          entries.push({
+            name: `${def.id}/trang_${String(i + 1).padStart(2, '0')}_${safeFile}`,
+            content: buf,
+          });
+        }
+        const docs = documentsByQuestion[def.id] || [];
+        for (let i = 0; i < docs.length; i++) {
+          const docItem = docs[i];
+          const buf = new Uint8Array(await docItem.blob.arrayBuffer());
+          entries.push({
+            name: `${def.id}/${docItem.name || `tep_${i + 1}.pdf`}`,
+            content: buf,
+          });
+        }
+      }
+
+      const fullImgs = [...fullPaperImages].sort((a, b) => a.pageOrder - b.pageOrder);
+      for (let i = 0; i < fullImgs.length; i++) {
+        const item = fullImgs[i];
+        const buf = new Uint8Array(await item.blob.arrayBuffer());
+        entries.push({
+          name: `tron_bai/trang_${String(i + 1).padStart(2, '0')}_${item.name || 'anh.jpg'}`,
+          content: buf,
+        });
+      }
+      for (let i = 0; i < fullPaperDocuments.length; i++) {
+        const docItem = fullPaperDocuments[i];
+        const buf = new Uint8Array(await docItem.blob.arrayBuffer());
+        entries.push({
+          name: `tron_bai/${docItem.name || `tep_${i + 1}.pdf`}`,
+          content: buf,
+        });
+      }
+
+      entries.unshift({
+        name: 'thong_tin_bai_nop.txt',
+        content: summaryLines.join('\n'),
+      });
+
+      const zipBlob = buildUncompressedZipBlob(entries);
+      const safeToken = (val: string) =>
+        val
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/đ/g, 'd')
+          .replace(/Đ/g, 'D')
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '');
+      const fileName = `${safeToken(className)}_${safeToken(student.fullName)}_De${String(
+        exam.examNumber
+      ).padStart(2, '0')}.zip`;
+
+      const url = URL.createObjectURL(zipBlob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = fileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } finally {
+      setExportingZip(false);
+    }
+  }
+
   async function handleFinalSubmit() {
     if (!hasAnyContent) {
       setSubmitError('Em hãy nộp bài cho ít nhất một câu (chụp ảnh, đính kèm Word/PDF hoặc gõ chữ) trước khi gửi.');
@@ -500,7 +604,16 @@ export function ExamWorkspace({
     }
     setSubmitting(true);
     setSubmitError(null);
+    setOfflineRescueError(null);
+    setSubmitProgress({
+      current: 0,
+      total: Math.max(1, totalPhotosCount + totalDocsCount),
+      message: 'Đang nén ảnh và chuẩn bị hồ sơ...',
+    });
+
     try {
+      await persistDraft(false);
+
       const formData = new FormData();
       formData.append('studentId', String(student.id));
       formData.append('className', className);
@@ -548,12 +661,11 @@ export function ExamWorkspace({
 
       formData.append('imageManifest', JSON.stringify(manifest));
 
-      const res = await apiJson<{
-        submissionId: string;
-        accessToken: string;
-      }>('/api/public/submissions', {
-        method: 'POST',
-        body: formData,
+      const res = await submitStudentSubmissionResilientFirestore({
+        formData,
+        onProgress: (current, total, message) => {
+          setSubmitProgress({ current, total, message });
+        },
       });
 
       const receipt: StudentReceiptRecord = {
@@ -564,6 +676,8 @@ export function ExamWorkspace({
         examId: exam.id,
         examTitle: exam.title,
         submittedAt: new Date().toISOString(),
+        storageMode: res.storageMode,
+        fallbackMessage: res.message,
       };
 
       await saveSubmissionReceipt(receipt);
@@ -572,9 +686,21 @@ export function ExamWorkspace({
       setActiveSheetScope(null);
       onSubmitted(receipt);
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Không thể nộp bài. Vui lòng thử lại.');
+      const msg = err instanceof Error ? err.message : 'Không thể nộp bài. Vui lòng thử lại.';
+      const isPolicyValidationError =
+        msg.includes('chưa được giáo viên mở') ||
+        msg.includes('không được phép nộp bài') ||
+        msg.includes('Không tìm thấy thông tin học sinh');
+
+      if (isPolicyValidationError) {
+        setSubmitError(msg);
+      } else {
+        setShowConfirmModal(false);
+        setOfflineRescueError(msg);
+      }
     } finally {
       setSubmitting(false);
+      setSubmitProgress(null);
     }
   }
 
@@ -1389,6 +1515,41 @@ export function ExamWorkspace({
                 </div>
               )}
 
+            {submitting && submitProgress && (
+              <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-blue-900">
+                  <span className="truncate">{submitProgress.message}</span>
+                  {submitProgress.total > 0 && (
+                    <span className="tabular-nums shrink-0">
+                      {Math.min(
+                        100,
+                        Math.round((submitProgress.current / submitProgress.total) * 100)
+                      )}
+                      %
+                    </span>
+                  )}
+                </div>
+                <div className="w-full h-2 rounded-full bg-blue-100 overflow-hidden">
+                  <div
+                    className="h-full bg-blue-700 transition-all duration-300"
+                    style={{
+                      width: `${
+                        submitProgress.total > 0
+                          ? Math.max(
+                              12,
+                              Math.min(
+                                100,
+                                Math.round((submitProgress.current / submitProgress.total) * 100)
+                              )
+                            )
+                          : 30
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             {submitError && (
               <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 break-words overflow-hidden space-y-1">
                 {submitError.includes('Missing or insufficient permissions') ? (
@@ -1411,7 +1572,7 @@ export function ExamWorkspace({
                 type="button"
                 disabled={submitting}
                 onClick={() => setShowConfirmModal(false)}
-                className="min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50 cursor-pointer"
+                className="min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50 cursor-pointer disabled:opacity-50"
               >
                 Kiểm tra lại
               </button>
@@ -1424,7 +1585,7 @@ export function ExamWorkspace({
                 {submitting ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Đang gửi bài...</span>
+                    <span>{submitProgress?.message || 'Đang gửi bài...'}</span>
                   </>
                 ) : (
                   <>
@@ -1432,6 +1593,71 @@ export function ExamWorkspace({
                     <span>Xác nhận nộp bài</span>
                   </>
                 )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TIER 4: OFFLINE SUBMISSION RESCUE MODAL */}
+      {offlineRescueError && (
+        <div className="fixed inset-0 z-[55] bg-slate-900/65 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4">
+          <div
+            className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl border border-amber-300"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                <WifiOff className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-lg font-bold text-slate-900">
+                  Cứu hộ nộp bài ngoại tuyến
+                </h3>
+                <p className="text-sm text-slate-600 leading-relaxed">
+                  Mạng hiện đang gián đoạn nên chưa gửi trực tiếp lên máy chủ được.{' '}
+                  <strong className="text-slate-900">
+                    Toàn bộ ảnh chụp và câu trả lời của em vẫn được lưu an toàn trên máy này.
+                  </strong>
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 break-words">
+              Chi tiết tạm thời: {offlineRescueError}
+            </div>
+
+            <div className="space-y-2.5 pt-1">
+              <button
+                type="button"
+                disabled={exportingZip}
+                onClick={() => void handleDownloadOfflineRescueZip()}
+                className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold cursor-pointer disabled:opacity-50"
+              >
+                {exportingZip ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Đang đóng gói bài làm (.ZIP)...</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-4 h-4" />
+                    <span>Tải gói bài làm (.ZIP) gửi Zalo cho Thầy/Cô</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  void persistDraft(true);
+                  setOfflineRescueError(null);
+                  setShowConfirmModal(true);
+                }}
+                className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                <span>Giữ bài trên máy &amp; Thử nộp lại sau</span>
               </button>
             </div>
           </div>

@@ -47,6 +47,8 @@ export interface StudentReceiptRecord {
   examId: string;
   examTitle: string;
   submittedAt: string;
+  storageMode?: 'firestore' | 'sheets_fallback';
+  fallbackMessage?: string;
 }
 
 interface NguVan7DB extends DBSchema {
@@ -148,6 +150,102 @@ const ALLOWED_TYPES = new Set([
   'image/heif',
 ]);
 
+export async function compressImageForUpload(
+  file: Blob,
+  options: { maxWidth?: number; quality?: number } = {}
+): Promise<{
+  blob: Blob;
+  mimeType: string;
+  width: number;
+  height: number;
+} | null> {
+  const maxDim = options.maxWidth ?? 1400;
+  const primaryQuality = options.quality ?? 0.75;
+  const mime = (file.type || 'image/jpeg').toLowerCase();
+
+  return await new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const origW = img.naturalWidth;
+      const origH = img.naturalHeight;
+      if (origW < 120 || origH < 120) {
+        URL.revokeObjectURL(url);
+        resolve(null);
+        return;
+      }
+
+      const rotatedDeg = detectImageOrientation90(img);
+      const oriented = renderRotatedCanvasIfNeeded(img, rotatedDeg);
+      const sourceW =
+        oriented instanceof HTMLCanvasElement ? oriented.width : oriented.naturalWidth || oriented.width;
+      const sourceH =
+        oriented instanceof HTMLCanvasElement ? oriented.height : oriented.naturalHeight || oriented.height;
+
+      const needsResize = sourceW > maxDim || sourceH > maxDim || rotatedDeg !== 0;
+      const needsCompress = file.size > 260 * 1024 || rotatedDeg !== 0 || mime !== 'image/jpeg';
+      if (!needsResize && !needsCompress) {
+        URL.revokeObjectURL(url);
+        resolve({ blob: file, mimeType: mime, width: sourceW, height: sourceH });
+        return;
+      }
+
+      let targetW = sourceW;
+      let targetH = sourceH;
+      if (sourceW > maxDim || sourceH > maxDim) {
+        const ratio = Math.min(maxDim / sourceW, maxDim / sourceH);
+        targetW = Math.max(120, Math.round(sourceW * ratio));
+        targetH = Math.max(120, Math.round(sourceH * ratio));
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        URL.revokeObjectURL(url);
+        resolve({ blob: file, mimeType: mime, width: sourceW, height: sourceH });
+        return;
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(oriented, 0, 0, targetW, targetH);
+      URL.revokeObjectURL(url);
+
+      const qSteps = primaryQuality < 0.75 ? [primaryQuality] : [primaryQuality, 0.68];
+      const tryQuality = (qList: number[], idx: number) => {
+        const q = qList[idx];
+        canvas.toBlob(
+          (compressedBlob) => {
+            if (!compressedBlob) {
+              resolve({ blob: file, mimeType: mime, width: origW, height: origH });
+              return;
+            }
+            if (compressedBlob.size <= 320 * 1024 || idx >= qList.length - 1) {
+              resolve({
+                blob: compressedBlob,
+                mimeType: 'image/jpeg',
+                width: targetW,
+                height: targetH,
+              });
+            } else {
+              tryQuality(qList, idx + 1);
+            }
+          },
+          'image/jpeg',
+          q
+        );
+      };
+      tryQuality(qSteps, 0);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
 export async function validateAndPrepareImage(file: File | Blob, fallbackName = 'anh-bai-lam.jpg'): Promise<{
   ok: boolean;
   error?: string;
@@ -170,92 +268,9 @@ export async function validateAndPrepareImage(file: File | Blob, fallbackName = 
     };
   }
 
-  // Verify dimensions and automatically compress large phone camera photos so they stay
-  // crisp for handwriting OCR while staying well under Vercel's 4.5MB upload payload limit.
-  const prepared = await new Promise<{
-    blob: Blob;
-    mimeType: string;
-    width: number;
-    height: number;
-  } | null>((resolve) => {
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      const origW = img.naturalWidth;
-      const origH = img.naturalHeight;
-      if (origW < 120 || origH < 120) {
-        URL.revokeObjectURL(url);
-        resolve(null);
-        return;
-      }
-
-      const rotatedDeg = detectImageOrientation90(img);
-      const oriented = renderRotatedCanvasIfNeeded(img, rotatedDeg);
-      const sourceW = oriented instanceof HTMLCanvasElement ? oriented.width : (oriented.naturalWidth || oriented.width);
-      const sourceH = oriented instanceof HTMLCanvasElement ? oriented.height : (oriented.naturalHeight || oriented.height);
-
-      const maxDim = 2600;
-      const needsResize = sourceW > maxDim || sourceH > maxDim || rotatedDeg !== 0;
-      const needsCompress = file.size > 1200 * 1024 || rotatedDeg !== 0;
-      if (!needsResize && !needsCompress) {
-        URL.revokeObjectURL(url);
-        resolve({ blob: file, mimeType: mime, width: sourceW, height: sourceH });
-        return;
-      }
-
-      let targetW = sourceW;
-      let targetH = sourceH;
-      if (needsResize) {
-        const ratio = Math.min(maxDim / sourceW, maxDim / sourceH);
-        targetW = Math.max(120, Math.round(sourceW * ratio));
-        targetH = Math.max(120, Math.round(sourceH * ratio));
-      }
-
-      const canvas = document.createElement('canvas');
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        URL.revokeObjectURL(url);
-        resolve({ blob: file, mimeType: mime, width: sourceW, height: sourceH });
-        return;
-      }
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, targetW, targetH);
-      ctx.drawImage(oriented, 0, 0, targetW, targetH);
-      URL.revokeObjectURL(url);
-
-      const tryQuality = (qList: number[], idx: number) => {
-        const q = qList[idx];
-        canvas.toBlob(
-          (compressedBlob) => {
-            if (!compressedBlob) {
-              resolve({ blob: file, mimeType: mime, width: origW, height: origH });
-              return;
-            }
-            if (compressedBlob.size <= 1200 * 1024 || idx >= qList.length - 1) {
-              resolve({
-                blob: compressedBlob,
-                mimeType: 'image/jpeg',
-                width: targetW,
-                height: targetH,
-              });
-            } else {
-              tryQuality(qList, idx + 1);
-            }
-          },
-          'image/jpeg',
-          q
-        );
-      };
-      tryQuality([0.92, 0.86, 0.80], 0);
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      resolve(null);
-    };
-    img.src = url;
-  });
+  // Compress handwriting photos on-device to <= 1400px JPEG (0.75) -> ~150-250KB/page
+  // for fast, resilient mobile uploads over Drive/Apps Script while keeping text sharp.
+  const prepared = await compressImageForUpload(file, { maxWidth: 1400, quality: 0.75 });
 
   if (!prepared) {
     return {

@@ -178,6 +178,8 @@ service cloud.firestore {
           'id', 'studentDocId', 'studentId', 'gradeLevel', 'className', 'studentName',
           'examId', 'examTitle', 'status', 'progressStep', 'progressMessage',
           'submittedAt', 'durationUsedSec', 'typedAnswers', 'images',
+          'imageUrls', 'imageFileIds', 'driveFolderUrl', 'pdfUrl', 'pdfFileId',
+          'gradingPdf', 'storageMode', 'updatedAtIso',
           'ocrResult', 'aiResult', 'teacherAdjustedResult',
           'aiScores', 'officialScores', 'confirmedBy', 'confirmedAt',
           'adjustmentReason', 'errorMessage',
@@ -192,7 +194,7 @@ service cloud.firestore {
         && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 180
         && isValidId(data.examId) && data.examId.size() <= 64
         && data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 400
-        && data.status is string && data.status in ['awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'error']
+        && data.status is string && data.status in ['awaiting_confirmation', 'needs_teacher_review', 'confirmed', 'synced_from_sheet', 'error']
         && data.progressStep is int && data.progressStep >= 0 && data.progressStep <= 5
         && data.progressMessage is string && data.progressMessage.size() <= 500
         && data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 64
@@ -200,6 +202,14 @@ service cloud.firestore {
         && data.typedAnswers is map
         && data.typedAnswers.keys().hasOnly(['reading_1', 'reading_2', 'reading_3', 'reading_4', 'writing_paragraph', 'writing_essay'])
         && data.images is list && data.images.size() <= 20 && (data.images.size() == 0 || data.images[0] is map)
+        && (!('imageUrls' in data) || (data.imageUrls is list && data.imageUrls.size() <= 20))
+        && (!('imageFileIds' in data) || (data.imageFileIds is list && data.imageFileIds.size() <= 20))
+        && (!('driveFolderUrl' in data) || isOptString(data.driveFolderUrl, 500))
+        && (!('pdfUrl' in data) || isOptString(data.pdfUrl, 500))
+        && (!('pdfFileId' in data) || isOptString(data.pdfFileId, 128))
+        && (!('gradingPdf' in data) || data.gradingPdf == null || data.gradingPdf is map)
+        && (!('storageMode' in data) || (data.storageMode is string && data.storageMode in ['firestore', 'sheets_fallback', 'synced_from_sheets']))
+        && (!('updatedAtIso' in data) || isOptString(data.updatedAtIso, 64))
         && (!('ocrResult' in data) || data.ocrResult == null || data.ocrResult is map)
         && (!('aiResult' in data) || data.aiResult == null || data.aiResult is map)
         && (!('teacherAdjustedResult' in data) || data.teacherAdjustedResult == null || data.teacherAdjustedResult is map)

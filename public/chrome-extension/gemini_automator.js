@@ -318,6 +318,49 @@
     return chunks.join('');
   }
 
+  function repairRawJsonStringControlChars(snippet) {
+    let out = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < snippet.length; i++) {
+      const ch = snippet[i];
+      if (inString) {
+        if (escaped) {
+          out += ch;
+          escaped = false;
+          continue;
+        }
+        if (ch === '\\') {
+          out += ch;
+          escaped = true;
+          continue;
+        }
+        if (ch === '"') {
+          out += ch;
+          inString = false;
+          continue;
+        }
+        if (ch === '\n') {
+          out += '\\n';
+          continue;
+        }
+        if (ch === '\r') {
+          out += '\\r';
+          continue;
+        }
+        if (ch === '\t') {
+          out += '\\t';
+          continue;
+        }
+        out += ch;
+      } else {
+        if (ch === '"') inString = true;
+        out += ch;
+      }
+    }
+    return out;
+  }
+
   function tryParseGradeJsonSnippet(snippet) {
     if (!snippet || snippet.length < 20) return null;
     const cleaned = snippet
@@ -325,11 +368,14 @@
       .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
       .replace(/^\s*\/\/.*$/gm, '')
       .trim();
+    const newlineSafe = repairRawJsonStringControlChars(cleaned);
 
     const attempts = [
       cleaned,
       cleaned.replace(/,\s*([}\]])/g, '$1'),
-      cleaned
+      newlineSafe,
+      newlineSafe.replace(/,\s*([}\]])/g, '$1'),
+      newlineSafe
         .replace(/:\s*(\d+),(\d+)(\s*[,}\]])/g, ': $1.$2$3')
         .replace(/,\s*([}\]])/g, '$1'),
     ];
@@ -733,8 +779,54 @@
       removeOverlay();
     };
 
+    const validateGradeJsonObject = (parsedObj, expectedMaxScore) => {
+      if (!parsedObj || typeof parsedObj !== 'object') return parsedObj;
+      const maxCap = Number(expectedMaxScore) > 0 ? Number(expectedMaxScore) : 10;
+      const clone = JSON.parse(JSON.stringify(parsedObj));
+
+      const toNum = (v) => {
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+        if (typeof v === 'string') {
+          const n = Number(v.trim().replace(',', '.').replace(/[^0-9.\-]/g, ''));
+          if (Number.isFinite(n)) return n;
+        }
+        return null;
+      };
+
+      let componentSum = 0;
+      if (Array.isArray(clone.questions)) {
+        for (const q of clone.questions) {
+          if (!q || typeof q !== 'object') continue;
+          const qMax = toNum(q.maxScore);
+          const qScore = toNum(q.score);
+          const cap = qMax !== null && qMax >= 0 ? qMax : maxCap;
+          if (qScore !== null) {
+            const clamped = Math.max(0, Math.min(cap, Math.round(qScore * 100) / 100));
+            q.score = clamped;
+            componentSum += clamped;
+          }
+        }
+      }
+
+      if (clone.scores && typeof clone.scores === 'object') {
+        for (const k of ['reading', 'paragraph', 'essay', 'rawTotal', 'total']) {
+          const val = toNum(clone.scores[k]);
+          if (val !== null) {
+            clone.scores[k] = Math.max(0, Math.min(maxCap, Math.round(val * 100) / 100));
+          }
+        }
+        if (Array.isArray(clone.questions) && clone.questions.length > 0 && componentSum > maxCap + 0.01) {
+          const safeSum = Math.min(maxCap, Math.round(componentSum * 100) / 100);
+          clone.scores.rawTotal = safeSum;
+          clone.scores.total = Math.min(maxCap, Math.round(safeSum * 4) / 4);
+        }
+      }
+      return clone;
+    };
+
     const deliverParsedResult = async (parsedObj) => {
-      const normalizedFencedPayload = `\`\`\`json\n${JSON.stringify(parsedObj, null, 2)}\n\`\`\``;
+      const sanitizedObj = validateGradeJsonObject(parsedObj, job.expectedMaxScore);
+      const normalizedFencedPayload = `\`\`\`json\n${JSON.stringify(sanitizedObj, null, 2)}\n\`\`\``;
       showOverlay('Đã nhận đủ điểm JSON! Đang tự động đổ về sổ điểm...', {
         title: 'Hoàn tất chấm bài',
       });
@@ -765,8 +857,13 @@
 
       if (cancelled) return;
       if (!composer) {
+        await chrome.runtime.sendMessage({
+          type: 'GEMINI_JOB_ERROR',
+          jobId: job.jobId,
+          error: 'Không tìm thấy ô nhập chat trên Google Gemini (có thể chưa đăng nhập).',
+        });
         showOverlay(
-          'Không tìm thấy ô nhập chat trên Gemini (có thể chưa đăng nhập Google). Cô/thầy đăng nhập xong rồi tự tải tệp PDF vừa tạo vào Gemini nhé.',
+          'Không tìm thấy ô nhập chat trên Gemini (có thể chưa đăng nhập Google). Cô/thầy đăng nhập xong rồi bấm "Thử chấm lại" bên web nhé.',
           { title: 'Cần đăng nhập Google Gemini', onCancel, cancelLabel: 'Đóng' }
         );
         return;
@@ -785,7 +882,25 @@
 
       showOverlay(`Đang đính kèm tệp trọn bộ (${fileName}) vào Gemini...`, { onCancel });
       const attached = await tryAttachFile(composer, job.jobId, fileName, fileMimeType);
+      if (cancelled) return;
 
+      // Spec 3.5: Wait until attachment preview chip is visible and upload progress spinner is completely gone for >= 1s
+      let uploadSettled = false;
+      let cleanStreak = 0;
+      for (let w = 0; w < 40 && !cancelled; w++) {
+        const previewOk = hasAnyAttachmentPreview(composer, fileName);
+        const uploading = hasPendingUploadSpinner();
+        if (previewOk && !uploading) {
+          cleanStreak += 1;
+          if (cleanStreak >= 2) {
+            uploadSettled = true;
+            break;
+          }
+        } else {
+          cleanStreak = 0;
+        }
+        await sleep(550);
+      }
       if (cancelled) return;
 
       const rawSkillCmd = (job.skillCommand || '@cham-ngu-van-thcs').trim();
@@ -808,25 +923,25 @@
         stage: 'prompt_submitted',
       });
 
-      const previewExists = attached || hasAnyAttachmentPreview(composer, fileName);
+      const previewExists = uploadSettled || attached || hasAnyAttachmentPreview(composer, fileName);
       if (!previewExists) {
         showOverlay(
           `Đã điền lệnh chấm. Nếu chưa thấy tệp PDF đính kèm, cô/thầy kéo thả tệp PDF vào khung chat rồi bấm Gửi — hệ thống vẫn tự động đợi lấy điểm về!`,
           { onCancel }
         );
       } else {
-        showOverlay('Đã đính kèm tệp PDF & nhập lệnh. Đang chờ tải lên xong để bấm Gửi...', {
+        showOverlay('Tệp PDF đã tải lên hoàn tất. Đang bấm Gửi lệnh chấm...', {
           onCancel,
         });
 
         let sendBtn = null;
-        for (let i = 0; i < 40 && !cancelled; i++) {
+        for (let i = 0; i < 30 && !cancelled; i++) {
           const uploading = hasPendingUploadSpinner();
           sendBtn = findSendButton();
           if (!uploading && sendBtn && isButtonEnabled(sendBtn)) {
             break;
           }
-          await sleep(450);
+          await sleep(400);
         }
         if (cancelled) return;
 
@@ -857,13 +972,28 @@
         { onCancel }
       );
 
-      let settledTicks = 0;
       let lastSnapshot = '';
       let stableTextTicks = 0;
       let autoFollowUpSent = false;
       let noJsonWarningShown = false;
+      const waitReplyStartMs = Date.now();
+      const MAX_GEMINI_REPLY_WAIT_MS = 90000;
 
-      for (let tick = 0; tick < 360 && !cancelled; tick++) {
+      while (!cancelled) {
+        if (Date.now() - waitReplyStartMs >= MAX_GEMINI_REPLY_WAIT_MS) {
+          await chrome.runtime.sendMessage({
+            type: 'GEMINI_JOB_ERROR',
+            jobId: job.jobId,
+            error:
+              'Quá 90 giây nhưng chưa nhận được JSON điểm từ Google Gemini. Cô/thầy bấm "Thử chấm lại" bên trang web nhé!',
+          });
+          showOverlay(
+            'Quá 90 giây chờ phản hồi từ Gemini. Đã báo lỗi về trang chấm bài để cô/thầy thử lại.',
+            { title: 'Hết thời gian chờ', cancelLabel: 'Đóng', onCancel: () => removeOverlay() }
+          );
+          return;
+        }
+
         await sleep(900);
 
         const responses = getModelResponseElements();
@@ -882,73 +1012,66 @@
           stableTextTicks = 0;
         }
 
-        if (latestText.length > 30 && ((!streaming && stableTextTicks >= 1) || stableTextTicks >= 5)) {
+        // Require >= 2.5s continuous DOM text stability (3 * 900ms = 2700ms) after streaming completes
+        if (latestText.length > 30 && !streaming && stableTextTicks >= 3) {
           const found = findValidGradeFromResponseOrPage(latestEl);
           if (found) {
-            settledTicks += 1;
-            if (settledTicks >= 2) {
-              await deliverParsedResult(found.parsed);
-              return;
-            }
-          } else {
-            settledTicks = 0;
-
-            if (!autoFollowUpSent && !streaming && stableTextTicks >= 6) {
-              autoFollowUpSent = true;
-              stableTextTicks = 0;
-              showOverlay('Gemini đã chấm xong, đang tự động yêu cầu xuất khối JSON về sổ điểm...', {
-                onCancel,
-              });
-              await submitFollowUpMessage(
-                'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối ```json ... ``` chuẩn cú pháp (gồm ocr, scores, questions có đúng maxScore & score từng câu, summary) để hệ thống tự động lưu điểm.'
-              );
-              continue;
-            }
-
-            if (autoFollowUpSent && !noJsonWarningShown && stableTextTicks >= 8) {
-              noJsonWarningShown = true;
-              showOverlay(
-                'Gemini vẫn chưa xuất khối ```json ... ```. Cô/thầy bấm nút dưới để thử nhắc lại hoặc quét lại trang:',
-                {
-                  onCancel,
-                  actions: [
-                    {
-                      label: 'Nhắc Gemini xuất JSON',
-                      primary: true,
-                      onClick: async () => {
-                        noJsonWarningShown = false;
-                        stableTextTicks = 0;
-                        settledTicks = 0;
-                        await submitFollowUpMessage(
-                          'Hãy xuất DUY NHẤT 1 khối ```json ... ``` đầy đủ trường ocr, scores, questions, summary ngay bây giờ.'
-                        );
-                      },
-                    },
-                    {
-                      label: 'Quét lại JSON ngay',
-                      primary: false,
-                      onClick: async () => {
-                        const res = getModelResponseElements();
-                        const latest = res[res.length - 1];
-                        const retryFound = findValidGradeFromResponseOrPage(latest);
-                        if (retryFound) {
-                          cancelled = true;
-                          await deliverParsedResult(retryFound.parsed);
-                        } else {
-                          showOverlay(
-                            'Vẫn chưa thấy khối JSON hợp lệ. Cô/thầy copy JSON từ Gemini dán vào khung nhập điểm trên web.',
-                            { onCancel }
-                          );
-                        }
-                      },
-                    },
-                  ],
-                }
-              );
-            }
+            await deliverParsedResult(found.parsed);
+            return;
           }
-        } else {
-          settledTicks = 0;
+
+          if (!autoFollowUpSent && stableTextTicks >= 5) {
+            autoFollowUpSent = true;
+            stableTextTicks = 0;
+            showOverlay('Gemini đã chấm xong, đang tự động yêu cầu xuất khối JSON về sổ điểm...', {
+              onCancel,
+            });
+            await submitFollowUpMessage(
+              'Hãy xuất kết quả chấm trên thành DUY NHẤT 1 khối ```json ... ``` chuẩn cú pháp (gồm ocr, scores, questions có đúng maxScore & score từng câu, summary) để hệ thống tự động lưu điểm.'
+            );
+            continue;
+          }
+
+          if (autoFollowUpSent && !noJsonWarningShown && stableTextTicks >= 7) {
+            noJsonWarningShown = true;
+            showOverlay(
+              'Gemini vẫn chưa xuất khối ```json ... ```. Cô/thầy bấm nút dưới để thử nhắc lại hoặc quét lại trang:',
+              {
+                onCancel,
+                actions: [
+                  {
+                    label: 'Nhắc Gemini xuất JSON',
+                    primary: true,
+                    onClick: async () => {
+                      noJsonWarningShown = false;
+                      stableTextTicks = 0;
+                      await submitFollowUpMessage(
+                        'Hãy xuất DUY NHẤT 1 khối ```json ... ``` đầy đủ trường ocr, scores, questions, summary ngay bây giờ.'
+                      );
+                    },
+                  },
+                  {
+                    label: 'Quét lại JSON ngay',
+                    primary: false,
+                    onClick: async () => {
+                      const res = getModelResponseElements();
+                      const latest = res[res.length - 1];
+                      const retryFound = findValidGradeFromResponseOrPage(latest);
+                      if (retryFound) {
+                        cancelled = true;
+                        await deliverParsedResult(retryFound.parsed);
+                      } else {
+                        showOverlay(
+                          'Vẫn chưa thấy khối JSON hợp lệ. Cô/thầy copy JSON từ Gemini dán vào khung nhập điểm trên web.',
+                          { onCancel }
+                        );
+                      }
+                    },
+                  },
+                ],
+              }
+            );
+          }
         }
       }
     } finally {
