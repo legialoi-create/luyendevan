@@ -370,3 +370,134 @@ export function formatVnDateTime(iso: string | null | undefined): string {
     d.getHours()
   )}:${pad(d.getMinutes())}`;
 }
+
+// =============================================================================
+// Temporary Grading PDF Cache (In-Memory LRU + IndexedDB, zero Save-As prompt)
+// =============================================================================
+
+export interface CachedGradingPdfRecord {
+  submissionId: string;
+  signature: string;
+  blob: Blob;
+  dataUrl: string;
+  fileName: string;
+  totalPages: number;
+  photoPageCount: number;
+  studentPdfPageCount: number;
+  rotatedCount: number;
+  croppedBlankPercent: number;
+  byteSize: number;
+  cachedAt: number;
+}
+
+const PDF_CACHE_DB_NAME = 'nguvan_teacher_pdf_cache_v1';
+const PDF_CACHE_STORE = 'grading_pdfs';
+const MAX_RAM_PDF_CACHE = 10;
+const MAX_IDB_PDF_CACHE = 15;
+const ramPdfCache = new Map<string, CachedGradingPdfRecord>();
+
+function openPdfCacheDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open(PDF_CACHE_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(PDF_CACHE_STORE)) {
+        db.createObjectStore(PDF_CACHE_STORE, { keyPath: 'submissionId' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Cannot open PDF cache DB'));
+  });
+}
+
+function putRamPdfCache(record: CachedGradingPdfRecord) {
+  if (ramPdfCache.has(record.submissionId)) {
+    ramPdfCache.delete(record.submissionId);
+  }
+  ramPdfCache.set(record.submissionId, record);
+  while (ramPdfCache.size > MAX_RAM_PDF_CACHE) {
+    const oldestKey = ramPdfCache.keys().next().value;
+    if (!oldestKey) break;
+    ramPdfCache.delete(oldestKey);
+  }
+}
+
+export async function getCachedGradingPdf(
+  submissionId: string,
+  expectedSignature: string
+): Promise<CachedGradingPdfRecord | null> {
+  if (!submissionId) return null;
+  const inRam = ramPdfCache.get(submissionId);
+  if (inRam && inRam.signature === expectedSignature && inRam.dataUrl) {
+    putRamPdfCache(inRam); // refresh LRU
+    return inRam;
+  }
+
+  try {
+    const db = await openPdfCacheDb();
+    const record = await new Promise<CachedGradingPdfRecord | null>((resolve) => {
+      const tx = db.transaction(PDF_CACHE_STORE, 'readonly');
+      const req = tx.objectStore(PDF_CACHE_STORE).get(submissionId);
+      req.onsuccess = () => resolve((req.result as CachedGradingPdfRecord) || null);
+      req.onerror = () => resolve(null);
+    });
+    if (record && record.signature === expectedSignature && record.dataUrl && record.blob) {
+      putRamPdfCache(record);
+      return record;
+    }
+  } catch {
+    // Ignore IndexedDB unavailability
+  }
+  return null;
+}
+
+export async function saveCachedGradingPdf(record: CachedGradingPdfRecord): Promise<void> {
+  if (!record.submissionId || !record.dataUrl) return;
+  putRamPdfCache(record);
+  try {
+    const db = await openPdfCacheDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(PDF_CACHE_STORE, 'readwrite');
+      const store = tx.objectStore(PDF_CACHE_STORE);
+      store.put(record);
+      const getAllReq = store.getAll();
+      getAllReq.onsuccess = () => {
+        const all = (getAllReq.result as CachedGradingPdfRecord[]) || [];
+        if (all.length > MAX_IDB_PDF_CACHE) {
+          all.sort((a, b) => (a.cachedAt || 0) - (b.cachedAt || 0));
+          const excess = all.length - MAX_IDB_PDF_CACHE;
+          for (let i = 0; i < excess; i++) {
+            if (all[i]?.submissionId && all[i].submissionId !== record.submissionId) {
+              store.delete(all[i].submissionId);
+            }
+          }
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // RAM cache still holds the entry even if IndexedDB fails
+  }
+}
+
+export async function deleteCachedGradingPdf(submissionId: string): Promise<void> {
+  if (!submissionId) return;
+  ramPdfCache.delete(submissionId);
+  try {
+    const db = await openPdfCacheDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(PDF_CACHE_STORE, 'readwrite');
+      tx.objectStore(PDF_CACHE_STORE).delete(submissionId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore storage error
+  }
+}
+

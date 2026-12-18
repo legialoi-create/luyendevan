@@ -16,6 +16,9 @@ import type {
  *   đã gắn cứng trực tiếp vào mã nguồn để mọi học sinh & giáo viên tự động dùng chung.
  */
 export const DEFAULT_DRIVE_SCRIPT_URL =
+  'https://script.google.com/macros/s/AKfycbxE9ppD2lAzvuM5bCFVOYexxx8BOnO39xPJdXjDZnHGUpiaABeYs9ynPVjSgXCnwfUJQw/exec';
+
+const LEGACY_DRIVE_SCRIPT_URL =
   'https://script.google.com/macros/s/AKfycbylEi-EeSz5ZaMyqOTUzUe_KrM-AvCXOdF1w5dxPGxHH2JYfipYbs60-r3-ZI5qmQ/exec';
 
 export const DRIVE_STORAGE_ENABLED_BY_DEFAULT = true;
@@ -48,7 +51,12 @@ export function sanitizeDriveScriptUrl(raw: string | null | undefined): string {
 export function getLocalDriveScriptUrlOverride(): string {
   if (typeof window === 'undefined') return '';
   try {
-    return sanitizeDriveScriptUrl(window.localStorage.getItem(LOCAL_DRIVE_URL_OVERRIDE_KEY));
+    const saved = sanitizeDriveScriptUrl(window.localStorage.getItem(LOCAL_DRIVE_URL_OVERRIDE_KEY));
+    if (saved && saved === LEGACY_DRIVE_SCRIPT_URL) {
+      window.localStorage.removeItem(LOCAL_DRIVE_URL_OVERRIDE_KEY);
+      return '';
+    }
+    return saved;
   } catch {
     return '';
   }

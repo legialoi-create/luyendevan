@@ -23,7 +23,13 @@ import type {
 } from '../../types.ts';
 import { QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson, downloadProtectedFile } from '../../lib/api.ts';
-import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
+import {
+  deleteCachedGradingPdf,
+  formatVnDateTime,
+  formatVnScore,
+  getCachedGradingPdf,
+  saveCachedGradingPdf,
+} from '../../lib/draftDb.ts';
 import {
   fetchFileFromDriveViaAppsScript,
   isDriveStorageConfigured,
@@ -99,11 +105,16 @@ export function TeacherSubmissionReviewModal({
   const [savedGradingPdf, setSavedGradingPdf] = useState<DriveGradingPdfMeta | null>(null);
   const [savingGradingPdf, setSavingGradingPdf] = useState(false);
   const uploadedPdfSessionRef = useRef<string | null>(null);
+  const prewarmPromiseRef = useRef<{
+    submissionId: string;
+    promise: Promise<{ pkg: SubmissionPdfPackageResult; source: 'memory' | 'drive' | 'fresh' }>;
+  } | null>(null);
   const [bridgeFeedback, setBridgeFeedback] = useState<{
     tone: 'success' | 'warning' | 'danger' | 'info';
     text: string;
     needsExtensionHelp?: boolean;
     canRetryAutoGrade?: boolean;
+    canManualDownloadPdf?: boolean;
   } | null>(null);
   const [geminiOcrWarnings, setGeminiOcrWarnings] = useState<string[]>([]);
   const [scoreWarning, setScoreWarning] = useState<string | null>(null);
@@ -116,6 +127,7 @@ export function TeacherSubmissionReviewModal({
     setError(null);
     setStitchedComposite(null);
     setPackagedPdf(null);
+    prewarmPromiseRef.current = null;
     setBridgeFeedback(null);
     setScoreWarning(null);
     try {
@@ -495,6 +507,130 @@ export function TeacherSubmissionReviewModal({
     }
   }
 
+  function getPdfCacheSignature(subDetail: SubmissionDetail): string {
+    const imgKey = (subDetail.images || [])
+      .map((img) => `${img.id}:${img.driveFileId || img.url || ''}`)
+      .join('|');
+    return `${subDetail.submittedAt || ''}:${subDetail.images.length}:${subDetail.pdfFileId || ''}:${imgKey}`;
+  }
+
+  async function ensureGradingPdfPrepared(
+    subDetail: SubmissionDetail,
+    forceRegenerate = false
+  ): Promise<{ pkg: SubmissionPdfPackageResult; source: 'memory' | 'drive' | 'fresh' }> {
+    const cacheSignature = getPdfCacheSignature(subDetail);
+
+    if (forceRegenerate) {
+      prewarmPromiseRef.current = null;
+      await deleteCachedGradingPdf(subDetail.id);
+    } else if (packagedPdf && detail?.id === subDetail.id) {
+      return { pkg: packagedPdf, source: 'memory' };
+    } else if (
+      prewarmPromiseRef.current &&
+      prewarmPromiseRef.current.submissionId === subDetail.id
+    ) {
+      return prewarmPromiseRef.current.promise;
+    }
+
+    const workPromise = (async (): Promise<{
+      pkg: SubmissionPdfPackageResult;
+      source: 'memory' | 'drive' | 'fresh';
+    }> => {
+      if (!forceRegenerate) {
+        const localCached = await getCachedGradingPdf(subDetail.id, cacheSignature);
+        if (localCached) {
+          const cachedPkg: SubmissionPdfPackageResult = {
+            blob: localCached.blob,
+            dataUrl: localCached.dataUrl,
+            fileName: localCached.fileName,
+            totalPages: localCached.totalPages,
+            photoPageCount: localCached.photoPageCount,
+            studentPdfPageCount: localCached.studentPdfPageCount,
+            rotatedCount: localCached.rotatedCount,
+            croppedBlankPercent: localCached.croppedBlankPercent,
+            byteSize: localCached.byteSize,
+          };
+          setPackagedPdf(cachedPkg);
+          return { pkg: cachedPkg, source: 'memory' };
+        }
+
+        const existingDrivePdfId = savedGradingPdf?.fileId || subDetail.pdfFileId || null;
+        if (existingDrivePdfId && isDriveStorageConfigured()) {
+          try {
+            const fetched = await fetchFileFromDriveViaAppsScript(existingDrivePdfId);
+            const dataUrl = await blobToDataUrl(fetched.blob);
+            const fallbackName =
+              savedGradingPdf?.fileName ||
+              `${subDetail.className}_${subDetail.studentName.replace(/\s+/g, '_')}_tron_bo_bai_lam.pdf`;
+            const drivePkg: SubmissionPdfPackageResult = {
+              blob: fetched.blob,
+              dataUrl,
+              fileName: fetched.fileName || fallbackName,
+              totalPages: subDetail.images.length + 1,
+              photoPageCount: subDetail.images.length,
+              studentPdfPageCount: 0,
+              rotatedCount: 0,
+              croppedBlankPercent: 0,
+              byteSize: fetched.blob.size,
+            };
+            setPackagedPdf(drivePkg);
+            void saveCachedGradingPdf({
+              submissionId: subDetail.id,
+              signature: cacheSignature,
+              ...drivePkg,
+              cachedAt: Date.now(),
+            });
+            return { pkg: drivePkg, source: 'drive' };
+          } catch (reuseErr) {
+            console.warn('Could not reuse existing Drive PDF, rebuilding fresh PDF:', reuseErr);
+          }
+        }
+      }
+
+      const freshPkg = await buildSubmissionGradingPdf(subDetail, token);
+      setPackagedPdf(freshPkg);
+      void saveCachedGradingPdf({
+        submissionId: subDetail.id,
+        signature: cacheSignature,
+        ...freshPkg,
+        cachedAt: Date.now(),
+      });
+      void persistGradingPdfToDrive(subDetail, freshPkg);
+      return { pkg: freshPkg, source: 'fresh' };
+    })();
+
+    prewarmPromiseRef.current = {
+      submissionId: subDetail.id,
+      promise: workPromise,
+    };
+
+    try {
+      return await workPromise;
+    } catch (err) {
+      if (prewarmPromiseRef.current?.promise === workPromise) {
+        prewarmPromiseRef.current = null;
+      }
+      throw err;
+    }
+  }
+
+  // Silently pre-warm PDF into RAM/IndexedDB cache + Google Drive as soon as modal opens
+  // so clicking "AI chấm" pushes directly to Gemini without delay or Save-As prompts.
+  useEffect(() => {
+    if (!detail) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      void ensureGradingPdfPrepared(detail, false).catch(() => {
+        // Non-blocking prewarm: full error handling runs on explicit click
+      });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [detail?.id, detail?.submittedAt, detail?.images.length, detail?.pdfFileId]);
+
   async function handleOneClickAutoGradeViaExtension(forceRegenerate = false) {
     if (!detail || startingAutoGradeRef.current) return;
     startingAutoGradeRef.current = true;
@@ -502,50 +638,20 @@ export function TeacherSubmissionReviewModal({
     setBridgeFeedback(null);
     setSaveMessage(null);
     try {
-      let isExtReady = extensionReady;
-      if (!isExtReady) {
-        isExtReady = await probeGeminiExtension(900);
+      const [extProbeResult, prepared] = await Promise.all([
+        extensionReady ? Promise.resolve(true) : probeGeminiExtension(1100),
+        ensureGradingPdfPrepared(detail, forceRegenerate),
+      ]);
+
+      const isExtReady = extProbeResult;
+      if (isExtReady !== extensionReady) {
         setExtensionReady(isExtReady);
       }
 
-      let pdfPkg: SubmissionPdfPackageResult | null = !forceRegenerate ? packagedPdf : null;
-      let reusedSavedDrivePdf = false;
-      const existingDrivePdfId = savedGradingPdf?.fileId || detail.pdfFileId || null;
-
-      if (!pdfPkg && !forceRegenerate && existingDrivePdfId && isDriveStorageConfigured()) {
-        try {
-          const fetched = await fetchFileFromDriveViaAppsScript(existingDrivePdfId);
-          const dataUrl = await blobToDataUrl(fetched.blob);
-          const fallbackName =
-            savedGradingPdf?.fileName ||
-            `${detail.className}_${detail.studentName.replace(/\s+/g, '_')}_tron_bo_bai_lam.pdf`;
-          pdfPkg = {
-            blob: fetched.blob,
-            dataUrl,
-            fileName: fetched.fileName || fallbackName,
-            totalPages: detail.images.length + 1,
-            photoPageCount: detail.images.length,
-            studentPdfPageCount: 0,
-            rotatedCount: 0,
-            croppedBlankPercent: 0,
-            byteSize: fetched.blob.size,
-          };
-          setPackagedPdf(pdfPkg);
-          reusedSavedDrivePdf = true;
-        } catch (reuseErr) {
-          console.warn('Could not reuse existing Drive PDF, rebuilding fresh PDF:', reuseErr);
-        }
-      }
-
-      if (!pdfPkg) {
-        pdfPkg = await buildSubmissionGradingPdf(detail, token);
-        setPackagedPdf(pdfPkg);
-        // Save fresh PDF to Google Drive and update Firestore pdfUrl/pdfFileId
-        void persistGradingPdfToDrive(detail, pdfPkg);
-      }
-
+      const { pkg: pdfPkg, source: pdfSource } = prepared;
       const detailNotes: string[] = [];
-      if (reusedSavedDrivePdf) detailNotes.push('dùng lại PDF đã lưu trên Drive');
+      if (pdfSource === 'memory') detailNotes.push('lấy nhanh từ bộ nhớ đệm');
+      else if (pdfSource === 'drive') detailNotes.push('dùng lại PDF đã lưu trên Drive');
       if (pdfPkg.rotatedCount > 0) detailNotes.push(`tự xoay thẳng ${pdfPkg.rotatedCount} trang`);
       if (pdfPkg.croppedBlankPercent > 0) detailNotes.push(`cắt ${pdfPkg.croppedBlankPercent}% lề trống`);
       if (pdfPkg.studentPdfPageCount > 0) detailNotes.push(`gộp ${pdfPkg.studentPdfPageCount} trang PDF nộp`);
@@ -559,8 +665,7 @@ export function TeacherSubmissionReviewModal({
 
       const promptText = `${skillCommand} Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và trả về DUY NHẤT 1 khối \`\`\`json ... \`\`\`.`;
 
-      if (!isExtReady || isOutdatedExt) {
-        downloadBlobFile(pdfPkg.blob, pdfPkg.fileName);
+      if (!isExtReady) {
         try {
           await copyTextToClipboard(promptText);
         } catch {
@@ -569,9 +674,9 @@ export function TeacherSubmissionReviewModal({
         setBridgeFeedback({
           tone: 'warning',
           needsExtensionHelp: true,
-          text: isOutdatedExt
-            ? `Tiện ích Chrome trên máy đang ở bản cũ (${detectedVersion}). Hệ thống đã chuẩn bị sẵn PDF (${pdfPkg.totalPages} trang${summaryDetails}) về máy; cô/thầy bấm "Tải Tiện ích 1 chạm (Chrome)" bên dưới để cập nhật bản 2.2.0 (xóa bản cũ trong chrome://extensions rồi tải lại).`
-            : `Đã đóng gói & lưu PDF trọn bộ ${pdfPkg.totalPages} trang${summaryDetails} vào Google Drive (đồng thời tải 1 bản về máy). Cô/thầy cài Tiện ích Chrome v2.2.0 (để bấm AI chấm là tự gửi PDF sang Gemini) hoặc kéo thả tệp PDF vừa tải vào Gemini và bấm Ctrl+V.`,
+          canRetryAutoGrade: true,
+          canManualDownloadPdf: true,
+          text: `Đã tạo & lưu PDF trọn bộ ${pdfPkg.totalPages} trang${summaryDetails} vào bộ nhớ đệm (và đang đồng bộ lên Google Drive), KHÔNG tự tải xuống gây hỏi lưu file. Chưa phát hiện Tiện ích Chrome trên tab này: cô/thầy bấm "Tải Tiện ích 1 chạm (Chrome)" (nếu đã cài hãy bấm F5 tải lại trang web), hoặc bấm "Tải PDF thủ công" nếu muốn kéo thả tay sang Gemini.`,
         });
         return;
       }
@@ -637,9 +742,13 @@ export function TeacherSubmissionReviewModal({
         '*'
       );
 
+      const outdatedNote = isOutdatedExt
+        ? ` (Gợi ý: Tiện ích đang ở bản ${detectedVersion}, có thể cập nhật lên v2.2.0 để ổn định hơn).`
+        : '';
+
       setBridgeFeedback({
         tone: 'info',
-        text: `Đã sẵn sàng PDF ${pdfPkg.totalPages} trang${summaryDetails}. Đang mở Google Gemini, đính kèm PDF và gọi ${skillCommand} (chỉ 1 lần)... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.`,
+        text: `Đã sẵn sàng PDF ${pdfPkg.totalPages} trang${summaryDetails}. Đang đẩy thẳng sang Google Gemini kèm ${skillCommand}... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.${outdatedNote}`,
       });
     } catch (err) {
       if (jobStartTimeoutRef.current !== null) {
@@ -966,7 +1075,9 @@ export function TeacherSubmissionReviewModal({
                     }`}
                   >
                     <p>{bridgeFeedback.text}</p>
-                    {(bridgeFeedback.canRetryAutoGrade || bridgeFeedback.needsExtensionHelp) && (
+                    {(bridgeFeedback.canRetryAutoGrade ||
+                      bridgeFeedback.needsExtensionHelp ||
+                      bridgeFeedback.canManualDownloadPdf) && (
                       <div className="flex flex-wrap items-center gap-2">
                         {bridgeFeedback.canRetryAutoGrade && (
                           <button
@@ -977,6 +1088,16 @@ export function TeacherSubmissionReviewModal({
                           >
                             <RefreshCw className="w-3 h-3" />
                             <span>Thử chấm lại</span>
+                          </button>
+                        )}
+                        {bridgeFeedback.canManualDownloadPdf && packagedPdf && (
+                          <button
+                            type="button"
+                            onClick={() => downloadBlobFile(packagedPdf.blob, packagedPdf.fileName)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-[11px] font-bold cursor-pointer"
+                          >
+                            <Download className="w-3 h-3" />
+                            <span>Tải PDF thủ công</span>
                           </button>
                         )}
                         {bridgeFeedback.needsExtensionHelp && (
