@@ -277,6 +277,7 @@ export function StudentHome({
       const qs = new URLSearchParams({
         className: selectedClass,
         studentId: String(selectedStudent.id),
+        studentName: selectedStudent.fullName,
         examId: selectedExamId,
       });
       const lookup = await apiJson<{

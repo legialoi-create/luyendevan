@@ -4,10 +4,34 @@
 
   const OVERLAY_ID = 'nguvan-gemini-skill-overlay';
   const SESSION_PREFIX = 'nguvan_submitted_job_v2_';
+  const DEFAULT_SKILL_COMMAND = '@cham-ngu-van-thcs';
   let isRunning = false;
 
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function normalizeRequiredSkillCommand(raw) {
+    const cleaned = String(raw || '')
+      .trim()
+      .replace(/^@+/, '@');
+    const match = cleaned.match(/^@([a-zA-Z0-9][a-zA-Z0-9._-]{1,63})\b/);
+    return match ? `@${match[1]}` : DEFAULT_SKILL_COMMAND;
+  }
+
+  // Removes any @mention or leading /command triggers so no foreign skill or Gemini extension can be invoked
+  function stripForeignSkillTriggers(text) {
+    return String(text || '')
+      .replace(/(^|[\s(])@[a-zA-Z0-9][a-zA-Z0-9._-]*/g, '$1')
+      .replace(/(^|[\s(])\/[a-zA-Z][a-zA-Z0-9._-]*/g, '$1')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  function safeSendMessage(msg) {
+    try {
+      return chrome.runtime.sendMessage(msg);
+    } catch {
+      return Promise.resolve(null);
+    }
   }
 
   function queryAllDeep(selector, root = document) {
@@ -19,13 +43,20 @@
       } catch {
         // Ignore invalid selector
       }
-      const all = node.querySelectorAll('*');
-      for (const el of all) {
+      for (const el of node.querySelectorAll('*')) {
         if (el.shadowRoot) visit(el.shadowRoot);
       }
     };
     visit(root);
     return out;
+  }
+
+  async function waitForCondition(checkFn, maxSteps, delayMs) {
+    for (let i = 0; i < maxSteps; i++) {
+      await sleep(delayMs);
+      if (checkFn()) return true;
+    }
+    return false;
   }
 
   function dataUrlToFile(dataUrl, fileName, fallbackMime) {
@@ -34,9 +65,7 @@
     const mime = mimeMatch ? mimeMatch[1] : fallbackMime || 'application/pdf';
     const bstr = atob(parts[1] || '');
     const u8 = new Uint8Array(bstr.length);
-    for (let i = 0; i < bstr.length; i++) {
-      u8[i] = bstr.charCodeAt(i);
-    }
+    for (let i = 0; i < bstr.length; i++) u8[i] = bstr.charCodeAt(i);
     return new File([u8], fileName || 'bai_lam_tron_bo.pdf', { type: mime });
   }
 
@@ -45,22 +74,8 @@
     if (!box) {
       box = document.createElement('div');
       box.id = OVERLAY_ID;
-      box.style.cssText = [
-        'position:fixed',
-        'right:20px',
-        'bottom:20px',
-        'z-index:2147483647',
-        'max-width:400px',
-        'background:#0f172a',
-        'color:#f8fafc',
-        'border:1px solid #334155',
-        'border-radius:14px',
-        'padding:14px 16px',
-        'box-shadow:0 12px 32px rgba(15,23,42,0.38)',
-        'font-family:system-ui,-apple-system,sans-serif',
-        'font-size:13px',
-        'line-height:1.45',
-      ].join(';');
+      box.style.cssText =
+        'position:fixed;right:20px;bottom:20px;z-index:2147483647;max-width:400px;background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:14px;padding:14px 16px;box-shadow:0 12px 32px rgba(15,23,42,0.38);font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.45;';
       document.body.appendChild(box);
     }
 
@@ -106,8 +121,7 @@
 
   function removeOverlay(delayMs = 0) {
     setTimeout(() => {
-      const box = document.getElementById(OVERLAY_ID);
-      if (box) box.remove();
+      document.getElementById(OVERLAY_ID)?.remove();
     }, delayMs);
   }
 
@@ -119,12 +133,9 @@
       'textarea[aria-label]',
     ];
     for (const sel of selectors) {
-      const nodes = queryAllDeep(sel);
-      for (const el of nodes) {
+      for (const el of queryAllDeep(sel)) {
         const rect = el.getBoundingClientRect();
-        if (rect.width > 40 && rect.height > 15) {
-          return el;
-        }
+        if (rect.width > 40 && rect.height > 15) return el;
       }
     }
     return null;
@@ -132,27 +143,30 @@
 
   function getComposerText(composer) {
     if (!composer) return '';
-    if (composer.tagName === 'TEXTAREA') return (composer.value || '').trim();
-    return (composer.innerText || composer.textContent || '').trim();
+    return (composer.tagName === 'TEXTAREA' ? composer.value || '' : composer.innerText || composer.textContent || '').trim();
   }
 
   function isElementVisible(el) {
     if (!el) return false;
     const rect = el.getBoundingClientRect();
     const style = window.getComputedStyle(el);
-    return (
-      rect.width > 0 &&
-      rect.height > 0 &&
-      style.display !== 'none' &&
-      style.visibility !== 'hidden'
-    );
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  }
+
+  function getButtonMeta(btn) {
+    return {
+      aria: (btn.getAttribute('aria-label') || '').toLowerCase(),
+      tooltip: (btn.getAttribute('mattooltip') || '').toLowerCase(),
+      testId: (btn.getAttribute('data-test-id') || '').toLowerCase(),
+      cls: (typeof btn.className === 'string' ? btn.className : '').toLowerCase(),
+      text: (btn.textContent || '').trim().toLowerCase(),
+    };
   }
 
   function hasPendingUploadSpinner() {
-    const spinners = queryAllDeep(
+    return queryAllDeep(
       'uploader-file-preview mat-spinner, uploader-file-preview [role="progressbar"], [data-test-id*="file-preview"] [role="progressbar"]'
-    );
-    return spinners.some((el) => isElementVisible(el));
+    ).some(isElementVisible);
   }
 
   function getInputContainer(composer) {
@@ -168,44 +182,36 @@
 
   function hasAnyAttachmentPreview(composer, fileName) {
     const scope = getInputContainer(composer);
-    const nodes = queryAllDeep(
-      'uploader-file-preview, uploader-file-preview-container, file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment-preview"], .file-preview, .attachment-preview, .new-file-preview, img[src^="blob:"]',
-      scope
-    );
-    if (nodes.length > 0) return true;
-    const docNodes = queryAllDeep(
-      'uploader-file-preview, uploader-file-preview-container, [data-test-id*="file-preview"]',
-      document
-    );
-    if (docNodes.length > 0) return true;
+    if (
+      queryAllDeep(
+        'uploader-file-preview, uploader-file-preview-container, file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment-preview"], .file-preview, .attachment-preview, .new-file-preview, img[src^="blob:"]',
+        scope
+      ).length > 0 ||
+      queryAllDeep('uploader-file-preview, uploader-file-preview-container, [data-test-id*="file-preview"]', document).length > 0
+    ) {
+      return true;
+    }
     if (fileName && fileName.length > 8) {
       const prefix = fileName.slice(0, 16);
-      const textEls = queryAllDeep('span, div, p', scope);
-      for (const el of textEls) {
+      return queryAllDeep('span, div, p', scope).some((el) => {
         const t = (el.textContent || '').trim();
-        if (t === fileName || (t.includes(prefix) && t.length < 140)) {
-          return true;
-        }
-      }
+        return t === fileName || (t.includes(prefix) && t.length < 140);
+      });
     }
     return false;
   }
 
   function findSendButton() {
-    const candidates = queryAllDeep('button');
-    for (const btn of candidates) {
+    for (const btn of queryAllDeep('button')) {
       if (!isElementVisible(btn)) continue;
-      const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-      const matTooltip = (btn.getAttribute('mattooltip') || '').toLowerCase();
-      const testId = (btn.getAttribute('data-test-id') || '').toLowerCase();
-      const cls = (btn.className || '').toLowerCase();
+      const m = getButtonMeta(btn);
       if (
-        aria.includes('send') ||
-        aria.includes('gửi') ||
-        matTooltip.includes('send') ||
-        matTooltip.includes('gửi') ||
-        testId.includes('send') ||
-        cls.includes('send-button')
+        m.aria.includes('send') ||
+        m.aria.includes('gửi') ||
+        m.tooltip.includes('send') ||
+        m.tooltip.includes('gửi') ||
+        m.testId.includes('send') ||
+        m.cls.includes('send-button')
       ) {
         return btn;
       }
@@ -214,51 +220,56 @@
   }
 
   function isButtonEnabled(btn) {
-    if (!btn) return false;
-    if (btn.disabled) return false;
-    if (btn.getAttribute('aria-disabled') === 'true') return false;
-    return true;
+    return Boolean(btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true');
   }
 
   function isGeminiStreaming() {
-    const candidates = queryAllDeep('button');
-    for (const btn of candidates) {
+    for (const btn of queryAllDeep('button')) {
       if (!isElementVisible(btn)) continue;
-      const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-      const matTooltip = (btn.getAttribute('mattooltip') || '').toLowerCase();
-      const testId = (btn.getAttribute('data-test-id') || '').toLowerCase();
-      const cls = (btn.className || '').toLowerCase();
-      const iconText = (btn.textContent || '').trim().toLowerCase();
+      const m = getButtonMeta(btn);
       if (
-        aria.includes('stop') ||
-        aria.includes('dừng') ||
-        matTooltip.includes('stop') ||
-        matTooltip.includes('dừng') ||
-        testId.includes('stop') ||
-        cls.includes('stop-button') ||
-        iconText === 'stop' ||
-        iconText === 'stop_circle'
+        m.aria.includes('stop') ||
+        m.aria.includes('dừng') ||
+        m.tooltip.includes('stop') ||
+        m.tooltip.includes('dừng') ||
+        m.testId.includes('stop') ||
+        m.cls.includes('stop-button') ||
+        m.text === 'stop' ||
+        m.text === 'stop_circle'
       ) {
         return true;
       }
     }
-    const spinners = queryAllDeep(
-      '[aria-busy="true"][role="progressbar"], .loading-spinner, mat-spinner'
+    return queryAllDeep('[aria-busy="true"][role="progressbar"], .loading-spinner, mat-spinner').some(
+      isElementVisible
     );
-    if (spinners.some((el) => isElementVisible(el))) {
-      return true;
+  }
+
+  function clickSendOrPressEnter(composer) {
+    const sendBtn = findSendButton();
+    if (sendBtn && isButtonEnabled(sendBtn)) {
+      sendBtn.click();
+      return;
     }
-    return false;
+    composer.focus();
+    composer.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+      })
+    );
   }
 
   function getModelResponseElements() {
-    const selectors = [
+    for (const sel of [
       'model-response',
       'message-content',
       '[data-message-author-role="model"]',
       '.model-response-text',
-    ];
-    for (const sel of selectors) {
+    ]) {
       const found = queryAllDeep(sel);
       if (found.length > 0) return found;
     }
@@ -268,51 +279,30 @@
   function collectTextDeep(root) {
     if (!root) return '';
     const chunks = [];
+    const skipTags = new Set(['script', 'style', 'svg', 'mat-icon', 'button', 'model-thoughts']);
+    const blockTags = new Set(['p', 'div', 'li', 'br', 'pre', 'tr']);
 
-    function walk(node) {
+    const walk = (node) => {
       if (!node) return;
       if (node.nodeType === Node.TEXT_NODE) {
-        const val = node.nodeValue || '';
-        if (val) chunks.push(val);
+        if (node.nodeValue) chunks.push(node.nodeValue);
         return;
       }
-      if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) {
-        return;
-      }
+      if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return;
 
+      let tag = '';
       if (node.nodeType === Node.ELEMENT_NODE) {
-        const tag = (node.tagName || '').toLowerCase();
+        tag = (node.tagName || '').toLowerCase();
         const cls = typeof node.className === 'string' ? node.className.toLowerCase() : '';
-        if (
-          tag === 'script' ||
-          tag === 'style' ||
-          tag === 'svg' ||
-          tag === 'mat-icon' ||
-          tag === 'button' ||
-          tag === 'model-thoughts' ||
-          cls.includes('thoughts-container') ||
-          cls.includes('thought-process')
-        ) {
+        if (skipTags.has(tag) || cls.includes('thoughts-container') || cls.includes('thought-process')) {
           return;
         }
       }
 
-      if (node.shadowRoot) {
-        walk(node.shadowRoot);
-      }
-
-      const children = node.childNodes;
-      for (let i = 0; i < children.length; i++) {
-        walk(children[i]);
-      }
-
-      if (node.nodeType === Node.ELEMENT_NODE) {
-        const tag = (node.tagName || '').toLowerCase();
-        if (tag === 'p' || tag === 'div' || tag === 'li' || tag === 'br' || tag === 'pre' || tag === 'tr') {
-          chunks.push('\n');
-        }
-      }
-    }
+      if (node.shadowRoot) walk(node.shadowRoot);
+      for (const child of node.childNodes) walk(child);
+      if (tag && blockTags.has(tag)) chunks.push('\n');
+    };
 
     walk(root);
     return chunks.join('');
@@ -328,31 +318,21 @@
         if (escaped) {
           out += ch;
           escaped = false;
-          continue;
-        }
-        if (ch === '\\') {
+        } else if (ch === '\\') {
           out += ch;
           escaped = true;
-          continue;
-        }
-        if (ch === '"') {
+        } else if (ch === '"') {
           out += ch;
           inString = false;
-          continue;
-        }
-        if (ch === '\n') {
+        } else if (ch === '\n') {
           out += '\\n';
-          continue;
-        }
-        if (ch === '\r') {
+        } else if (ch === '\r') {
           out += '\\r';
-          continue;
-        }
-        if (ch === '\t') {
+        } else if (ch === '\t') {
           out += '\\t';
-          continue;
+        } else {
+          out += ch;
         }
-        out += ch;
       } else {
         if (ch === '"') inString = true;
         out += ch;
@@ -369,17 +349,13 @@
       .replace(/^\s*\/\/.*$/gm, '')
       .trim();
     const newlineSafe = repairRawJsonStringControlChars(cleaned);
-
     const attempts = [
       cleaned,
       cleaned.replace(/,\s*([}\]])/g, '$1'),
       newlineSafe,
       newlineSafe.replace(/,\s*([}\]])/g, '$1'),
-      newlineSafe
-        .replace(/:\s*(\d+),(\d+)(\s*[,}\]])/g, ': $1.$2$3')
-        .replace(/,\s*([}\]])/g, '$1'),
+      newlineSafe.replace(/:\s*(\d+),(\d+)(\s*[,}\]])/g, ': $1.$2$3').replace(/,\s*([}\]])/g, '$1'),
     ];
-
     for (const attempt of attempts) {
       try {
         const parsed = JSON.parse(attempt);
@@ -387,8 +363,7 @@
           parsed &&
           typeof parsed === 'object' &&
           !Array.isArray(parsed) &&
-          (Array.isArray(parsed.questions) ||
-            (parsed.scores && typeof parsed.scores === 'object'))
+          (Array.isArray(parsed.questions) || (parsed.scores && typeof parsed.scores === 'object'))
         ) {
           return parsed;
         }
@@ -401,33 +376,22 @@
 
   function extractBalancedBraceSpans(text) {
     const spans = [];
-    const len = text.length;
     const stack = [];
     let inString = false;
     let escaped = false;
-
-    for (let i = 0; i < len; i++) {
+    for (let i = 0; i < text.length; i++) {
       const ch = text[i];
       if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === '\\') {
-          escaped = true;
-        } else if (ch === '"') {
-          inString = false;
-        }
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
         continue;
       }
-
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === '{') {
-        stack.push(i);
-      } else if (ch === '}' && stack.length > 0) {
+      if (ch === '"') inString = true;
+      else if (ch === '{') stack.push(i);
+      else if (ch === '}' && stack.length > 0) {
         const start = stack.pop();
-        if (i - start >= 30) {
-          spans.push(text.slice(start, i + 1));
-        }
+        if (i - start >= 30) spans.push(text.slice(start, i + 1));
       }
     }
     return spans;
@@ -454,68 +418,48 @@
       const parsed = tryParseGradeJsonSnippet(spans[i]);
       if (parsed) return parsed;
     }
-
     return null;
   }
 
-  function gatherCandidateTextsFromRoot(root) {
-    const texts = [];
-    if (!root) return texts;
-
-    const codeNodes = queryAllDeep(
-      'code-block, pre, code, .code-container, .cm-content, [data-test-id*="code"]',
-      root
-    );
-    for (let i = codeNodes.length - 1; i >= 0; i--) {
-      const node = codeNodes[i];
-      const deep = collectTextDeep(node).trim();
-      if (deep) texts.push(deep);
-      const tc = (node.textContent || '').trim();
-      if (tc && tc !== deep) texts.push(tc);
-    }
-
-    const bodyNodes = queryAllDeep('message-content, .model-response-text, .markdown', root);
-    for (let i = bodyNodes.length - 1; i >= 0; i--) {
-      const node = bodyNodes[i];
-      const deep = collectTextDeep(node).trim();
-      if (deep) texts.push(deep);
-      const it = (node.innerText || '').trim();
-      if (it && it !== deep) texts.push(it);
-    }
-
-    const rootDeep = collectTextDeep(root).trim();
-    if (rootDeep) texts.push(rootDeep);
-    const rootInner = (root.innerText || '').trim();
-    if (rootInner && rootInner !== rootDeep) texts.push(rootInner);
-    const rootTc = (root.textContent || '').trim();
-    if (rootTc && rootTc !== rootDeep && rootTc !== rootInner) texts.push(rootTc);
-
-    return texts;
-  }
-
   function findValidGradeFromResponseOrPage(latestEl) {
+    const pushUnique = (arr, val) => {
+      const trimmed = (val || '').trim();
+      if (trimmed && !arr.includes(trimmed)) arr.push(trimmed);
+    };
+
     if (latestEl) {
-      const localTexts = gatherCandidateTextsFromRoot(latestEl);
-      for (const txt of localTexts) {
+      const texts = [];
+      const codeNodes = queryAllDeep(
+        'code-block, pre, code, .code-container, .cm-content, [data-test-id*="code"]',
+        latestEl
+      );
+      for (let i = codeNodes.length - 1; i >= 0; i--) {
+        pushUnique(texts, collectTextDeep(codeNodes[i]));
+        pushUnique(texts, codeNodes[i].textContent);
+      }
+      const bodyNodes = queryAllDeep('message-content, .model-response-text, .markdown', latestEl);
+      for (let i = bodyNodes.length - 1; i >= 0; i--) {
+        pushUnique(texts, collectTextDeep(bodyNodes[i]));
+        pushUnique(texts, bodyNodes[i].innerText);
+      }
+      pushUnique(texts, collectTextDeep(latestEl));
+      pushUnique(texts, latestEl.innerText);
+      pushUnique(texts, latestEl.textContent);
+
+      for (const txt of texts) {
         const parsed = extractValidResultJsonObject(txt);
         if (parsed) return { parsed, rawSourceText: txt };
       }
     }
 
-    const pageCodeNodes = queryAllDeep(
-      'immersive-editor, [class*="canvas"], code-block, pre, .cm-content'
-    );
+    const pageCodeNodes = queryAllDeep('immersive-editor, [class*="canvas"], code-block, pre, .cm-content');
     for (let i = pageCodeNodes.length - 1; i >= 0; i--) {
       const node = pageCodeNodes[i];
-      const deep = collectTextDeep(node).trim();
-      const parsedDeep = extractValidResultJsonObject(deep);
-      if (parsedDeep) return { parsed: parsedDeep, rawSourceText: deep };
-
-      const tc = (node.textContent || '').trim();
-      const parsedTc = extractValidResultJsonObject(tc);
-      if (parsedTc) return { parsed: parsedTc, rawSourceText: tc };
+      for (const txt of [collectTextDeep(node).trim(), (node.textContent || '').trim()]) {
+        const parsed = extractValidResultJsonObject(txt);
+        if (parsed) return { parsed, rawSourceText: txt };
+      }
     }
-
     return null;
   }
 
@@ -523,9 +467,7 @@
     if (!text) return;
     const before = getComposerText(composer);
     const needle = text.trim().slice(0, 28);
-    if (needle && before.includes(needle)) {
-      return;
-    }
+    if (needle && before.includes(needle)) return;
 
     composer.focus();
     if (composer.tagName === 'TEXTAREA') {
@@ -533,11 +475,8 @@
         window.HTMLTextAreaElement.prototype,
         'value'
       )?.set;
-      if (nativeSetter) {
-        nativeSetter.call(composer, (composer.value || '') + text);
-      } else {
-        composer.value = (composer.value || '') + text;
-      }
+      if (nativeSetter) nativeSetter.call(composer, (composer.value || '') + text);
+      else composer.value = (composer.value || '') + text;
       composer.dispatchEvent(new Event('input', { bubbles: true }));
       return;
     }
@@ -553,25 +492,16 @@
 
     document.execCommand('insertText', false, text);
     await sleep(80);
-
-    const afterExec = getComposerText(composer);
-    if (afterExec.length > before.length) {
-      return;
-    }
+    if (getComposerText(composer).length > before.length) return;
 
     try {
       const dt = new DataTransfer();
       dt.setData('text/plain', text);
-      const pasteEvt = new ClipboardEvent('paste', {
-        bubbles: true,
-        cancelable: true,
-        clipboardData: dt,
-      });
-      composer.dispatchEvent(pasteEvt);
+      composer.dispatchEvent(
+        new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt })
+      );
       await sleep(80);
-      if (getComposerText(composer).length > before.length) {
-        return;
-      }
+      if (getComposerText(composer).length > before.length) return;
     } catch {
       // Proceed to paragraph node fallback
     }
@@ -585,120 +515,67 @@
   async function submitFollowUpMessage(text) {
     const composer = findComposer();
     if (!composer) return false;
-    await insertTextIntoComposerSafe(composer, text);
+    // Never invoke any @skill or /command in follow-up messages
+    const safeText = stripForeignSkillTriggers(text);
+    await insertTextIntoComposerSafe(composer, safeText);
     await sleep(300);
-    const sendBtn = findSendButton();
-    if (sendBtn && isButtonEnabled(sendBtn)) {
-      sendBtn.click();
-      return true;
-    }
-    composer.focus();
-    composer.dispatchEvent(
-      new KeyboardEvent('keydown', {
-        key: 'Enter',
-        code: 'Enter',
-        keyCode: 13,
-        which: 13,
-        bubbles: true,
-      })
-    );
+    clickSendOrPressEnter(composer);
     return true;
   }
 
   async function tryAttachFile(composer, jobId, fileName, fileMimeType) {
-    // Strategy 0: MAIN-world injection reads file bytes directly from background memory (zero double IPC transfer)
     try {
-      const mainRes = await chrome.runtime.sendMessage({
+      const mainRes = await safeSendMessage({
         type: 'ATTACH_FILE_MAIN_WORLD',
         jobId,
         fileName,
         fileMimeType,
       });
-      if (mainRes?.ok && mainRes?.attached) {
-        return true;
-      }
+      if (mainRes?.ok && mainRes?.attached) return true;
     } catch {
       // Fall back to isolated-world strategies below
     }
 
-    if (hasAnyAttachmentPreview(composer, fileName)) {
-      return true;
-    }
+    if (hasAnyAttachmentPreview(composer, fileName)) return true;
 
-    // Fetch file bytes on demand only if MAIN-world attachment needed fallback
-    let fileDataUrl = '';
-    try {
-      const fileRes = await chrome.runtime.sendMessage({
-        type: 'GET_JOB_FILE_DATA',
-        jobId,
-      });
-      if (fileRes?.ok && fileRes.fileDataUrl) {
-        fileDataUrl = fileRes.fileDataUrl;
-      }
-    } catch {
-      return false;
-    }
-    if (!fileDataUrl) return false;
+    const fileRes = await safeSendMessage({ type: 'GET_JOB_FILE_DATA', jobId });
+    if (!fileRes?.ok || !fileRes.fileDataUrl) return false;
 
-    const file = dataUrlToFile(fileDataUrl, fileName, fileMimeType);
+    const file = dataUrlToFile(fileRes.fileDataUrl, fileName, fileMimeType);
     const dt = new DataTransfer();
     dt.items.add(file);
+    const previewReady = () => hasAnyAttachmentPreview(composer, fileName);
 
-    const dropTargets = [
-      getInputContainer(composer),
-      composer.closest('rich-textarea'),
-      composer,
-    ].filter(Boolean);
-
-    for (const target of dropTargets) {
+    for (const target of [getInputContainer(composer), composer.closest('rich-textarea'), composer].filter(Boolean)) {
       for (const evtName of ['dragenter', 'dragover', 'drop']) {
         target.dispatchEvent(
-          new DragEvent(evtName, {
-            bubbles: true,
-            cancelable: true,
-            composed: true,
-            dataTransfer: dt,
-          })
+          new DragEvent(evtName, { bubbles: true, cancelable: true, composed: true, dataTransfer: dt })
         );
         await sleep(90);
       }
-      for (let i = 0; i < 8; i++) {
-        await sleep(250);
-        if (hasAnyAttachmentPreview(composer, fileName)) return true;
-      }
+      if (await waitForCondition(previewReady, 8, 250)) return true;
     }
 
     composer.focus();
     composer.dispatchEvent(
-      new ClipboardEvent('paste', {
-        bubbles: true,
-        cancelable: true,
-        clipboardData: dt,
-      })
+      new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt })
     );
-
-    for (let i = 0; i < 8; i++) {
-      await sleep(250);
-      if (hasAnyAttachmentPreview(composer, fileName)) return true;
-    }
+    if (await waitForCondition(previewReady, 8, 250)) return true;
 
     const fileInput = document.querySelector('input[type="file"]');
     if (fileInput) {
       fileInput.files = dt.files;
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      for (let i = 0; i < 8; i++) {
-        await sleep(250);
-        if (hasAnyAttachmentPreview(composer, fileName)) return true;
-      }
+      if (await waitForCondition(previewReady, 8, 250)) return true;
     }
 
-    return hasAnyAttachmentPreview(composer, fileName);
+    return previewReady();
   }
 
-  async function selectMatchingSkillSuggestionIfOpen(skillCmd) {
-    const cleanNeedle = String(skillCmd || '')
-      .replace(/^[@/]+/, '')
-      .toLowerCase();
+  // Strictly match ONLY the exact required skill token — never pick any other skill/extension from the mention menu
+  async function selectExactSkillSuggestionIfOpen(composer, allowedSkillCmd) {
+    const cleanNeedle = allowedSkillCmd.replace(/^@+/, '').toLowerCase();
+    const withAt = `@${cleanNeedle}`;
     if (!cleanNeedle) return false;
 
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -706,16 +583,29 @@
         '[role="option"], mat-option, .mention-menu-item, [role="menuitem"]'
       ).filter(isElementVisible);
 
-      const match = options.find((opt) =>
-        (opt.textContent || '').toLowerCase().includes(cleanNeedle)
-      );
-      if (match) {
-        match.click();
-        await sleep(350);
-        return true;
+      if (options.length > 0) {
+        const exactMatch = options.find((opt) => {
+          const tokens = (opt.textContent || '')
+            .trim()
+            .toLowerCase()
+            .split(/[\s,;:()]+/)
+            .filter(Boolean);
+          return tokens.includes(withAt) || tokens[0] === cleanNeedle;
+        });
+
+        if (exactMatch) {
+          exactMatch.click();
+          await sleep(350);
+          return true;
+        }
       }
       await sleep(180);
     }
+
+    // Dismiss any open mention menu so a wrong skill is never accidentally triggered on Enter
+    composer.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })
+    );
     return false;
   }
 
@@ -732,96 +622,92 @@
     ];
     for (const sel of dismissSels) {
       for (const btn of queryAllDeep(sel)) {
-        if (isElementVisible(btn)) {
-          const txt = (btn.textContent || btn.getAttribute('aria-label') || '').toLowerCase();
-          if (
-            txt.includes('got it') ||
-            txt.includes('hiểu') ||
-            txt.includes('dismiss') ||
-            txt.includes('đóng') ||
-            txt.includes('next') ||
-            txt.includes('tiếp') ||
-            txt.includes('agree') ||
-            txt.includes('đồng ý')
-          ) {
-            try {
-              btn.click();
-            } catch {
-              // Ignore click error
-            }
+        if (!isElementVisible(btn)) continue;
+        const txt = (btn.textContent || btn.getAttribute('aria-label') || '').toLowerCase();
+        if (
+          txt.includes('got it') ||
+          txt.includes('hiểu') ||
+          txt.includes('dismiss') ||
+          txt.includes('đóng') ||
+          txt.includes('next') ||
+          txt.includes('tiếp') ||
+          txt.includes('agree') ||
+          txt.includes('đồng ý')
+        ) {
+          try {
+            btn.click();
+          } catch {
+            // Ignore click error
           }
         }
       }
     }
   }
 
+  function validateGradeJsonObject(parsedObj, expectedMaxScore) {
+    if (!parsedObj || typeof parsedObj !== 'object') return parsedObj;
+    const maxCap = Number(expectedMaxScore) > 0 ? Number(expectedMaxScore) : 10;
+    const clone = JSON.parse(JSON.stringify(parsedObj));
+
+    const toNum = (v) => {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string') {
+        const n = Number(v.trim().replace(',', '.').replace(/[^0-9.\-]/g, ''));
+        if (Number.isFinite(n)) return n;
+      }
+      return null;
+    };
+
+    let componentSum = 0;
+    if (Array.isArray(clone.questions)) {
+      for (const q of clone.questions) {
+        if (!q || typeof q !== 'object') continue;
+        const qMax = toNum(q.maxScore);
+        const qScore = toNum(q.score);
+        const cap = qMax !== null && qMax >= 0 ? qMax : maxCap;
+        if (qScore !== null) {
+          const clamped = Math.max(0, Math.min(cap, Math.round(qScore * 100) / 100));
+          q.score = clamped;
+          componentSum += clamped;
+        }
+      }
+    }
+
+    if (clone.scores && typeof clone.scores === 'object') {
+      for (const k of ['reading', 'paragraph', 'essay', 'rawTotal', 'total']) {
+        const val = toNum(clone.scores[k]);
+        if (val !== null) {
+          clone.scores[k] = Math.max(0, Math.min(maxCap, Math.round(val * 100) / 100));
+        }
+      }
+      if (Array.isArray(clone.questions) && clone.questions.length > 0 && componentSum > maxCap + 0.01) {
+        const safeSum = Math.min(maxCap, Math.round(componentSum * 100) / 100);
+        clone.scores.rawTotal = safeSum;
+        clone.scores.total = Math.min(maxCap, Math.round(safeSum * 4) / 4);
+      }
+    }
+    return clone;
+  }
+
   async function runAutomation(job) {
     if (isRunning) return;
     const sessionKey = SESSION_PREFIX + String(job.jobId || '');
     try {
-      if (sessionStorage.getItem(sessionKey) === '1') {
-        return;
-      }
+      if (sessionStorage.getItem(sessionKey) === '1') return;
     } catch {
       // Ignore sessionStorage restrictions
     }
 
     isRunning = true;
-
     let cancelled = false;
     const onCancel = () => {
       cancelled = true;
-      chrome.runtime.sendMessage({
+      void safeSendMessage({
         type: 'CANCEL_GEMINI_JOB',
         jobId: job.jobId,
         error: 'Giáo viên đã hủy thao tác tự động trên Gemini.',
       });
       removeOverlay();
-    };
-
-    const validateGradeJsonObject = (parsedObj, expectedMaxScore) => {
-      if (!parsedObj || typeof parsedObj !== 'object') return parsedObj;
-      const maxCap = Number(expectedMaxScore) > 0 ? Number(expectedMaxScore) : 10;
-      const clone = JSON.parse(JSON.stringify(parsedObj));
-
-      const toNum = (v) => {
-        if (typeof v === 'number' && Number.isFinite(v)) return v;
-        if (typeof v === 'string') {
-          const n = Number(v.trim().replace(',', '.').replace(/[^0-9.\-]/g, ''));
-          if (Number.isFinite(n)) return n;
-        }
-        return null;
-      };
-
-      let componentSum = 0;
-      if (Array.isArray(clone.questions)) {
-        for (const q of clone.questions) {
-          if (!q || typeof q !== 'object') continue;
-          const qMax = toNum(q.maxScore);
-          const qScore = toNum(q.score);
-          const cap = qMax !== null && qMax >= 0 ? qMax : maxCap;
-          if (qScore !== null) {
-            const clamped = Math.max(0, Math.min(cap, Math.round(qScore * 100) / 100));
-            q.score = clamped;
-            componentSum += clamped;
-          }
-        }
-      }
-
-      if (clone.scores && typeof clone.scores === 'object') {
-        for (const k of ['reading', 'paragraph', 'essay', 'rawTotal', 'total']) {
-          const val = toNum(clone.scores[k]);
-          if (val !== null) {
-            clone.scores[k] = Math.max(0, Math.min(maxCap, Math.round(val * 100) / 100));
-          }
-        }
-        if (Array.isArray(clone.questions) && clone.questions.length > 0 && componentSum > maxCap + 0.01) {
-          const safeSum = Math.min(maxCap, Math.round(componentSum * 100) / 100);
-          clone.scores.rawTotal = safeSum;
-          clone.scores.total = Math.min(maxCap, Math.round(safeSum * 4) / 4);
-        }
-      }
-      return clone;
     };
 
     const deliverParsedResult = async (parsedObj) => {
@@ -830,7 +716,7 @@
       showOverlay('Đã nhận đủ điểm JSON! Đang tự động đổ về sổ điểm...', {
         title: 'Hoàn tất chấm bài',
       });
-      await chrome.runtime.sendMessage({
+      await safeSendMessage({
         type: 'GEMINI_RESULT_READY',
         jobId: job.jobId,
         rawText: normalizedFencedPayload,
@@ -854,10 +740,10 @@
         if (composer) break;
         await sleep(400);
       }
-
       if (cancelled) return;
+
       if (!composer) {
-        await chrome.runtime.sendMessage({
+        await safeSendMessage({
           type: 'GEMINI_JOB_ERROR',
           jobId: job.jobId,
           error: 'Không tìm thấy ô nhập chat trên Google Gemini (có thể chưa đăng nhập).',
@@ -869,7 +755,6 @@
         return;
       }
 
-      // Only lock this tab's session once the live composer is ready (survives /app -> /u/0/app redirects!)
       try {
         sessionStorage.setItem(sessionKey, '1');
       } catch {
@@ -877,20 +762,17 @@
       }
 
       const initialResponseCount = getModelResponseElements().length;
-      const fileName = job.fileName || job.imageFileName || 'bai_lam_tron_bo.pdf';
+      const fileName = job.fileName || 'bai_lam_tron_bo.pdf';
       const fileMimeType = job.fileMimeType || 'application/pdf';
 
       showOverlay(`Đang đính kèm tệp trọn bộ (${fileName}) vào Gemini...`, { onCancel });
       const attached = await tryAttachFile(composer, job.jobId, fileName, fileMimeType);
       if (cancelled) return;
 
-      // Spec 3.5: Wait until attachment preview chip is visible and upload progress spinner is completely gone for >= 1s
       let uploadSettled = false;
       let cleanStreak = 0;
       for (let w = 0; w < 40 && !cancelled; w++) {
-        const previewOk = hasAnyAttachmentPreview(composer, fileName);
-        const uploading = hasPendingUploadSpinner();
-        if (previewOk && !uploading) {
+        if (hasAnyAttachmentPreview(composer, fileName) && !hasPendingUploadSpinner()) {
           cleanStreak += 1;
           if (cleanStreak >= 2) {
             uploadSettled = true;
@@ -903,70 +785,41 @@
       }
       if (cancelled) return;
 
-      const rawSkillCmd = (job.skillCommand || '@cham-ngu-van-thcs').trim();
-      const skillCmd = rawSkillCmd === '@@cham-ngu-van-thcs' ? '@cham-ngu-van-thcs' : rawSkillCmd;
-      showOverlay(`Đang nhập lệnh chấm (${skillCmd}) đúng 1 lần...`, { onCancel });
+      // Strict single-skill invocation: ONLY the single required skill command, stripped of all other triggers
+      const skillCmd = normalizeRequiredSkillCommand(job.skillCommand);
+      showOverlay(`Đang gọi duy nhất skill (${skillCmd}) đúng 1 lần...`, { onCancel });
 
       await insertTextIntoComposerSafe(composer, `${skillCmd} `);
       await sleep(550);
-      await selectMatchingSkillSuggestionIfOpen(skillCmd);
+      await selectExactSkillSuggestionIfOpen(composer, skillCmd);
       await sleep(250);
 
-      const shortGuidance =
-        'Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và các trang bài làm bên trong PDF; trả về DUY NHẤT 1 khối ```json ... ``` hoàn chỉnh (gồm ocr, scores, questions, summary).';
-      await insertTextIntoComposerSafe(composer, shortGuidance);
+      const safeGuidance = stripForeignSkillTriggers(
+        `Hãy chỉ sử dụng duy nhất skill chấm bài đã gọi (không gọi thêm skill hay tiện ích mở rộng nào khác) để chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và các trang bài làm bên trong PDF; trả về DUY NHẤT 1 khối \`\`\`json ... \`\`\` hoàn chỉnh (gồm ocr, scores, questions, summary).`
+      );
+      await insertTextIntoComposerSafe(composer, safeGuidance);
       await sleep(300);
 
-      await chrome.runtime.sendMessage({
-        type: 'UPDATE_JOB_STAGE',
-        jobId: job.jobId,
-        stage: 'prompt_submitted',
-      });
+      await safeSendMessage({ type: 'UPDATE_JOB_STAGE', jobId: job.jobId, stage: 'prompt_submitted' });
 
       const previewExists = uploadSettled || attached || hasAnyAttachmentPreview(composer, fileName);
       if (!previewExists) {
         showOverlay(
-          `Đã điền lệnh chấm. Nếu chưa thấy tệp PDF đính kèm, cô/thầy kéo thả tệp PDF vào khung chat rồi bấm Gửi — hệ thống vẫn tự động đợi lấy điểm về!`,
+          'Đã điền lệnh chấm. Nếu chưa thấy tệp PDF đính kèm, cô/thầy kéo thả tệp PDF vào khung chat rồi bấm Gửi — hệ thống vẫn tự động đợi lấy điểm về!',
           { onCancel }
         );
       } else {
-        showOverlay('Tệp PDF đã tải lên hoàn tất. Đang bấm Gửi lệnh chấm...', {
-          onCancel,
-        });
-
-        let sendBtn = null;
+        showOverlay('Tệp PDF đã tải lên hoàn tất. Đang bấm Gửi lệnh chấm...', { onCancel });
         for (let i = 0; i < 30 && !cancelled; i++) {
-          const uploading = hasPendingUploadSpinner();
-          sendBtn = findSendButton();
-          if (!uploading && sendBtn && isButtonEnabled(sendBtn)) {
-            break;
-          }
+          const sendBtn = findSendButton();
+          if (!hasPendingUploadSpinner() && sendBtn && isButtonEnabled(sendBtn)) break;
           await sleep(400);
         }
         if (cancelled) return;
-
-        if (sendBtn && isButtonEnabled(sendBtn)) {
-          sendBtn.click();
-        } else {
-          composer.focus();
-          composer.dispatchEvent(
-            new KeyboardEvent('keydown', {
-              key: 'Enter',
-              code: 'Enter',
-              keyCode: 13,
-              which: 13,
-              bubbles: true,
-            })
-          );
-        }
+        clickSendOrPressEnter(composer);
       }
 
-      await chrome.runtime.sendMessage({
-        type: 'UPDATE_JOB_STAGE',
-        jobId: job.jobId,
-        stage: 'waiting_for_reply',
-      });
-
+      await safeSendMessage({ type: 'UPDATE_JOB_STAGE', jobId: job.jobId, stage: 'waiting_for_reply' });
       showOverlay(
         'Gemini đang đọc PDF và chấm bài... Hệ thống sẽ tự động lấy điểm JSON về lại ứng dụng ngay khi xong.',
         { onCancel }
@@ -981,7 +834,7 @@
 
       while (!cancelled) {
         if (Date.now() - waitReplyStartMs >= MAX_GEMINI_REPLY_WAIT_MS) {
-          await chrome.runtime.sendMessage({
+          await safeSendMessage({
             type: 'GEMINI_JOB_ERROR',
             jobId: job.jobId,
             error:
@@ -995,24 +848,19 @@
         }
 
         await sleep(900);
-
         const responses = getModelResponseElements();
-        if (responses.length === 0 || responses.length <= initialResponseCount) {
-          continue;
-        }
+        if (responses.length === 0 || responses.length <= initialResponseCount) continue;
 
         const latestEl = responses[responses.length - 1];
         const latestText = (collectTextDeep(latestEl) || latestEl?.innerText || '').trim();
         const streaming = isGeminiStreaming();
 
-        if (latestText && latestText === lastSnapshot) {
-          stableTextTicks += 1;
-        } else {
+        if (latestText && latestText === lastSnapshot) stableTextTicks += 1;
+        else {
           lastSnapshot = latestText;
           stableTextTicks = 0;
         }
 
-        // Require >= 2.5s continuous DOM text stability (3 * 900ms = 2700ms) after streaming completes
         if (latestText.length > 30 && !streaming && stableTextTicks >= 3) {
           const found = findValidGradeFromResponseOrPage(latestEl);
           if (found) {
@@ -1055,8 +903,7 @@
                     primary: false,
                     onClick: async () => {
                       const res = getModelResponseElements();
-                      const latest = res[res.length - 1];
-                      const retryFound = findValidGradeFromResponseOrPage(latest);
+                      const retryFound = findValidGradeFromResponseOrPage(res[res.length - 1]);
                       if (retryFound) {
                         cancelled = true;
                         await deliverParsedResult(retryFound.parsed);

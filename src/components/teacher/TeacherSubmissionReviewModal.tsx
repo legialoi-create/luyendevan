@@ -191,22 +191,22 @@ export function TeacherSubmissionReviewModal({
     return sum > 0 ? Math.round(sum * 100) / 100 : 10;
   }, [editableQuestions]);
 
+  const clearAllJobTimers = () => {
+    if (jobStartTimeoutRef.current !== null) {
+      window.clearTimeout(jobStartTimeoutRef.current);
+      jobStartTimeoutRef.current = null;
+    }
+    if (completionTimeoutRef.current !== null) {
+      window.clearTimeout(completionTimeoutRef.current);
+      completionTimeoutRef.current = null;
+    }
+  };
+
   useEffect(() => {
     let mounted = true;
     void probeGeminiExtension(800).then((ok) => {
       if (mounted) setExtensionReady(ok);
     });
-
-    const clearAllJobTimers = () => {
-      if (jobStartTimeoutRef.current !== null) {
-        window.clearTimeout(jobStartTimeoutRef.current);
-        jobStartTimeoutRef.current = null;
-      }
-      if (completionTimeoutRef.current !== null) {
-        window.clearTimeout(completionTimeoutRef.current);
-        completionTimeoutRef.current = null;
-      }
-    };
 
     const onExtMessage = (event: MessageEvent) => {
       if (event.source !== window) return;
@@ -710,7 +710,7 @@ export function TeacherSubmissionReviewModal({
       const isOutdatedExt =
         isExtReady &&
         detectedVersion !== null &&
-        detectedVersion.localeCompare('2.2.1', undefined, { numeric: true }) < 0;
+        detectedVersion.localeCompare('2.3.0', undefined, { numeric: true }) < 0;
 
       const promptText = `${skillCommand} Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và trả về DUY NHẤT 1 khối \`\`\`json ... \`\`\`.`;
 
@@ -735,12 +735,7 @@ export function TeacherSubmissionReviewModal({
       setActiveJobId(jobId);
       setSkillAutoPending(true);
 
-      if (jobStartTimeoutRef.current !== null) {
-        window.clearTimeout(jobStartTimeoutRef.current);
-      }
-      if (completionTimeoutRef.current !== null) {
-        window.clearTimeout(completionTimeoutRef.current);
-      }
+      clearAllJobTimers();
 
       jobStartTimeoutRef.current = window.setTimeout(() => {
         jobStartTimeoutRef.current = null;
@@ -772,6 +767,7 @@ export function TeacherSubmissionReviewModal({
       const hasDuplicateLegacyExts =
         allResponderKeysRef.current.size >= 2 && !useV2Protocol;
 
+      // Send PDF payload ONCE (avoiding 3x redundant multi-MB base64 cloning across IPC)
       window.postMessage(
         {
           source: 'NGU_VAN_APP',
@@ -784,39 +780,28 @@ export function TeacherSubmissionReviewModal({
           examTitle: detail.examTitle,
           expectedMaxScore,
           pdfUrl: savedGradingPdf?.viewUrl || savedGradingPdf?.url || detail.pdfUrl || '',
-          pdfBase64: pdfPkg.dataUrl,
           geminiUrl: gemUrl,
           skillCommand,
-          promptText,
           fileDataUrl: pdfPkg.dataUrl,
           fileName: pdfPkg.fileName,
           fileMimeType: 'application/pdf',
-          imageDataUrl: pdfPkg.dataUrl,
-          imageFileName: pdfPkg.fileName,
         },
         '*'
       );
 
       const outdatedNote = hasDuplicateLegacyExts
-        ? ' (Lưu ý: Đang bật 2 bản Tiện ích cũ cùng lúc trong chrome://extensions nên dễ mở 2 tab — hãy xóa bớt bản cũ và cập nhật lên v2.2.1).'
+        ? ' (Lưu ý: Đang bật nhiều bản Tiện ích cũ cùng lúc trong chrome://extensions — hãy xóa hết bản cũ và chỉ giữ duy nhất v2.3.0).'
         : isOutdatedExt
-          ? ` (Gợi ý: Tiện ích đang ở bản ${detectedVersion}, có thể cập nhật lên v2.2.1 để tự động tái sử dụng đúng 1 tab Gemini).`
+          ? ` (Gợi ý: Tiện ích đang ở bản ${detectedVersion}, có thể cập nhật lên v2.3.0 để đảm bảo chỉ dùng duy nhất 1 tiện ích và 1 skill).`
           : '';
 
       setBridgeFeedback({
         tone: hasDuplicateLegacyExts ? 'warning' : 'info',
         needsExtensionHelp: hasDuplicateLegacyExts,
-        text: `Đã sẵn sàng PDF ${pdfPkg.totalPages} trang${summaryDetails}. Đang đẩy thẳng sang Google Gemini kèm ${skillCommand}... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.${outdatedNote}`,
+        text: `Đã sẵn sàng PDF ${pdfPkg.totalPages} trang${summaryDetails}. Đang đẩy thẳng sang Google Gemini kèm duy nhất ${skillCommand}... Khi Gemini chấm xong, điểm sẽ tự động đổ về lại bài này.${outdatedNote}`,
       });
     } catch (err) {
-      if (jobStartTimeoutRef.current !== null) {
-        window.clearTimeout(jobStartTimeoutRef.current);
-        jobStartTimeoutRef.current = null;
-      }
-      if (completionTimeoutRef.current !== null) {
-        window.clearTimeout(completionTimeoutRef.current);
-        completionTimeoutRef.current = null;
-      }
+      clearAllJobTimers();
       setSkillAutoPending(false);
       setBridgeFeedback({
         tone: 'warning',
@@ -836,7 +821,7 @@ export function TeacherSubmissionReviewModal({
       await downloadChromeExtensionZip();
       setBridgeFeedback({
         tone: 'info',
-        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.2.1). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 lại trang này.',
+        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.3.0). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa hết bản cũ -> chỉ giữ duy nhất v2.3.0 -> F5 lại trang này.',
       });
     } catch (err) {
       setBridgeFeedback({

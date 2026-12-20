@@ -54,6 +54,7 @@ import {
   setCachedValue,
 } from './firestoreCache.ts';
 import {
+  deleteDriveFilesViaAppsScript,
   deleteSubmissionFromDriveViaAppsScript,
   extractDriveFileIdFromUrl,
   fetchFileFromDriveViaAppsScript,
@@ -161,6 +162,17 @@ export function normalizeClassCode(raw: string): string {
     .toUpperCase()
     .replace(/[^A-Z0-9_-]/g, '')
     .slice(0, 32);
+}
+
+function normalizeVietnameseLookup(str: string): string {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function generateRandomHex(bytes: number): string {
@@ -1405,79 +1417,130 @@ export async function submitStudentExamFirestore(
 export async function getPublicSubmissionFirestore(
   submissionId: string
 ): Promise<{ submission: SubmissionDetail }> {
+  const [fsResult, driveResult] = await Promise.allSettled([
+    getDoc(doc(db, 'submissions', submissionId)),
+    isDriveStorageConfigured()
+      ? getSubmissionFromDriveViaAppsScript(submissionId)
+      : Promise.resolve(null),
+  ]);
+
   let fsDoc: FirestoreSubmissionDoc | null = null;
-  try {
-    const snap = await getDoc(doc(db, 'submissions', submissionId));
-    if (snap.exists()) {
-      fsDoc = snap.data() as FirestoreSubmissionDoc;
-    }
-  } catch (err) {
-    if (!isDriveStorageConfigured()) {
-      handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
-    }
+  if (fsResult.status === 'fulfilled' && fsResult.value.exists()) {
+    fsDoc = fsResult.value.data() as FirestoreSubmissionDoc;
+  } else if (fsResult.status === 'rejected' && !isDriveStorageConfigured()) {
+    handleFirestoreError(fsResult.reason, OperationType.GET, `submissions/${submissionId}`);
   }
 
-  const driveDoc = isDriveStorageConfigured()
-    ? await getSubmissionFromDriveViaAppsScript(submissionId)
-    : null;
+  const driveDoc = driveResult.status === 'fulfilled' ? driveResult.value : null;
 
   if (!fsDoc && !driveDoc) {
     throw new Error('Không tìm thấy bài nộp này.');
   }
 
-  if (driveDoc && (!fsDoc || (driveDoc.status === 'confirmed' && fsDoc.status !== 'confirmed'))) {
-    const base = fsDoc || ({} as FirestoreSubmissionDoc);
-    const merged: FirestoreSubmissionDoc = {
-      ...base,
-      id: driveDoc.id,
-      studentDocId: driveDoc.studentDocId || base.studentDocId || '',
-      studentId: driveDoc.studentId,
-      gradeLevel: driveDoc.gradeLevel,
-      className: driveDoc.className,
-      studentName: driveDoc.studentName,
-      examId: driveDoc.examId,
-      examTitle: driveDoc.examTitle,
-      status: driveDoc.status,
-      progressStep: driveDoc.progressStep ?? 5,
-      progressMessage: driveDoc.progressMessage || base.progressMessage || 'Hoàn thành.',
-      submittedAt: driveDoc.submittedAt,
-      durationUsedSec: driveDoc.durationUsedSec,
-      typedAnswers: driveDoc.typedAnswers,
-      images: mergeSubmissionImages(
-        base.images,
-        driveDoc.images,
-        base.imageUrls,
-        base.imageFileIds
-      ),
-      ocrResult: driveDoc.ocrResult ?? base.ocrResult ?? null,
-      aiResult: driveDoc.aiResult ?? base.aiResult ?? null,
-      teacherAdjustedResult: driveDoc.teacherAdjustedResult ?? base.teacherAdjustedResult ?? null,
-      aiScores: driveDoc.aiScores ?? base.aiScores,
-      officialScores: driveDoc.officialScores ?? base.officialScores,
-      confirmedBy: driveDoc.confirmedBy ?? base.confirmedBy ?? null,
-      confirmedAt: driveDoc.confirmedAt ?? base.confirmedAt ?? null,
-      adjustmentReason: driveDoc.adjustmentReason ?? base.adjustmentReason ?? null,
-      errorMessage: driveDoc.errorMessage ?? base.errorMessage ?? null,
+  if (!driveDoc && fsDoc) {
+    return {
+      submission: mapSubmissionDetail({
+        ...fsDoc,
+        images: mergeSubmissionImages(
+          fsDoc.images,
+          undefined,
+          fsDoc.imageUrls,
+          fsDoc.imageFileIds
+        ),
+      }),
     };
-    return { submission: mapSubmissionDetail(merged) };
   }
 
-  return {
-    submission: mapSubmissionDetail({
-      ...fsDoc!,
-      images: mergeSubmissionImages(
-        fsDoc?.images,
-        driveDoc?.images,
-        fsDoc?.imageUrls,
-        fsDoc?.imageFileIds
-      ),
-    }),
+  const base = fsDoc || ({} as FirestoreSubmissionDoc);
+  const dr = driveDoc!;
+  const driveIsConfirmed = dr.status === 'confirmed';
+  const fsIsConfirmed = base.status === 'confirmed';
+  const driveNewer =
+    !fsDoc ||
+    (driveIsConfirmed && !fsIsConfirmed) ||
+    Boolean(dr.confirmedAt && (!base.confirmedAt || dr.confirmedAt > base.confirmedAt)) ||
+    Boolean(dr.updatedAtIso && !base.confirmedAt && dr.status === 'confirmed');
+
+  const fsHasTyped = Boolean(
+    base.typedAnswers && Object.values(base.typedAnswers).some((v) => String(v || '').trim().length > 0)
+  );
+  const driveHasTyped = Boolean(
+    dr.typedAnswers && Object.values(dr.typedAnswers).some((v) => String(v || '').trim().length > 0)
+  );
+
+  const primaryScores = driveNewer
+    ? (dr.officialScores?.total !== null && dr.officialScores?.total !== undefined
+        ? dr.officialScores
+        : base.officialScores)
+    : (base.officialScores?.total !== null && base.officialScores?.total !== undefined
+        ? base.officialScores
+        : dr.officialScores);
+
+  const primaryAiScores = driveNewer
+    ? (dr.aiScores?.total !== null && dr.aiScores?.total !== undefined ? dr.aiScores : base.aiScores)
+    : (base.aiScores?.total !== null && base.aiScores?.total !== undefined ? base.aiScores : dr.aiScores);
+
+  const merged: FirestoreSubmissionDoc = {
+    ...base,
+    id: dr.id || base.id,
+    studentDocId: dr.studentDocId || base.studentDocId || '',
+    studentId: dr.studentId || base.studentId,
+    gradeLevel: dr.gradeLevel || base.gradeLevel,
+    className: dr.className || base.className,
+    studentName: dr.studentName || base.studentName,
+    examId: dr.examId || base.examId,
+    examTitle: dr.examTitle || base.examTitle,
+    status: driveNewer ? dr.status : base.status,
+    progressStep: driveNewer ? (dr.progressStep ?? 5) : (base.progressStep ?? 5),
+    progressMessage: driveNewer
+      ? (dr.progressMessage || base.progressMessage || 'Hoàn thành.')
+      : (base.progressMessage || dr.progressMessage || 'Hoàn thành.'),
+    submittedAt: base.submittedAt || dr.submittedAt,
+    durationUsedSec: base.durationUsedSec ?? dr.durationUsedSec,
+    typedAnswers: driveNewer
+      ? (driveHasTyped ? dr.typedAnswers : base.typedAnswers)
+      : (fsHasTyped ? base.typedAnswers : dr.typedAnswers),
+    images: mergeSubmissionImages(
+      base.images,
+      dr.images,
+      base.imageUrls,
+      base.imageFileIds
+    ),
+    ocrResult: driveNewer
+      ? (dr.ocrResult ?? base.ocrResult ?? null)
+      : (base.ocrResult ?? dr.ocrResult ?? null),
+    aiResult: driveNewer
+      ? (dr.aiResult ?? base.aiResult ?? null)
+      : (base.aiResult ?? dr.aiResult ?? null),
+    teacherAdjustedResult: driveNewer
+      ? (dr.teacherAdjustedResult ?? base.teacherAdjustedResult ?? null)
+      : (base.teacherAdjustedResult ?? dr.teacherAdjustedResult ?? null),
+    aiScores: sanitizeScoreSummary(primaryAiScores),
+    officialScores: sanitizeScoreSummary(primaryScores),
+    confirmedBy: driveNewer
+      ? (dr.confirmedBy ?? base.confirmedBy ?? null)
+      : (base.confirmedBy ?? dr.confirmedBy ?? null),
+    confirmedAt: driveNewer
+      ? (dr.confirmedAt ?? base.confirmedAt ?? null)
+      : (base.confirmedAt ?? dr.confirmedAt ?? null),
+    adjustmentReason: driveNewer
+      ? (dr.adjustmentReason ?? base.adjustmentReason ?? null)
+      : (base.adjustmentReason ?? dr.adjustmentReason ?? null),
+    errorMessage: driveNewer
+      ? (dr.errorMessage ?? base.errorMessage ?? null)
+      : (base.errorMessage ?? dr.errorMessage ?? null),
+    gradingPdf: base.gradingPdf ?? dr.gradingPdf ?? null,
+    pdfUrl: base.pdfUrl || dr.gradingPdf?.viewUrl || dr.gradingPdf?.url || null,
+    pdfFileId: base.pdfFileId || dr.gradingPdf?.fileId || null,
   };
+
+  return { submission: mapSubmissionDetail(merged) };
 }
 
 export async function lookupStudentSubmissionFirestore(params: {
   className: string;
-  studentId: number;
+  studentId?: number;
+  studentName?: string;
   examId: string;
 }): Promise<{
   found: boolean;
@@ -1487,30 +1550,72 @@ export async function lookupStudentSubmissionFirestore(params: {
   receipt: StudentReceiptRecord | null;
 }> {
   const cleanClass = normalizeClassCode(params.className);
-  const safeStudentId = Math.max(1, Math.round(Number(params.studentId) || 0));
+  const safeStudentId = Math.max(0, Math.round(Number(params.studentId) || 0));
+  const cleanStudentName = String(params.studentName || '').trim();
   const cleanExamId = String(params.examId || '').trim();
-  if (!cleanClass || safeStudentId < 1 || !cleanExamId) {
+  if (!cleanClass || (safeStudentId < 1 && !cleanStudentName) || !cleanExamId) {
     return { found: false, status: null, officialTotal: null, confirmedAt: null, receipt: null };
   }
 
-  const lookupId = makeSubmissionLookupId(cleanClass, safeStudentId, cleanExamId);
-  const drivePromise = isDriveStorageConfigured()
-    ? lookupStudentGradeFromDriveViaAppsScript({
-        className: cleanClass,
-        studentId: safeStudentId,
-        examId: cleanExamId,
-      })
-    : Promise.resolve(null);
+  const lookupId =
+    safeStudentId >= 1 ? makeSubmissionLookupId(cleanClass, safeStudentId, cleanExamId) : '';
 
-  const fsPromise = /^[a-zA-Z0-9_-]{1,128}$/.test(lookupId)
-    ? getDoc(doc(db, 'submissionLookups', lookupId)).catch(() => null)
-    : Promise.resolve(null);
+  const drivePromise =
+    isDriveStorageConfigured() && safeStudentId >= 1
+      ? lookupStudentGradeFromDriveViaAppsScript({
+          className: cleanClass,
+          studentId: safeStudentId,
+          examId: cleanExamId,
+        })
+      : Promise.resolve(null);
 
-  const [fsSnap, driveRec] = await Promise.all([fsPromise, drivePromise]);
+  const fsPromise =
+    lookupId && /^[a-zA-Z0-9_-]{1,128}$/.test(lookupId)
+      ? getDoc(doc(db, 'submissionLookups', lookupId)).catch(() => null)
+      : Promise.resolve(null);
+
+  const [fsSnap, initialDriveRec] = await Promise.all([fsPromise, drivePromise]);
   const fsData = fsSnap && fsSnap.exists() ? (fsSnap.data() as FirestoreSubmissionLookupDoc) : null;
+  let driveRec = initialDriveRec;
 
-  // Prefer confirmed or newer entry across BOTH Firestore (Kho 1) and Google Drive (Kho 2)
-  if (driveRec && (!fsData || (driveRec.status === 'confirmed' && fsData.status !== 'confirmed') || (driveRec.confirmedAt && (!fsData.confirmedAt || driveRec.confirmedAt > fsData.confirmedAt)))) {
+  if (
+    isDriveStorageConfigured() &&
+    cleanStudentName &&
+    (!driveRec || driveRec.status !== 'confirmed') &&
+    (!fsData || fsData.status !== 'confirmed')
+  ) {
+    try {
+      const targetName = normalizeVietnameseLookup(cleanStudentName);
+      const allDrive = await listSubmissionsFromDriveViaAppsScript();
+      const matching = allDrive.filter(
+        (r) =>
+          normalizeClassCode(r.className || '') === cleanClass &&
+          String(r.examId || '') === cleanExamId &&
+          normalizeVietnameseLookup(r.studentName || '') === targetName
+      );
+      if (matching.length > 0) {
+        matching.sort((a, b) => {
+          const aConf = a.status === 'confirmed' ? 1 : 0;
+          const bConf = b.status === 'confirmed' ? 1 : 0;
+          if (bConf !== aConf) return bConf - aConf;
+          return String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''));
+        });
+        const bestMatch = matching[0];
+        if (!driveRec || (bestMatch.status === 'confirmed' && driveRec.status !== 'confirmed')) {
+          driveRec = bestMatch;
+        }
+      }
+    } catch {
+      // Non-fatal fallback error
+    }
+  }
+
+  if (
+    driveRec &&
+    (!fsData ||
+      (driveRec.status === 'confirmed' && fsData.status !== 'confirmed') ||
+      (driveRec.confirmedAt && (!fsData.confirmedAt || driveRec.confirmedAt > fsData.confirmedAt)))
+  ) {
     return {
       found: true,
       status: driveRec.status,
@@ -2485,6 +2590,17 @@ export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
         mistakes: activeRes?.summary?.mistakes,
         questionImprovements: activeRes?.questions?.map((q) => q.improvements),
       });
+      const mergedImages = mergeSubmissionImages(
+        s.images,
+        undefined,
+        s.imageUrls,
+        s.imageFileIds
+      );
+      const pendingImgCount = Number(s.pendingImageCount) || 0;
+      const missingImgCount = mergedImages.filter(
+        (img) => !img.url && !img.driveFileId && !extractDriveFileIdFromUrl(img.url)
+      ).length;
+      const hasEmptyFrames = mergedImages.length > 0 && missingImgCount > 0 && pendingImgCount === 0;
       return {
         id: s.id,
         student_name: s.studentName,
@@ -2495,11 +2611,15 @@ export async function listSubmissionsAdminFirestore(params: URLSearchParams) {
         ai_score_total: s.aiScores?.total ?? null,
         official_score_total: s.officialScores?.total ?? null,
         submitted_at: s.submittedAt,
+        confirmed_at: s.confirmedAt ?? null,
         ai_retry_pending: Boolean(s.aiRetryPending),
         ai_retry_count: Number(s.aiRetryCount) || 0,
         next_ai_retry_at: s.nextAiRetryAt ?? null,
         last_ai_retry_at: s.lastAiRetryAt ?? null,
-        pending_image_count: Number(s.pendingImageCount) || 0,
+        pending_image_count: pendingImgCount,
+        image_slot_count: mergedImages.length,
+        missing_image_count: missingImgCount,
+        has_empty_image_frames: hasEmptyFrames,
         storage_repo: s.storageRepo || resolveSubmissionStorageRepo(s.images, s.pendingImageCount),
         error_message: s.errorMessage ?? null,
         has_ai_alert: alertInfo.hasAlert,
@@ -3474,16 +3594,180 @@ function isOlderThanDays(submittedAtIso: string | undefined, createdAtTs: unknow
   return false;
 }
 
+function collectSubmissionImageStats(s: MergedAdminSubmission): {
+  driveFileIds: string[];
+  dataImgCount: number;
+  pendingCount: number;
+  totalActualImages: number;
+} {
+  const mergedImgs = mergeSubmissionImages(
+    s.images,
+    undefined,
+    s.imageUrls,
+    s.imageFileIds
+  );
+  const driveIdSet = new Set<string>();
+  let dataImgCount = 0;
+  for (const img of mergedImgs) {
+    const did = img.driveFileId || extractDriveFileIdFromUrl(img.url);
+    if (did) {
+      driveIdSet.add(did);
+    } else if (String(img.url || '').startsWith('data:')) {
+      dataImgCount += 1;
+    }
+  }
+  const pendingCount = Number(s.pendingImageCount) || 0;
+  const totalActualImages = Math.max(pendingCount, driveIdSet.size + dataImgCount);
+  return {
+    driveFileIds: Array.from(driveIdSet),
+    dataImgCount,
+    pendingCount,
+    totalActualImages,
+  };
+}
+
+async function purgeImagesAcrossStores(
+  targets: MergedAdminSubmission[]
+): Promise<{ clearedSubmissions: number; clearedImages: number }> {
+  if (targets.length === 0) {
+    return { clearedSubmissions: 0, clearedImages: 0 };
+  }
+
+  let clearedSubmissions = 0;
+  let clearedImages = 0;
+  const driveConfigured = isDriveStorageConfigured();
+
+  let batch = writeBatch(db);
+  let opsInBatch = 0;
+
+  const flushBatch = async () => {
+    if (opsInBatch === 0) return;
+    await batch.commit();
+    batch = writeBatch(db);
+    opsInBatch = 0;
+  };
+
+  for (const item of targets) {
+    const stats = collectSubmissionImageStats(item);
+    if (stats.totalActualImages <= 0 && stats.driveFileIds.length === 0) {
+      continue;
+    }
+
+    let itemDeletedDriveFiles = 0;
+    let driveDeleteFailed = false;
+
+    // 1. Delete handwriting photo files stored on Google Drive
+    if (driveConfigured && stats.driveFileIds.length > 0) {
+      try {
+        const delRes = await deleteDriveFilesViaAppsScript(stats.driveFileIds);
+        itemDeletedDriveFiles = delRes.deletedCount;
+      } catch (err) {
+        driveDeleteFailed = true;
+        console.warn('Could not delete submission images from Google Drive:', item.id, err);
+      }
+    }
+
+    // Update Drive metadata JSON (preserve scores, OCR, graded feedback & typed answers; clear photo list)
+    if (
+      driveConfigured &&
+      !driveDeleteFailed &&
+      (item.storageRepo === 'google_drive' ||
+        item.storageRepo === 'mixed' ||
+        stats.driveFileIds.length > 0)
+    ) {
+      try {
+        const existingDrive = await getSubmissionFromDriveViaAppsScript(item.id);
+        const baseDriveRecord: DriveSubmissionRecord = existingDrive || {
+          id: item.id,
+          studentDocId: item.studentDocId,
+          studentId: item.studentId,
+          gradeLevel: item.gradeLevel,
+          className: item.className,
+          studentName: item.studentName,
+          examId: item.examId,
+          examTitle: item.examTitle,
+          status: item.status,
+          progressStep: item.progressStep,
+          progressMessage: item.progressMessage,
+          submittedAt: item.submittedAt,
+          durationUsedSec: item.durationUsedSec,
+          typedAnswers: sanitizeTypedAnswers(item.typedAnswers),
+          images: [],
+          ocrResult: item.ocrResult ?? null,
+          aiResult: item.aiResult ?? null,
+          teacherAdjustedResult: item.teacherAdjustedResult ?? null,
+          aiScores: sanitizeScoreSummary(item.aiScores),
+          officialScores: sanitizeScoreSummary(item.officialScores),
+          confirmedBy: item.confirmedBy ?? null,
+          confirmedAt: item.confirmedAt ?? null,
+          adjustmentReason: item.adjustmentReason ?? null,
+          errorMessage: item.errorMessage ?? null,
+          gradingPdf: item.gradingPdf ?? null,
+          storageRepo: 'google_drive',
+        };
+        await saveSubmissionToDriveViaAppsScript({
+          ...baseDriveRecord,
+          images: [],
+          updatedAtIso: new Date().toISOString(),
+        });
+      } catch (err) {
+        console.warn('Could not clear image list in Drive JSON:', item.id, err);
+      }
+    }
+
+    // 2. Delete Firestore pendingImages subcollection & clear image pointers on submission doc
+    let itemDeletedFsFiles = 0;
+    try {
+      const subRef = doc(db, 'submissions', item.id);
+      const [subSnap, pendingSnap] = await Promise.all([
+        getDoc(subRef),
+        getDocs(query(collection(db, 'submissions', item.id, 'pendingImages'), limit(30))),
+      ]);
+
+      for (const pDoc of pendingSnap.docs) {
+        batch.delete(pDoc.ref);
+        opsInBatch += 1;
+        itemDeletedFsFiles += 1;
+        if (opsInBatch >= 420) await flushBatch();
+      }
+
+      if (subSnap.exists() && !driveDeleteFailed) {
+        batch.update(subRef, {
+          images: [],
+          imageUrls: [],
+          imageFileIds: [],
+          pendingImageCount: 0,
+          updatedAt: serverTimestamp(),
+        });
+        opsInBatch += 1;
+        if (opsInBatch >= 420) await flushBatch();
+      }
+    } catch (err) {
+      console.warn('Could not clear Firestore pendingImages for submission:', item.id, err);
+    }
+
+    const itemCleared = Math.max(
+      itemDeletedDriveFiles + itemDeletedFsFiles,
+      !driveDeleteFailed ? stats.totalActualImages : itemDeletedFsFiles
+    );
+    if (itemCleared > 0) {
+      clearedImages += itemCleared;
+      clearedSubmissions += 1;
+    }
+  }
+
+  await flushBatch();
+  invalidateAdminSubmissionsCache();
+  return { clearedSubmissions, clearedImages };
+}
+
 export async function getExamImageStorageStatsFirestore(): Promise<ExamImageStorageSummary[]> {
   try {
-    const snap = await getDocs(
-      query(collection(db, 'submissions'), where('pendingImageCount', '>', 0), limit(500))
-    );
+    const allSubs = await fetchAllAdminSubmissions();
     const byExam = new Map<string, ExamImageStorageSummary>();
-    for (const d of snap.docs) {
-      const s = d.data() as FirestoreSubmissionDoc;
-      const imgCount = Number(s.pendingImageCount) || 0;
-      if (imgCount <= 0) continue;
+    for (const s of allSubs) {
+      const { totalActualImages } = collectSubmissionImageStats(s);
+      if (totalActualImages <= 0) continue;
       const existing = byExam.get(s.examId) || {
         examId: s.examId,
         examTitle: s.examTitle || s.examId,
@@ -3494,7 +3778,7 @@ export async function getExamImageStorageStatsFirestore(): Promise<ExamImageStor
         expired30dCount: 0,
       };
       existing.submissionCount += 1;
-      existing.totalImages += imgCount;
+      existing.totalImages += totalActualImages;
       if (s.status === 'confirmed') existing.confirmedCount += 1;
       else existing.unconfirmedCount += 1;
       if (isOlderThanDays(s.submittedAt, s.createdAt, IMAGE_RETENTION_DAYS)) {
@@ -3522,18 +3806,13 @@ export async function autoPurgeExpiredPendingImagesFirestore(
     }
   }
 
-  let expiredSubs: Array<{ id: string; data: FirestoreSubmissionDoc }> = [];
+  let expiredSubs: MergedAdminSubmission[] = [];
   try {
-    const snap = await getDocs(
-      query(collection(db, 'submissions'), where('pendingImageCount', '>', 0), limit(500))
-    );
-    expiredSubs = snap.docs
-      .map((d) => ({ id: d.id, data: d.data() as FirestoreSubmissionDoc }))
-      .filter(
-        (item) =>
-          (Number(item.data.pendingImageCount) || 0) > 0 &&
-          isOlderThanDays(item.data.submittedAt, item.data.createdAt, maxAgeDays)
-      );
+    const allSubs = await fetchAllAdminSubmissions(true);
+    expiredSubs = allSubs.filter((item) => {
+      const { totalActualImages } = collectSubmissionImageStats(item);
+      return totalActualImages > 0 && isOlderThanDays(item.submittedAt, item.createdAt, maxAgeDays);
+    });
   } catch {
     return { ran: false, clearedSubmissions: 0, clearedImages: 0 };
   }
@@ -3550,41 +3829,7 @@ export async function autoPurgeExpiredPendingImagesFirestore(
     return { ran: true, clearedSubmissions: 0, clearedImages: 0 };
   }
 
-  let clearedSubmissions = 0;
-  let clearedImages = 0;
-  let batch = writeBatch(db);
-  let opsInBatch = 0;
-
-  const flushBatch = async () => {
-    if (opsInBatch === 0) return;
-    await batch.commit();
-    batch = writeBatch(db);
-    opsInBatch = 0;
-  };
-
-  try {
-    for (const item of expiredSubs) {
-      const pendingSnap = await getDocs(
-        query(collection(db, 'submissions', item.id, 'pendingImages'), limit(30))
-      );
-      for (const pDoc of pendingSnap.docs) {
-        batch.delete(pDoc.ref);
-        opsInBatch += 1;
-        clearedImages += 1;
-        if (opsInBatch >= 420) await flushBatch();
-      }
-      batch.update(doc(db, 'submissions', item.id), {
-        pendingImageCount: 0,
-        updatedAt: serverTimestamp(),
-      });
-      opsInBatch += 1;
-      clearedSubmissions += 1;
-      if (opsInBatch >= 420) await flushBatch();
-    }
-    await flushBatch();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, 'submissions/expired/pendingImages');
-  }
+  const { clearedSubmissions, clearedImages } = await purgeImagesAcrossStores(expiredSubs);
 
   if (clearedSubmissions > 0) {
     await writeAuditLog(
@@ -3612,59 +3857,14 @@ export async function purgeExamPendingImagesAdminFirestore(
     throw new Error('Thiếu mã đề thi để dọn ảnh.');
   }
 
-  let subDocs: Array<{ id: string; data: FirestoreSubmissionDoc }> = [];
-  try {
-    const snap = await getDocs(
-      query(collection(db, 'submissions'), where('examId', '==', cleanExamId), limit(300))
-    );
-    subDocs = snap.docs
-      .map((d) => ({ id: d.id, data: d.data() as FirestoreSubmissionDoc }))
-      .filter((item) => (Number(item.data.pendingImageCount) || 0) > 0 || (item.data.images?.length ?? 0) > 0);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'submissions');
-  }
+  const allSubs = await fetchAllAdminSubmissions(true);
+  const targets = allSubs.filter((item) => {
+    if (item.examId !== cleanExamId) return false;
+    const { totalActualImages } = collectSubmissionImageStats(item);
+    return totalActualImages > 0;
+  });
 
-  let clearedSubmissions = 0;
-  let clearedImages = 0;
-  let batch = writeBatch(db);
-  let opsInBatch = 0;
-
-  const flushBatch = async () => {
-    if (opsInBatch === 0) return;
-    await batch.commit();
-    batch = writeBatch(db);
-    opsInBatch = 0;
-  };
-
-  try {
-    for (const item of subDocs) {
-      const pendingSnap = await getDocs(
-        query(collection(db, 'submissions', item.id, 'pendingImages'), limit(30))
-      );
-      if (pendingSnap.empty && (Number(item.data.pendingImageCount) || 0) === 0) {
-        continue;
-      }
-
-      for (const pDoc of pendingSnap.docs) {
-        batch.delete(pDoc.ref);
-        opsInBatch += 1;
-        clearedImages += 1;
-        if (opsInBatch >= 420) await flushBatch();
-      }
-
-      batch.update(doc(db, 'submissions', item.id), {
-        pendingImageCount: 0,
-        updatedAt: serverTimestamp(),
-      });
-      opsInBatch += 1;
-      clearedSubmissions += 1;
-      if (opsInBatch >= 420) await flushBatch();
-    }
-
-    await flushBatch();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `submissions/exam/${cleanExamId}/pendingImages`);
-  }
+  const { clearedSubmissions, clearedImages } = await purgeImagesAcrossStores(targets);
 
   await writeAuditLog('teacher', getCurrentTeacherLabel(), 'exam_images_purged', 'exam', cleanExamId, {
     clearedSubmissions,
@@ -4033,6 +4233,28 @@ export async function deleteSubmissionAdminFirestore(submissionId: string): Prom
   return { ok: true };
 }
 
+export async function auditEmptyImageSubmissionsAdminFirestore(
+  submissionIds: string[]
+): Promise<string[]> {
+  const uniqueIds = Array.from(new Set(submissionIds.map((x) => String(x || '').trim()).filter(Boolean)));
+  const emptyIds: string[] = [];
+  for (const id of uniqueIds) {
+    try {
+      const snap = await getDocs(query(collection(db, 'submissions', id, 'pendingImages'), limit(5)));
+      const hasValidBase64 = snap.docs.some((d) => {
+        const b64 = String((d.data() as PendingImageDoc)?.base64Data || '');
+        return b64.length >= 20;
+      });
+      if (!hasValidBase64) {
+        emptyIds.push(id);
+      }
+    } catch {
+      // Skip if unreadable
+    }
+  }
+  return emptyIds;
+}
+
 export async function syncDriveGradesToFirestoreAdminFirestore(): Promise<{
   syncedCount: number;
   totalDriveSubmissions: number;
@@ -4043,68 +4265,80 @@ export async function syncDriveGradesToFirestoreAdminFirestore(): Promise<{
   const driveSubs = await listSubmissionsFromDriveViaAppsScript();
   let syncedCount = 0;
 
-  for (const dr of driveSubs) {
+  for (const drSummary of driveSubs) {
     try {
-      const subRef = doc(db, 'submissions', dr.id);
+      const subRef = doc(db, 'submissions', drSummary.id);
       const snap = await getDoc(subRef);
       const fsData = snap.exists() ? (snap.data() as FirestoreSubmissionDoc) : null;
-      const driveIsConfirmed = dr.status === 'confirmed';
+      const driveIsConfirmed = drSummary.status === 'confirmed';
       const fsIsConfirmed = fsData?.status === 'confirmed';
+      const fsMissingFeedback = Boolean(
+        driveIsConfirmed &&
+        fsData &&
+        !fsData.teacherAdjustedResult &&
+        !fsData.aiResult
+      );
       const shouldPush =
         !fsData ||
         (driveIsConfirmed && !fsIsConfirmed) ||
-        Boolean(dr.confirmedAt && (!fsData.confirmedAt || dr.confirmedAt > fsData.confirmedAt));
+        fsMissingFeedback ||
+        Boolean(drSummary.confirmedAt && (!fsData.confirmedAt || drSummary.confirmedAt > fsData.confirmedAt));
 
       if (!shouldPush) continue;
 
+      const fullDrive = (await getSubmissionFromDriveViaAppsScript(drSummary.id)) || drSummary;
+
       const batch = writeBatch(db);
-      const officialScores = sanitizeScoreSummary(dr.officialScores);
+      const officialScores = sanitizeScoreSummary(fullDrive.officialScores);
       if (!fsData) {
         batch.set(subRef, {
-          ...driveRecordToFirestoreSubmissionDoc(dr),
+          ...driveRecordToFirestoreSubmissionDoc(fullDrive),
           officialScores,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       } else {
         batch.update(subRef, {
-          status: dr.status,
+          status: fullDrive.status,
           officialScores,
-          teacherAdjustedResult: dr.teacherAdjustedResult ?? fsData.teacherAdjustedResult ?? null,
-          confirmedBy: dr.confirmedBy ?? fsData.confirmedBy ?? null,
-          confirmedAt: dr.confirmedAt ?? fsData.confirmedAt ?? null,
-          adjustmentReason: dr.adjustmentReason ?? fsData.adjustmentReason ?? null,
+          ocrResult: fullDrive.ocrResult ?? fsData.ocrResult ?? null,
+          aiResult: fullDrive.aiResult ?? fsData.aiResult ?? null,
+          teacherAdjustedResult:
+            fullDrive.teacherAdjustedResult ?? fsData.teacherAdjustedResult ?? null,
+          confirmedBy: fullDrive.confirmedBy ?? fsData.confirmedBy ?? null,
+          confirmedAt: fullDrive.confirmedAt ?? fsData.confirmedAt ?? null,
+          adjustmentReason: fullDrive.adjustmentReason ?? fsData.adjustmentReason ?? null,
           updatedAt: serverTimestamp(),
         });
       }
 
-      const lookupId = makeSubmissionLookupId(dr.className, dr.studentId, dr.examId);
+      const lookupId = makeSubmissionLookupId(fullDrive.className, fullDrive.studentId, fullDrive.examId);
       if (lookupId.length <= 128) {
         const lookupRef = doc(db, 'submissionLookups', lookupId);
         const lookupSnap = await getDoc(lookupRef).catch(() => null);
         if (lookupSnap && lookupSnap.exists()) {
           batch.update(lookupRef, {
-            submissionId: dr.id,
-            studentName: clampStr(dr.studentName, 170),
-            examTitle: clampStr(dr.examTitle, 380),
-            status: dr.status,
+            submissionId: fullDrive.id,
+            studentName: clampStr(fullDrive.studentName, 170),
+            examTitle: clampStr(fullDrive.examTitle, 380),
+            status: fullDrive.status,
             officialTotal: officialScores.total,
-            submittedAt: clampStr(dr.submittedAt, 64),
-            confirmedAt: dr.confirmedAt ?? null,
+            submittedAt: clampStr(fullDrive.submittedAt, 64),
+            confirmedAt: fullDrive.confirmedAt ?? null,
             updatedAt: serverTimestamp(),
           });
         } else {
           batch.set(lookupRef, {
-            submissionId: dr.id,
-            className: normalizeClassCode(dr.className),
-            studentId: Math.max(1, Math.round(Number(dr.studentId) || 1)),
-            studentName: clampStr(dr.studentName, 170),
-            examId: dr.examId,
-            examTitle: clampStr(dr.examTitle, 380),
-            status: dr.status,
+            submissionId: fullDrive.id,
+            className: normalizeClassCode(fullDrive.className),
+            studentId: Math.max(1, Math.round(Number(fullDrive.studentId) || 1)),
+            studentName: clampStr(fullDrive.studentName, 170),
+            examId: fullDrive.examId,
+            examTitle: clampStr(fullDrive.examTitle, 380),
+            status: fullDrive.status,
             officialTotal: officialScores.total,
-            submittedAt: clampStr(dr.submittedAt, 64),
-            confirmedAt: dr.confirmedAt ?? null,
+            submittedAt: clampStr(fullDrive.submittedAt, 64),
+            confirmedAt: fullDrive.confirmedAt ?? null,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -4114,7 +4348,7 @@ export async function syncDriveGradesToFirestoreAdminFirestore(): Promise<{
       await batch.commit();
       syncedCount++;
     } catch (err) {
-      console.warn('Could not sync Drive submission to Firestore:', dr.id, err);
+      console.warn('Could not sync Drive submission to Firestore:', drSummary.id, err);
     }
   }
 

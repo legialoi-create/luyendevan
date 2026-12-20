@@ -32,6 +32,7 @@ import type { AnalyticsSummary, ClassInfo, IntegrityReport, TeacherExam } from '
 import { GRADE_LEVELS } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
 import {
+  auditEmptyImageSubmissionsAdminFirestore,
   autoPurgeExpiredPendingImagesFirestore,
   checkLocalSeedAvailable,
   getExamImageStorageStatsFirestore,
@@ -51,7 +52,7 @@ import {
   sanitizeDriveScriptUrl,
   saveLocalDriveScriptUrlOverride,
 } from '../../lib/driveStorage.ts';
-import { formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
+import { deleteCachedGradingPdf, formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
 import {
   copyTextToClipboard,
   DEFAULT_GEMINI_GEM_URL,
@@ -132,11 +133,15 @@ interface SubmissionRow {
   ai_score_total: number | null;
   official_score_total: number | null;
   submitted_at: string;
+  confirmed_at?: string | null;
   ai_retry_pending?: boolean;
   ai_retry_count?: number;
   next_ai_retry_at?: string | null;
   last_ai_retry_at?: string | null;
   pending_image_count?: number;
+  image_slot_count?: number;
+  missing_image_count?: number;
+  has_empty_image_frames?: boolean;
   storage_repo?: 'google_drive' | 'firestore' | 'mixed' | 'none';
   error_message?: string | null;
   has_ai_alert?: boolean;
@@ -262,6 +267,17 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     text: string;
   } | null>(null);
 
+  const [showCleanupModal, setShowCleanupModal] = useState(false);
+  const [cleanupMode, setCleanupMode] = useState<'combined' | 'before_cutoff' | 'empty_images'>('combined');
+  const [cleanupCutoffLocal, setCleanupCutoffLocal] = useState('2026-12-18T15:10');
+  const [cleanupLoading, setCleanupLoading] = useState(false);
+  const [cleanupAllSubs, setCleanupAllSubs] = useState<SubmissionRow[]>([]);
+  const [cleanupAuditedEmptyIds, setCleanupAuditedEmptyIds] = useState<Set<string>>(new Set());
+  const [cleanupSelectedIds, setCleanupSelectedIds] = useState<Set<string>>(new Set());
+  const [cleanupDeleting, setCleanupDeleting] = useState(false);
+  const [cleanupProgress, setCleanupProgress] = useState<{ done: number; total: number } | null>(null);
+  const [cleanupErr, setCleanupErr] = useState<string | null>(null);
+
   const unmountedRef = useRef(false);
 
   useEffect(() => {
@@ -323,7 +339,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       .then((res) => {
         if (res.clearedImages > 0 && !unmountedRef.current) {
           setPortalNotice(
-            `Hệ thống đã tự động dọn ${res.clearedImages} ảnh bài làm quá hạn 30 ngày (${res.clearedSubmissions} bài). Điểm số, bài gõ và nhận xét vẫn được giữ nguyên.`
+            `Hệ thống đã tự động xóa ${res.clearedImages} ảnh bài làm quá hạn 1 tháng / 30 ngày (${res.clearedSubmissions} bài) trên Google Drive & Firebase. Điểm số, bài gõ và nhận xét vẫn được giữ nguyên.`
           );
           void loadExamImageStats();
         }
@@ -496,6 +512,133 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       setSyncingSheetsFallback(false);
     }
   }
+
+  function isGradedProtectedRow(s: SubmissionRow): boolean {
+    return (
+      s.status === 'confirmed' ||
+      s.official_score_total !== null ||
+      Boolean(s.confirmed_at)
+    );
+  }
+
+  function parseCleanupCutoffMs(localStr: string): number {
+    if (!localStr) return Number.NaN;
+    const ms = new Date(`${localStr}:00+07:00`).getTime();
+    return Number.isFinite(ms) ? ms : Number.NaN;
+  }
+
+  function computeMatchingCleanupIds(
+    rows: SubmissionRow[],
+    mode: 'combined' | 'before_cutoff' | 'empty_images',
+    cutoffLocal: string,
+    auditedEmpty: Set<string>
+  ): Set<string> {
+    const cutoffMs = parseCleanupCutoffMs(cutoffLocal);
+    const next = new Set<string>();
+    for (const s of rows) {
+      if (isGradedProtectedRow(s)) continue;
+      const isEmptyFrame = Boolean(s.has_empty_image_frames) || auditedEmpty.has(s.id);
+      const subMs = Date.parse(s.submitted_at || '');
+      const isBefore = Number.isFinite(cutoffMs) && Number.isFinite(subMs) && subMs < cutoffMs;
+      if (
+        (mode === 'combined' && (isBefore || isEmptyFrame)) ||
+        (mode === 'before_cutoff' && isBefore) ||
+        (mode === 'empty_images' && isEmptyFrame)
+      ) {
+        next.add(s.id);
+      }
+    }
+    return next;
+  }
+
+  async function openCleanupModal() {
+    setShowCleanupModal(true);
+    setCleanupLoading(true);
+    setCleanupErr(null);
+    setCleanupProgress(null);
+    try {
+      const res = await apiJson<{ submissions: SubmissionRow[] }>('/api/teacher/submissions', {}, token);
+      const allRows = res.submissions || [];
+      const pendingAuditTargets = allRows
+        .filter((r) => !isGradedProtectedRow(r) && (r.pending_image_count || 0) > 0)
+        .map((r) => r.id);
+      const auditedEmptyArr =
+        pendingAuditTargets.length > 0
+          ? await auditEmptyImageSubmissionsAdminFirestore(pendingAuditTargets)
+          : [];
+      const auditedSet = new Set(auditedEmptyArr);
+      setCleanupAllSubs(allRows);
+      setCleanupAuditedEmptyIds(auditedSet);
+      setCleanupSelectedIds(
+        computeMatchingCleanupIds(allRows, cleanupMode, cleanupCutoffLocal, auditedSet)
+      );
+    } catch (err) {
+      setCleanupErr(err instanceof Error ? err.message : 'Không thể tải danh sách bài nộp.');
+    } finally {
+      setCleanupLoading(false);
+    }
+  }
+
+  function updateCleanupCriteria(
+    nextMode: 'combined' | 'before_cutoff' | 'empty_images',
+    nextCutoff: string
+  ) {
+    setCleanupMode(nextMode);
+    setCleanupCutoffLocal(nextCutoff);
+    setCleanupSelectedIds(
+      computeMatchingCleanupIds(cleanupAllSubs, nextMode, nextCutoff, cleanupAuditedEmptyIds)
+    );
+  }
+
+  async function handleExecuteBulkCleanup() {
+    const ids = Array.from(cleanupSelectedIds);
+    if (ids.length === 0 || cleanupDeleting) return;
+    setCleanupDeleting(true);
+    setCleanupErr(null);
+    setCleanupProgress({ done: 0, total: ids.length });
+    let deletedOk = 0;
+    let failedCount = 0;
+
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      try {
+        await apiJson<{ ok: boolean }>(
+          `/api/teacher/submissions/${encodeURIComponent(id)}`,
+          { method: 'DELETE' },
+          token
+        );
+        void deleteCachedGradingPdf(id).catch(() => {});
+        deletedOk++;
+      } catch {
+        failedCount++;
+      }
+      if (!unmountedRef.current) {
+        setCleanupProgress({ done: i + 1, total: ids.length });
+      }
+    }
+
+    if (unmountedRef.current) return;
+
+    setCleanupDeleting(false);
+    setShowCleanupModal(false);
+    setGradebookRefreshNonce((p) => p + 1);
+    setPortalNotice(
+      failedCount === 0
+        ? `Đã xóa sạch ${deletedOk} bài chưa có điểm / khung ảnh trống trên cả Firebase và Google Drive. Toàn bộ danh sách bài đã có điểm vẫn được giữ nguyên.`
+        : `Đã xóa ${deletedOk} bài (${failedCount} bài lỗi). Toàn bộ bài đã có điểm vẫn được giữ nguyên.`
+    );
+    await Promise.all([refreshCore(), loadSubmissions(), loadExamImageStats()]);
+  }
+
+  const cleanupKeptGradedCount = useMemo(
+    () => cleanupAllSubs.filter((s) => isGradedProtectedRow(s)).length,
+    [cleanupAllSubs]
+  );
+
+  const cleanupUngradedRows = useMemo(
+    () => cleanupAllSubs.filter((s) => !isGradedProtectedRow(s)),
+    [cleanupAllSubs]
+  );
 
   const classes = dashboard?.integrity.classes || [];
 
@@ -1088,19 +1231,29 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               <p className="text-xs text-slate-600">
                 Nếu học sinh nộp vào giờ cao điểm khi Firestore quá tải, bài được ghi an toàn vào Google Sheets dự phòng.
               </p>
-              <button
-                type="button"
-                disabled={syncingSheetsFallback}
-                onClick={() => void handleSyncFromSheetsFallback()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
-              >
-                {syncingSheetsFallback ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-3.5 h-3.5" />
-                )}
-                <span>Đồng bộ bài từ Google Sheets dự phòng</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void openCleanupModal()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-800 text-xs font-bold whitespace-nowrap cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Dọn bài chưa điểm / khung ảnh trống</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingSheetsFallback}
+                  onClick={() => void handleSyncFromSheetsFallback()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                >
+                  {syncingSheetsFallback ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>Đồng bộ bài từ Google Sheets dự phòng</span>
+                </button>
+              </div>
             </div>
 
             {sheetsSyncMessage && (
@@ -1124,7 +1277,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     Kết thúc kỳ thi &amp; Dọn ảnh bài làm theo từng đề
                   </p>
                   <p className="text-xs text-slate-600 mt-0.5">
-                    Ảnh bài làm được giữ nguyên sau khi xác nhận để tránh mất ảnh nếu chấm lại, và sẽ <strong>tự động xóa sau 30 ngày</strong> nếu giáo viên quên dọn. Khi đã hoàn tất cả đề, có thể bấm xóa ngay bên dưới (điểm, bài gõ và nhận xét vẫn giữ nguyên).
+                    Ảnh bài làm trên <strong>Google Drive &amp; Firebase</strong> được giữ nguyên sau khi xác nhận để tránh mất ảnh nếu chấm lại, và sẽ <strong>tự động xóa sau 1 tháng (30 ngày)</strong> nếu giáo viên không bấm kết thúc và dọn ảnh đề này. Khi đã hoàn tất cả đề, có thể bấm xóa ngay bên dưới (điểm, bài gõ và nhận xét vẫn giữ nguyên).
                   </p>
                 </div>
               </div>
@@ -1212,6 +1365,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                             </p>
                             <div className="flex flex-wrap items-center gap-1.5">
                               {renderStorageRepoBadge(s.storage_repo)}
+                              {isUngraded && s.has_empty_image_frames && (
+                                <span className="mt-1 inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold">
+                                  Khung ảnh trống ({s.missing_image_count})
+                                </span>
+                              )}
                               {s.has_ai_alert && (
                                 <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 border border-red-300 text-red-800 text-[11px] font-bold">
                                   {s.integrity_alert_label || 'Cảnh báo sử dụng AI'}
@@ -1788,7 +1946,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     void downloadChromeExtensionZip()
                       .then(() =>
                         setPortalNotice(
-                          'Đã tải gói nguvan_gemini_skill_extension.zip (v2.2.1). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục) rồi tải vào chrome://extensions.'
+                          'Đã tải gói nguvan_gemini_skill_extension.zip (v2.3.0). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa), xóa hết bản cũ trong chrome://extensions và chỉ giữ duy nhất v2.3.0.'
                         )
                       )
                       .finally(() => setDownloadingExtZip(false));
@@ -2081,7 +2239,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       void downloadChromeExtensionZip()
                         .then(() =>
                           setGemSetupFeedback(
-                            'Đã tải nguvan_gemini_skill_extension.zip (v2.2.1)! Lưu ý: Giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa thư mục này) -> mở chrome://extensions xóa bản cũ -> bật Developer mode -> Load unpacked -> F5 trang này.'
+                            'Đã tải nguvan_gemini_skill_extension.zip (v2.3.0)! Giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions xóa hết bản cũ -> chỉ giữ duy nhất v2.3.0 -> F5 trang này.'
                           )
                         )
                         .catch((err) =>
@@ -2269,7 +2427,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 </div>
               )}
               <p className="text-xs text-slate-600">
-                Điểm số, phần bài làm gõ chữ, văn bản OCR và toàn bộ nhận xét của giáo viên/AI vẫn được giữ nguyên lâu dài; chỉ xóa tệp ảnh để giải phóng dung lượng Firebase.
+                Điểm số, phần bài làm gõ chữ, văn bản OCR và toàn bộ nhận xét của giáo viên/AI vẫn được giữ nguyên lâu dài; chỉ xóa tệp ảnh trên Google Drive &amp; Firebase để giải phóng dung lượng.
               </p>
             </div>
 
@@ -2324,6 +2482,260 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                   <>
                     <Trash2 className="w-4 h-4" />
                     <span>Kết thúc thi &amp; Xóa ảnh</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Cleanup Pre-Cutoff & Empty-Image Ungraded Submissions Modal */}
+      {showCleanupModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => !cleanupDeleting && setShowCleanupModal(false)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-3xl max-h-[92vh] flex flex-col rounded-t-3xl sm:rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900">
+                  Dọn bài chưa chấm &amp; bài khung ảnh trống (giữ nguyên danh sách điểm)
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Xóa đồng bộ trên cả Firebase và Google Drive; tuyệt đối không đụng đến bài đã xác nhận điểm.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={cleanupDeleting}
+                onClick={() => setShowCleanupModal(false)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto flex-1 space-y-4">
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center gap-2.5 text-xs sm:text-sm text-emerald-950">
+                <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+                <span>
+                  Đang bảo vệ &amp; giữ nguyên{' '}
+                  <strong className="tabular-nums">{cleanupKeptGradedCount} bài đã có điểm chính thức</strong>{' '}
+                  trong sổ điểm (kể cả các bài đã chấm từ hôm trước).
+                </span>
+              </div>
+
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      ['combined', 'Trước mốc giờ + Bài khung ảnh trống'],
+                      ['before_cutoff', 'Chỉ bài trước mốc giờ'],
+                      ['empty_images', 'Chỉ bài có khung ảnh trống'],
+                    ] as const
+                  ).map(([modeKey, label]) => (
+                    <button
+                      key={modeKey}
+                      type="button"
+                      disabled={cleanupDeleting || cleanupLoading}
+                      onClick={() => updateCleanupCriteria(modeKey, cleanupCutoffLocal)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                        cleanupMode === modeKey
+                          ? 'bg-blue-700 border-blue-700 text-white'
+                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {cleanupMode !== 'empty_images' && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <label htmlFor="cleanup-cutoff-input" className="font-semibold text-slate-700">
+                      Xóa bài chưa điểm nộp trước (giờ VN):
+                    </label>
+                    <input
+                      id="cleanup-cutoff-input"
+                      type="datetime-local"
+                      disabled={cleanupDeleting || cleanupLoading}
+                      value={cleanupCutoffLocal}
+                      onChange={(e) => updateCleanupCriteria(cleanupMode, e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 font-medium"
+                    />
+                    <button
+                      type="button"
+                      disabled={cleanupDeleting || cleanupLoading}
+                      onClick={() => updateCleanupCriteria(cleanupMode, '2026-12-18T15:10')}
+                      className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold cursor-pointer"
+                    >
+                      18/12 15:10
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cleanupDeleting || cleanupLoading}
+                      onClick={() => updateCleanupCriteria(cleanupMode, '2026-12-18T15:15')}
+                      className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold cursor-pointer"
+                    >
+                      18/12 15:15
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {cleanupErr && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
+                  {cleanupErr}
+                </div>
+              )}
+
+              {cleanupLoading ? (
+                <div className="py-10 text-center space-y-2">
+                  <Loader2 className="w-6 h-6 animate-spin text-blue-700 mx-auto" />
+                  <p className="text-xs text-slate-600">Đang kiểm tra toàn bộ bài nộp và dữ liệu ảnh...</p>
+                </div>
+              ) : cleanupUngradedRows.length === 0 ? (
+                <div className="py-8 text-center text-sm text-slate-500">
+                  Không còn bài nộp chưa chấm điểm nào trong hệ thống.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                    <span>
+                      Đang chọn xóa{' '}
+                      <strong className="text-red-700 tabular-nums">{cleanupSelectedIds.size}</strong> /{' '}
+                      {cleanupUngradedRows.length} bài chưa có điểm chính thức
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={cleanupDeleting}
+                        onClick={() =>
+                          setCleanupSelectedIds(
+                            computeMatchingCleanupIds(
+                              cleanupAllSubs,
+                              cleanupMode,
+                              cleanupCutoffLocal,
+                              cleanupAuditedEmptyIds
+                            )
+                          )
+                        }
+                        className="text-blue-700 hover:underline font-semibold cursor-pointer"
+                      >
+                        Chọn theo bộ lọc
+                      </button>
+                      <span>·</span>
+                      <button
+                        type="button"
+                        disabled={cleanupDeleting}
+                        onClick={() => setCleanupSelectedIds(new Set())}
+                        className="text-slate-600 hover:underline cursor-pointer"
+                      >
+                        Bỏ chọn tất cả
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                    {cleanupUngradedRows.map((s) => {
+                      const checked = cleanupSelectedIds.has(s.id);
+                      const isEmptyFrame =
+                        Boolean(s.has_empty_image_frames) || cleanupAuditedEmptyIds.has(s.id);
+                      const cutoffMs = parseCleanupCutoffMs(cleanupCutoffLocal);
+                      const subMs = Date.parse(s.submitted_at || '');
+                      const isBefore =
+                        Number.isFinite(cutoffMs) && Number.isFinite(subMs) && subMs < cutoffMs;
+                      return (
+                        <label
+                          key={s.id}
+                          className={`flex items-center gap-3 px-3.5 py-2.5 text-xs cursor-pointer ${
+                            checked ? 'bg-red-50/50' : 'bg-white hover:bg-slate-50'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={cleanupDeleting}
+                            checked={checked}
+                            onChange={(e) => {
+                              setCleanupSelectedIds((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(s.id);
+                                else next.delete(s.id);
+                                return next;
+                              });
+                            }}
+                            className="w-4 h-4 accent-red-600 shrink-0"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-slate-900 truncate">
+                              {s.student_name} · Lớp {s.class_name}
+                            </p>
+                            <p className="text-slate-500 truncate">
+                              {s.exam_title} · Nộp lúc {formatVnDateTime(s.submitted_at)}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                            {isBefore && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-semibold">
+                                Trước mốc giờ
+                              </span>
+                            )}
+                            {isEmptyFrame && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-bold">
+                                Khung ảnh trống
+                              </span>
+                            )}
+                            {s.ai_score_total !== null && (
+                              <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 font-semibold">
+                                AI tạm: {formatVnScore(s.ai_score_total)}
+                              </span>
+                            )}
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {cleanupProgress && (
+                <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 font-semibold flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <span>
+                    Đang xóa sạch dữ liệu... ({cleanupProgress.done}/{cleanupProgress.total} bài)
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={cleanupDeleting}
+                onClick={() => setShowCleanupModal(false)}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-100 cursor-pointer"
+              >
+                Đóng
+              </button>
+              <button
+                type="button"
+                disabled={cleanupDeleting || cleanupLoading || cleanupSelectedIds.size === 0}
+                onClick={() => void handleExecuteBulkCleanup()}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {cleanupDeleting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Đang xóa...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-4 h-4" />
+                    <span>Xóa {cleanupSelectedIds.size} bài đã chọn</span>
                   </>
                 )}
               </button>

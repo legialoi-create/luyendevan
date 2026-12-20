@@ -43,17 +43,50 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
   useEffect(() => {
     let active = true;
     let timerId: number | null = null;
+    let resolvedId = receipt.submissionId;
 
     async function poll() {
       try {
-        const res = await apiJson<{ submission: SubmissionDetail }>(
-          `/api/public/submissions/${encodeURIComponent(receipt.submissionId)}`,
-          {},
-          receipt.accessToken
-        );
+        let res: { submission: SubmissionDetail };
+        try {
+          res = await apiJson<{ submission: SubmissionDetail }>(
+            `/api/public/submissions/${encodeURIComponent(resolvedId)}`,
+            {},
+            receipt.accessToken
+          );
+        } catch (primaryErr) {
+          if (receipt.className && receipt.studentName && receipt.examId) {
+            const qs = new URLSearchParams({
+              className: receipt.className,
+              studentName: receipt.studentName,
+              examId: receipt.examId,
+            });
+            const lk = await apiJson<{ found: boolean; receipt: StudentReceiptRecord | null }>(
+              `/api/public/submissions/lookup?${qs.toString()}`
+            ).catch(() => null);
+            if (lk?.found && lk.receipt?.submissionId && lk.receipt.submissionId !== resolvedId) {
+              resolvedId = lk.receipt.submissionId;
+              res = await apiJson<{ submission: SubmissionDetail }>(
+                `/api/public/submissions/${encodeURIComponent(resolvedId)}`,
+                {},
+                lk.receipt.accessToken
+              );
+            } else {
+              throw primaryErr;
+            }
+          } else {
+            throw primaryErr;
+          }
+        }
         if (!active) return;
         setSubmission(res.submission);
-        if (!res.submission.teacherAdjustedResult && !res.submission.aiResult) {
+        const hasScores = Boolean(
+          res.submission.teacherAdjustedResult ||
+            res.submission.aiResult ||
+            res.submission.officialScores?.total !== null ||
+            res.submission.aiScores?.total !== null
+        );
+        if (!hasScores) {
           setActiveTab('submission');
         } else {
           setActiveTab((prev) => (prev === 'submission' ? 'feedback' : prev));
@@ -82,7 +115,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
       active = false;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [receipt.submissionId, receipt.accessToken, refreshTick]);
+  }, [receipt.submissionId, receipt.accessToken, receipt.className, receipt.studentName, receipt.examId, refreshTick]);
 
   if (loading) {
     return (
@@ -215,8 +248,56 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
     );
   }
 
-  const activeGrading = submission.teacherAdjustedResult || submission.aiResult;
   const isConfirmed = submission.status === 'confirmed';
+  const fallbackScores = isConfirmed
+    ? submission.officialScores
+    : submission.officialScores?.total !== null
+      ? submission.officialScores
+      : submission.aiScores;
+  const hasAnyNumericScore =
+    fallbackScores &&
+    (fallbackScores.total !== null ||
+      fallbackScores.reading !== null ||
+      fallbackScores.paragraph !== null ||
+      fallbackScores.essay !== null);
+
+  const activeGrading =
+    submission.teacherAdjustedResult ||
+    submission.aiResult ||
+    (hasAnyNumericScore
+      ? {
+          student: {
+            class: submission.className,
+            fullName: submission.studentName,
+          },
+          exam: {
+            examId: submission.examId,
+            examTitle: submission.examTitle,
+          },
+          ocr: {
+            status: 'ok' as const,
+            warnings: submission.ocrResult?.warnings || [],
+            needsTeacherImageCheck: Boolean(submission.ocrResult?.needsTeacherImageCheck),
+          },
+          scores: {
+            reading: Number(fallbackScores.reading) || 0,
+            paragraph: Number(fallbackScores.paragraph) || 0,
+            essay: Number(fallbackScores.essay) || 0,
+            rawTotal: Number(fallbackScores.total) || 0,
+            total: Number(fallbackScores.total) || 0,
+          },
+          questions: [],
+          summary: {
+            strengths:
+              submission.adjustmentReason ||
+              'Bài làm đã được giáo viên chấm điểm và ghi nhận vào sổ điểm lớp.',
+            mistakes: '',
+            studySuggestions: 'Em hãy xem lại đề bài và đối chiếu bài làm của mình để ôn luyện thêm.',
+            encouragement: 'Chúc mừng em đã hoàn thành bài luyện tập!',
+          },
+          reviewStatus: isConfirmed ? 'Đã giáo viên xác nhận' : 'Điểm tạm tính',
+        }
+      : null);
 
   const integrityAlert = extractIntegrityAlert({
     ocrWarnings: [
@@ -652,6 +733,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                       <ProtectedImage
                         src={img.url}
                         driveFileId={img.driveFileId}
+                        status={submission.status}
                         token={receipt.accessToken}
                         alt={`Bài viết tay – Trang ${img.pageOrder}`}
                         onClick={() =>
@@ -692,6 +774,7 @@ export function StudentResultView({ receipt, onDoAnotherExam }: StudentResultVie
                             <ProtectedImage
                               src={img.url}
                               driveFileId={img.driveFileId}
+                              status={submission.status}
                               token={receipt.accessToken}
                               alt={`${def.label} – Trang ${img.pageOrder}`}
                               onClick={() =>

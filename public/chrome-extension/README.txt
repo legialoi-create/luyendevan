@@ -1,5 +1,10 @@
-HƯỚNG DẪN CÀI ĐẶT TIỆN ÍCH CHROME v2.2.1 (CHỈ LÀM 1 LẦN, DÙNG LÂU DÀI)
+HƯỚNG DẪN CÀI ĐẶT TIỆN ÍCH CHROME v2.3.0 (CHỈ LÀM 1 LẦN, DÙNG LÂU DÀI)
 ==========================================================================
+
+NGUYÊN TẮC HOẠT ĐỘNG:
+- Đây là tiện ích ĐỘC LẬP DUY NHẤT: không gọi hay chuyển tiếp sang tiện ích nào khác.
+- Trong tiện ích CHỈ gọi đúng 1 skill chấm bài cần thiết (@cham-ngu-van-thcs),
+  tuyệt đối không gọi thêm skill hay tiện ích mở rộng nào khác.
 
 QUAN TRỌNG ĐỂ KHÔNG BỊ MẤT TIỆN ÍCH VÀO HÔM SAU:
 - KHÔNG mở chạy trực tiếp bên trong file .zip, KHÔNG để trong thư mục Tạm (Temp)
@@ -19,14 +24,13 @@ CÁC BƯỚC CÀI ĐẶT TRÊN GOOGLE CHROME:
 
 4. Bấm nút "Tải tiện ích đã giải nén" (Load unpacked) ở góc trên bên trái,
    chọn đúng thư mục đã giải nén ở Bước 1 (thư mục có chứa file manifest.json).
-   (Nếu máy đã cài bản cũ từ trước, hãy bấm nút "Xóa" bản cũ hoặc bấm biểu tượng Tải lại ↻).
+   (QUAN TRỌNG: Xóa hết các bản cũ trước đó, chỉ giữ DUY NHẤT 1 tiện ích v2.3.0).
 
 5. Quay lại trang web Luyện tập Ngữ văn và bấm F5 tải lại trang.
    Khi chấm bài và bấm nút "AI chấm", hệ thống sẽ tự đóng gói 1 tệp PDF trọn bộ
    (Đề + Đáp án + Bài gõ + Ảnh viết tay đã cắt lề trống và tự xoay thẳng),
-   gửi sang Gemini đúng 1 lần và tự động lấy điểm JSON về lại ứng dụng!
+   mở duy nhất 1 tab Gemini, gọi đúng 1 skill chấm và tự động lấy điểm JSON về lại!
 
 Lưu ý khi dùng trên máy khác:
 - Đăng nhập sẵn Chrome vào https://gemini.google.com/app.
-- Không cần cài lại skill thủ công nếu chuyển máy gấp: tiện ích bản 2.0.0 đã tự gửi kèm
-  hướng dẫn chấm chuẩn và định dạng JSON ngay trong lệnh gửi sang Gemini.
+- Chỉ cài duy nhất 1 bản tiện ích v2.3.0 trên mỗi hồ sơ Chrome.

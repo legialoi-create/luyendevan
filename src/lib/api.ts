@@ -92,6 +92,7 @@ export async function apiJson<T>(
     return (await lookupStudentSubmissionFirestore({
       className: qs.get('className') || '',
       studentId: Number(qs.get('studentId') || 0),
+      studentName: qs.get('studentName') || '',
       examId: qs.get('examId') || '',
     })) as T;
   }

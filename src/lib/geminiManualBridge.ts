@@ -189,25 +189,30 @@ export function saveGeminiGemUrl(url: string): string {
   return safeUrl;
 }
 
+function sanitizeSingleSkillCommand(raw: string | null | undefined): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^@+/, '@');
+  const match = cleaned.match(/^@([a-zA-Z0-9][a-zA-Z0-9._-]{1,63})\b/);
+  return match ? `@${match[1]}` : DEFAULT_GEMINI_SKILL_COMMAND;
+}
+
 export function getSavedGeminiSkillCommand(): string {
   if (typeof window === 'undefined') return DEFAULT_GEMINI_SKILL_COMMAND;
   try {
     const saved = (window.localStorage.getItem(GEMINI_SKILL_CMD_STORAGE_KEY) || '').trim();
-    if (!saved || saved === '@@cham-ngu-van-thcs') {
-      if (saved === '@@cham-ngu-van-thcs') {
-        window.localStorage.setItem(GEMINI_SKILL_CMD_STORAGE_KEY, DEFAULT_GEMINI_SKILL_COMMAND);
-      }
-      return DEFAULT_GEMINI_SKILL_COMMAND;
+    const normalized = sanitizeSingleSkillCommand(saved);
+    if (saved && saved !== normalized) {
+      window.localStorage.setItem(GEMINI_SKILL_CMD_STORAGE_KEY, normalized);
     }
-    return saved;
+    return normalized;
   } catch {
     return DEFAULT_GEMINI_SKILL_COMMAND;
   }
 }
 
 export function saveGeminiSkillCommand(cmd: string): string {
-  const clean = cmd.trim();
-  const normalized = !clean || clean === '@@cham-ngu-van-thcs' ? DEFAULT_GEMINI_SKILL_COMMAND : clean;
+  const normalized = sanitizeSingleSkillCommand(cmd);
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.setItem(GEMINI_SKILL_CMD_STORAGE_KEY, normalized);
@@ -380,37 +385,33 @@ export interface SubmissionPdfPackageResult {
   byteSize: number;
 }
 
-function getOrderedImageAttachments(images: SubmissionImageMeta[]): SubmissionImageMeta[] {
-  const scopeRank = new Map<string, number>([
-    ['full_submission', 0],
-    ...QUESTION_DEFINITIONS.map((q, idx) => [q.id, idx + 1] as const),
-  ]);
+const ATTACHMENT_SCOPE_RANK = new Map<string, number>([
+  ['full_submission', 0],
+  ...QUESTION_DEFINITIONS.map((q, idx) => [q.id, idx + 1] as const),
+]);
+
+function getOrderedAttachments(
+  images: SubmissionImageMeta[],
+  kind: 'image' | 'pdf'
+): SubmissionImageMeta[] {
   return images
-    .filter((img) => img.mimeType.startsWith('image/') && Boolean(img.url || img.driveFileId))
+    .filter((img) => {
+      const matchesType =
+        kind === 'image' ? img.mimeType.startsWith('image/') : img.mimeType === 'application/pdf';
+      return matchesType && Boolean(img.url || img.driveFileId);
+    })
     .slice()
     .sort((a, b) => {
-      const ra = scopeRank.get(a.questionId) ?? 99;
-      const rb = scopeRank.get(b.questionId) ?? 99;
-      if (ra !== rb) return ra - rb;
-      return (a.pageOrder || 1) - (b.pageOrder || 1);
+      const ra = ATTACHMENT_SCOPE_RANK.get(a.questionId) ?? 99;
+      const rb = ATTACHMENT_SCOPE_RANK.get(b.questionId) ?? 99;
+      return ra !== rb ? ra - rb : (a.pageOrder || 1) - (b.pageOrder || 1);
     });
 }
 
-function getOrderedPdfAttachments(images: SubmissionImageMeta[]): SubmissionImageMeta[] {
-  const scopeRank = new Map<string, number>([
-    ['full_submission', 0],
-    ...QUESTION_DEFINITIONS.map((q, idx) => [q.id, idx + 1] as const),
-  ]);
-  return images
-    .filter((img) => img.mimeType === 'application/pdf' && Boolean(img.url || img.driveFileId))
-    .slice()
-    .sort((a, b) => {
-      const ra = scopeRank.get(a.questionId) ?? 99;
-      const rb = scopeRank.get(b.questionId) ?? 99;
-      if (ra !== rb) return ra - rb;
-      return (a.pageOrder || 1) - (b.pageOrder || 1);
-    });
-}
+const getOrderedImageAttachments = (images: SubmissionImageMeta[]) =>
+  getOrderedAttachments(images, 'image');
+const getOrderedPdfAttachments = (images: SubmissionImageMeta[]) =>
+  getOrderedAttachments(images, 'pdf');
 
 async function loadImageElement(
   metaOrSrc: string | SubmissionImageMeta,
@@ -514,18 +515,27 @@ function computeProfileModulationScore(values: Int32Array, start: number, end: n
   return cv * (0.55 + valleyFrac);
 }
 
-/**
- * Detects whether a handwritten notebook photo was captured sideways (±90 degrees).
- * Compares horizontal vs vertical ink-line projection profiles inside the writing bounding box,
- * ruled-line orientation, and left-margin alignment / red notebook margin to pick +90° (CW) vs -90° (270°).
- * Leaves image at 0° whenever upright or ambiguous ("không thì để nguyên để chấm cho chính xác").
- */
-export function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
-  const natW = Math.max(1, img.naturalWidth || img.width || 1);
-  const natH = Math.max(1, img.naturalHeight || img.height || 1);
-  if (natW < 220 || natH < 220) return 0;
+interface PageInkMap {
+  aW: number;
+  aH: number;
+  scale: number;
+  inkMask: Uint8Array;
+  strokeMask: Uint8Array;
+  redMargin: Uint8Array | null;
+  totalStrokes: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
 
-  const maxDim = 512;
+function analyzePageInkMap(
+  source: HTMLImageElement | HTMLCanvasElement,
+  maxDim: number,
+  includeRedMargin: boolean,
+  includeInkMask: boolean
+): PageInkMap | null {
+  const { width: natW, height: natH } = getSourceDimensions(source);
   const scale = Math.min(1, maxDim / Math.max(natW, natH));
   const aW = Math.max(32, Math.round(natW * scale));
   const aH = Math.max(32, Math.round(natH * scale));
@@ -534,23 +544,23 @@ export function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
   aCanvas.width = aW;
   aCanvas.height = aH;
   const aCtx = aCanvas.getContext('2d', { willReadFrequently: true });
-  if (!aCtx) return 0;
+  if (!aCtx) return null;
 
   aCtx.fillStyle = '#FFFFFF';
   aCtx.fillRect(0, 0, aW, aH);
-  aCtx.drawImage(img, 0, 0, aW, aH);
+  aCtx.drawImage(source, 0, 0, aW, aH);
 
   let pixels: Uint8ClampedArray;
   try {
     pixels = aCtx.getImageData(0, 0, aW, aH).data;
   } catch {
-    return 0;
+    return null;
   }
 
   const totalPx = aW * aH;
   const lum = new Float32Array(totalPx);
   const sat = new Uint8Array(totalPx);
-  const redMargin = new Uint8Array(totalPx);
+  const redMargin = includeRedMargin ? new Uint8Array(totalPx) : null;
 
   for (let i = 0, p = 0; i < totalPx; i++, p += 4) {
     const r = pixels[p];
@@ -558,7 +568,7 @@ export function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
     const b = pixels[p + 2];
     lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
     sat[i] = Math.max(r, g, b) - Math.min(r, g, b);
-    if (r > g + 22 && r > b + 20 && r > 110) {
+    if (redMargin && r > g + 22 && r > b + 20 && r > 110) {
       redMargin[i] = 1;
     }
   }
@@ -604,6 +614,7 @@ export function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
     }
   }
 
+  const inkMask = includeInkMask ? new Uint8Array(totalPx) : new Uint8Array(0);
   const strokeMask = new Uint8Array(totalPx);
   let totalStrokes = 0;
   let minX = aW;
@@ -620,7 +631,17 @@ export function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
       const contrast = localBg - lum[idx];
       const dx = Math.abs(lum[idx + 1] - lum[idx - 1]);
       const dy = Math.abs(lum[idx + aW] - lum[idx - aW]);
-      if ((dx >= 12 && dy >= 8) || contrast >= 34 || (sat[idx] >= 28 && contrast >= 15)) {
+
+      if (includeInkMask) {
+        if (
+          !(contrast >= 28 || (dx >= 17 && contrast >= 13) || (sat[idx] >= 26 && contrast >= 15))
+        ) {
+          continue;
+        }
+        inkMask[idx] = 1;
+      }
+
+      if ((dx >= 12 && dy >= 8) || contrast >= 34 || sat[idx] >= 28) {
         strokeMask[idx] = 1;
         totalStrokes++;
         if (x < minX) minX = x;
@@ -631,9 +652,25 @@ export function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
     }
   }
 
-  if (totalStrokes < 80 || maxX - minX < 36 || maxY - minY < 36) {
+  return { aW, aH, scale, inkMask, strokeMask, redMargin, totalStrokes, minX, maxX, minY, maxY };
+}
+
+/**
+ * Detects whether a handwritten notebook photo was captured sideways (±90 degrees).
+ * Compares horizontal vs vertical ink-line projection profiles inside the writing bounding box,
+ * ruled-line orientation, and left-margin alignment / red notebook margin to pick +90° (CW) vs -90° (270°).
+ * Leaves image at 0° whenever upright or ambiguous ("không thì để nguyên để chấm cho chính xác").
+ */
+export function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
+  const natW = Math.max(1, img.naturalWidth || img.width || 1);
+  const natH = Math.max(1, img.naturalHeight || img.height || 1);
+  if (natW < 220 || natH < 220) return 0;
+
+  const map = analyzePageInkMap(img, 512, true, false);
+  if (!map || map.totalStrokes < 80 || map.maxX - map.minX < 36 || map.maxY - map.minY < 36) {
     return 0;
   }
+  const { aW, aH, strokeMask, redMargin, minX, maxX, minY, maxY } = map;
 
   const rowInk = new Int32Array(aH);
   const colInk = new Int32Array(aW);
@@ -724,23 +761,25 @@ export function detectImageOrientation90(img: HTMLImageElement): 0 | 90 | 270 {
   }
 
   // Check red vertical margin rule (in sideways image it runs horizontally near top vs bottom)
-  let redTop = 0;
-  let redBottom = 0;
-  const bandEdge = Math.max(8, Math.round(aH * 0.28));
-  for (let y = 4; y < bandEdge; y++) {
-    const rowOff = y * aW;
-    for (let x = minX; x <= maxX; x++) {
-      if (redMargin[rowOff + x]) redTop++;
+  if (redMargin) {
+    let redTop = 0;
+    let redBottom = 0;
+    const bandEdge = Math.max(8, Math.round(aH * 0.28));
+    for (let y = 4; y < bandEdge; y++) {
+      const rowOff = y * aW;
+      for (let x = minX; x <= maxX; x++) {
+        if (redMargin[rowOff + x]) redTop++;
+      }
     }
-  }
-  for (let y = aH - bandEdge; y < aH - 4; y++) {
-    const rowOff = y * aW;
-    for (let x = minX; x <= maxX; x++) {
-      if (redMargin[rowOff + x]) redBottom++;
+    for (let y = aH - bandEdge; y < aH - 4; y++) {
+      const rowOff = y * aW;
+      for (let x = minX; x <= maxX; x++) {
+        if (redMargin[rowOff + x]) redBottom++;
+      }
     }
+    if (redBottom > redTop * 1.4 && redBottom > 18) cwScore += 2.5;
+    else if (redTop > redBottom * 1.4 && redTop > 18) ccwScore += 2.5;
   }
-  if (redBottom > redTop * 1.4 && redBottom > 18) cwScore += 2.5;
-  else if (redTop > redBottom * 1.4 && redTop > 18) ccwScore += 2.5;
 
   // Mild tie-breaker: standard phone landscape capture most commonly puts top of page on left (+90° CW)
   return ccwScore > cwScore + 0.5 ? 270 : 90;
@@ -807,109 +846,10 @@ function extractCroppedTextSlices(source: HTMLImageElement | HTMLCanvasElement):
 
   if (natW < 180 || natH < 180) return fallback;
 
-  const maxAnalysisDim = 720;
-  const scale = Math.min(1, maxAnalysisDim / Math.max(natW, natH));
-  const aW = Math.max(32, Math.round(natW * scale));
-  const aH = Math.max(32, Math.round(natH * scale));
-
-  const aCanvas = document.createElement('canvas');
-  aCanvas.width = aW;
-  aCanvas.height = aH;
-  const aCtx = aCanvas.getContext('2d', { willReadFrequently: true });
-  if (!aCtx) return fallback;
-
-  aCtx.fillStyle = '#FFFFFF';
-  aCtx.fillRect(0, 0, aW, aH);
-  aCtx.drawImage(source, 0, 0, aW, aH);
-
-  let pixels: Uint8ClampedArray;
-  try {
-    pixels = aCtx.getImageData(0, 0, aW, aH).data;
-  } catch {
-    return fallback;
-  }
-
+  const map = analyzePageInkMap(source, 720, false, true);
+  if (!map) return fallback;
+  const { aW, aH, scale, inkMask, strokeMask } = map;
   const totalPx = aW * aH;
-  const lum = new Float32Array(totalPx);
-  const sat = new Uint8Array(totalPx);
-
-  for (let i = 0, p = 0; i < totalPx; i++, p += 4) {
-    const r = pixels[p];
-    const g = pixels[p + 1];
-    const b = pixels[p + 2];
-    lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
-    sat[i] = Math.max(r, g, b) - Math.min(r, g, b);
-  }
-
-  // Compute local paper background luminance in 16x16 blocks, smoothed by 3x3 block max
-  // so shadowed corners of white paper still estimate local paper brightness accurately.
-  const cellSize = 16;
-  const gridW = Math.ceil(aW / cellSize);
-  const gridH = Math.ceil(aH / cellSize);
-  const cellMax = new Float32Array(gridW * gridH);
-
-  for (let gy = 0; gy < gridH; gy++) {
-    const y0 = gy * cellSize;
-    const y1 = Math.min(aH, y0 + cellSize);
-    for (let gx = 0; gx < gridW; gx++) {
-      const x0 = gx * cellSize;
-      const x1 = Math.min(aW, x0 + cellSize);
-      let mx = 0;
-      for (let y = y0; y < y1; y++) {
-        const rowOff = y * aW;
-        for (let x = x0; x < x1; x++) {
-          const v = lum[rowOff + x];
-          if (v > mx) mx = v;
-        }
-      }
-      cellMax[gy * gridW + gx] = mx;
-    }
-  }
-
-  const smoothBg = new Float32Array(gridW * gridH);
-  for (let gy = 0; gy < gridH; gy++) {
-    for (let gx = 0; gx < gridW; gx++) {
-      let mx = 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        const ny = gy + dy;
-        if (ny < 0 || ny >= gridH) continue;
-        for (let dx = -1; dx <= 1; dx++) {
-          const nx = gx + dx;
-          if (nx < 0 || nx >= gridW) continue;
-          const v = cellMax[ny * gridW + nx];
-          if (v > mx) mx = v;
-        }
-      }
-      smoothBg[gy * gridW + gx] = mx;
-    }
-  }
-
-  const inkMask = new Uint8Array(totalPx);
-  const strokeMask = new Uint8Array(totalPx);
-
-  for (let y = 2; y < aH - 2; y++) {
-    const gy = y >> 4;
-    const rowOff = y * aW;
-    for (let x = 2; x < aW - 2; x++) {
-      const idx = rowOff + x;
-      const localBg = smoothBg[gy * gridW + (x >> 4)];
-      const contrast = localBg - lum[idx];
-      const dx = Math.abs(lum[idx + 1] - lum[idx - 1]);
-      const dy = Math.abs(lum[idx + aW] - lum[idx - aW]);
-
-      const isInk =
-        contrast >= 28 ||
-        (dx >= 17 && contrast >= 13) ||
-        (sat[idx] >= 26 && contrast >= 15);
-      if (!isInk) continue;
-
-      inkMask[idx] = 1;
-      // Stroke mask rejects straight horizontal ruled lines (dx ~ 0) and straight vertical borders (dy ~ 0)
-      if ((dx >= 12 && dy >= 8) || contrast >= 34 || sat[idx] >= 28) {
-        strokeMask[idx] = 1;
-      }
-    }
-  }
 
   // Denoise: drop isolated 1-pixel specks
   const cleanStroke = new Uint8Array(totalPx);
@@ -1315,43 +1255,19 @@ export async function stitchSubmissionPackageToComposite(
 
     for (let i = 0; i < drawnPages.length; i++) {
       const page = drawnPages[i];
-
-      ctx.fillStyle = '#0F172A';
-      ctx.fillRect(0, y, canvasWidth, sectionHeaderH);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = headerFont;
-      ctx.textBaseline = 'middle';
-      ctx.fillText(page.label, padX, y + sectionHeaderH / 2);
-      y += sectionHeaderH;
-
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, y, canvasWidth, page.totalDrawH);
-
-      for (let sIdx = 0; sIdx < page.slices.length; sIdx++) {
-        const sl = page.slices[sIdx];
-        const offsetX = Math.round((canvasWidth - sl.drawW) / 2);
-        ctx.drawImage(page.source, sl.sx, sl.sy, sl.sw, sl.sh, offsetX, y, sl.drawW, sl.drawH);
-        y += sl.drawH;
-
-        if (sIdx < page.slices.length - 1) {
-          ctx.fillStyle = '#F8FAFC';
-          ctx.fillRect(0, y, canvasWidth, sliceDividerH);
-          ctx.save();
-          ctx.strokeStyle = '#94A3B8';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([8, 8]);
-          ctx.beginPath();
-          ctx.moveTo(padX, y + sliceDividerH / 2);
-          ctx.lineTo(canvasWidth - padX, y + sliceDividerH / 2);
-          ctx.stroke();
-          ctx.restore();
-          y += sliceDividerH;
-        }
-      }
-
-      if (i < drawnPages.length - 1) {
-        y += gapHeight;
-      }
+      y = drawCroppedPhotoSlices(
+        ctx,
+        page.source,
+        page.slices,
+        page.label,
+        canvasWidth,
+        y,
+        sectionHeaderH,
+        headerFont,
+        padX,
+        sliceDividerH
+      );
+      if (i < drawnPages.length - 1) y += gapHeight;
     }
 
     const blob = await new Promise<Blob | null>((resolve) =>
@@ -1394,6 +1310,57 @@ export async function stitchSubmissionPackageToComposite(
       p.cleanup();
     }
   }
+}
+
+function drawCroppedPhotoSlices(
+  ctx: CanvasRenderingContext2D,
+  source: HTMLImageElement | HTMLCanvasElement,
+  slices: Array<TextSliceRect & { drawW: number; drawH: number }>,
+  label: string,
+  canvasWidth: number,
+  startY: number,
+  headerH: number,
+  headerFont: string,
+  padX: number,
+  sliceDividerH: number
+): number {
+  let y = startY;
+  ctx.fillStyle = '#0F172A';
+  ctx.fillRect(0, y, canvasWidth, headerH);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = headerFont;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, padX, y + headerH / 2);
+  y += headerH;
+
+  const totalBodyH =
+    slices.reduce((sum, s) => sum + s.drawH, 0) +
+    Math.max(0, slices.length - 1) * sliceDividerH;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, y, canvasWidth, totalBodyH);
+
+  for (let sIdx = 0; sIdx < slices.length; sIdx++) {
+    const sl = slices[sIdx];
+    const offsetX = Math.round((canvasWidth - sl.drawW) / 2);
+    ctx.drawImage(source, sl.sx, sl.sy, sl.sw, sl.sh, offsetX, y, sl.drawW, sl.drawH);
+    y += sl.drawH;
+
+    if (sIdx < slices.length - 1) {
+      ctx.fillStyle = '#F8FAFC';
+      ctx.fillRect(0, y, canvasWidth, sliceDividerH);
+      ctx.save();
+      ctx.strokeStyle = '#94A3B8';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([8, 8]);
+      ctx.beginPath();
+      ctx.moveTo(padX, y + sliceDividerH / 2);
+      ctx.lineTo(canvasWidth - padX, y + sliceDividerH / 2);
+      ctx.stroke();
+      ctx.restore();
+      y += sliceDividerH;
+    }
+  }
+  return y;
 }
 
 async function canvasToBytes(
@@ -1604,35 +1571,18 @@ export async function buildSubmissionGradingPdf(
         pCtx.fillStyle = '#FFFFFF';
         pCtx.fillRect(0, 0, pageCanvasW, pageCanvasH);
 
-        pCtx.fillStyle = '#0F172A';
-        pCtx.fillRect(0, 0, pageCanvasW, headerH);
-        pCtx.fillStyle = '#FFFFFF';
-        pCtx.font = `bold ${Math.round(18 * textScale)}px system-ui, -apple-system, sans-serif`;
-        pCtx.textBaseline = 'middle';
-        pCtx.fillText(item.label, padX, headerH / 2);
-
-        let curY = headerH;
-        for (let sIdx = 0; sIdx < slices.length; sIdx++) {
-          const sl = slices[sIdx];
-          const offsetX = Math.round((pageCanvasW - sl.drawW) / 2);
-          pCtx.drawImage(item.source, sl.sx, sl.sy, sl.sw, sl.sh, offsetX, curY, sl.drawW, sl.drawH);
-          curY += sl.drawH;
-
-          if (sIdx < slices.length - 1) {
-            pCtx.fillStyle = '#F8FAFC';
-            pCtx.fillRect(0, curY, pageCanvasW, sliceDividerH);
-            pCtx.save();
-            pCtx.strokeStyle = '#94A3B8';
-            pCtx.lineWidth = 1.5;
-            pCtx.setLineDash([8, 8]);
-            pCtx.beginPath();
-            pCtx.moveTo(padX, curY + sliceDividerH / 2);
-            pCtx.lineTo(pageCanvasW - padX, curY + sliceDividerH / 2);
-            pCtx.stroke();
-            pCtx.restore();
-            curY += sliceDividerH;
-          }
-        }
+        drawCroppedPhotoSlices(
+          pCtx,
+          item.source,
+          slices,
+          item.label,
+          pageCanvasW,
+          0,
+          headerH,
+          `bold ${Math.round(18 * textScale)}px system-ui, -apple-system, sans-serif`,
+          padX,
+          sliceDividerH
+        );
 
         const jpgBytes = await canvasToBytes(pCanvas, 'image/jpeg', jpegQuality);
         const embedded = await pdfDoc.embedJpg(jpgBytes);
