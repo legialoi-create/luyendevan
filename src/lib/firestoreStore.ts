@@ -3258,6 +3258,13 @@ export async function confirmSubmissionAdminFirestore(
   let teacherAdjustedResult: GradingResult | null =
     body.teacherAdjustedResult ?? current.teacherAdjustedResult ?? null;
 
+  if (!teacherAdjustedResult && !Array.isArray(body.questions) && current.aiResult) {
+    teacherAdjustedResult = {
+      ...current.aiResult,
+      reviewStatus: 'Đã giáo viên xác nhận',
+    };
+  }
+
   if (Array.isArray(body.questions) && body.questions.length > 0) {
     let reading = 0;
     let maxReading = 0;
@@ -3564,6 +3571,213 @@ export async function confirmSubmissionAdminFirestore(
     handleFirestoreError(firestoreSaveErr, OperationType.UPDATE, `submissions/${submissionId}`);
   }
   throw driveSaveErr instanceof Error ? driveSaveErr : new Error('Không thể lưu điểm vào hệ thống.');
+}
+
+/**
+ * Saves an AI-graded draft (status: 'awaiting_confirmation') from the sequential Gemini Skill queue
+ * to both Google Drive and Firestore so teachers can review individually OR confirm in bulk.
+ * Never overwrites an already-confirmed submission.
+ */
+export async function saveAiDraftAdminFirestore(
+  submissionId: string,
+  body: {
+    questions: GradingResult['questions'];
+    summary: GradingResult['summary'];
+    scores: { reading: number; paragraph: number; essay: number; rawTotal: number; total: number };
+    ocrWarnings?: string[];
+    skillCommand?: string;
+  }
+): Promise<{ ok: boolean; skippedConfirmed?: boolean; savedTo?: 'both' | 'google_drive' | 'firestore' }> {
+  const subRef = doc(db, 'submissions', submissionId);
+  const [subSnapRes, driveDocRes] = await Promise.allSettled([
+    getDoc(subRef),
+    isDriveStorageConfigured() ? getSubmissionFromDriveViaAppsScript(submissionId) : Promise.resolve(null),
+  ]);
+
+  const fsExists = subSnapRes.status === 'fulfilled' && subSnapRes.value.exists();
+  const fsCurrent = fsExists ? (subSnapRes.value.data() as FirestoreSubmissionDoc) : null;
+  const driveCurrent = driveDocRes.status === 'fulfilled' ? driveDocRes.value : null;
+
+  if (fsCurrent?.status === 'confirmed' || driveCurrent?.status === 'confirmed') {
+    return { ok: true, skippedConfirmed: true };
+  }
+
+  const current: FirestoreSubmissionDoc | null = fsCurrent
+    ? {
+        ...fsCurrent,
+        images: fsCurrent.images?.length ? fsCurrent.images : driveCurrent?.images || [],
+      }
+    : driveCurrent
+      ? driveRecordToFirestoreSubmissionDoc(driveCurrent)
+      : null;
+
+  if (!current) {
+    throw new Error('Không tìm thấy bài nộp để lưu nháp điểm AI.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const warnings = Array.isArray(body.ocrWarnings)
+    ? body.ocrWarnings.map((w) => clampStr(String(w || ''), 400)).filter(Boolean).slice(0, 10)
+    : [];
+  const nextOcrResult: OcrResult = {
+    status: warnings.length > 0 ? 'warning' : current.ocrResult?.status || 'ok',
+    warnings,
+    needsTeacherImageCheck:
+      warnings.length > 0 || Boolean(current.ocrResult?.needsTeacherImageCheck),
+    byQuestion: current.ocrResult?.byQuestion || ({} as OcrResult['byQuestion']),
+  };
+
+  const aiScores = sanitizeScoreSummary({
+    reading: body.scores.reading,
+    paragraph: body.scores.paragraph,
+    essay: body.scores.essay,
+    total: body.scores.total,
+  });
+
+  const aiResult: GradingResult = {
+    student: {
+      class: current.className,
+      fullName: current.studentName,
+    },
+    exam: {
+      examId: current.examId,
+      examTitle: current.examTitle,
+    },
+    ocr: {
+      status: nextOcrResult.status,
+      warnings: nextOcrResult.warnings,
+      needsTeacherImageCheck: nextOcrResult.needsTeacherImageCheck,
+    },
+    scores: body.scores,
+    questions: body.questions,
+    summary: body.summary,
+    reviewStatus: 'Chờ giáo viên xác nhận',
+  };
+
+  const progressMessage = `Đã có điểm AI tạm thời (${body.skillCommand || '@cham-ngu-van-thcs'}) — chờ giáo viên xác nhận.`;
+
+  let savedToDrive = false;
+  if (isDriveStorageConfigured()) {
+    try {
+      savedToDrive = await saveSubmissionToDriveViaAppsScript({
+        id: current.id,
+        studentDocId: current.studentDocId,
+        studentId: current.studentId,
+        gradeLevel: current.gradeLevel,
+        className: current.className,
+        studentName: current.studentName,
+        examId: current.examId,
+        examTitle: current.examTitle,
+        status: 'awaiting_confirmation',
+        progressStep: 4,
+        progressMessage,
+        submittedAt: current.submittedAt,
+        durationUsedSec: current.durationUsedSec,
+        typedAnswers: current.typedAnswers,
+        images: Array.isArray(current.images) ? current.images : [],
+        ocrResult: nextOcrResult,
+        aiResult,
+        teacherAdjustedResult: null,
+        aiScores,
+        officialScores: sanitizeScoreSummary(current.officialScores),
+        confirmedBy: null,
+        confirmedAt: null,
+        adjustmentReason: null,
+        errorMessage: null,
+        updatedAtIso: nowIso,
+        history: Array.isArray(driveCurrent?.history) ? driveCurrent.history : [],
+        gradingPdf: driveCurrent?.gradingPdf ?? current.gradingPdf ?? null,
+        storageRepo: 'google_drive',
+      });
+    } catch (err) {
+      console.warn('Could not save AI draft to Google Drive:', err);
+    }
+  }
+
+  let savedToFirestore = false;
+  try {
+    const lookupId = makeSubmissionLookupId(current.className, current.studentId, current.examId);
+    const lookupRef = lookupId.length <= 128 ? doc(db, 'submissionLookups', lookupId) : null;
+    const lookupSnap = lookupRef ? await getDoc(lookupRef).catch(() => null) : null;
+
+    const batch = writeBatch(db);
+    if (fsExists) {
+      const updatePatch = {
+        status: 'awaiting_confirmation',
+        progressStep: 4,
+        progressMessage: clampStr(progressMessage, 500),
+        ocrResult: nextOcrResult,
+        aiResult,
+        aiScores,
+        errorMessage: null,
+        aiRetryPending: false,
+        nextAiRetryAt: null,
+        updatedAt: serverTimestamp(),
+      };
+      assertCleanFirestoreSubmissionPayload(`submissions/${submissionId}`, updatePatch);
+      batch.update(subRef, updatePatch);
+    } else {
+      const createPayload = {
+        id: current.id,
+        studentDocId: current.studentDocId || `${current.className}_${Number(current.studentId) || 1}`,
+        studentId: Math.max(1, Math.round(Number(current.studentId) || 1)),
+        gradeLevel: normalizeGradeLevel(current.gradeLevel, inferGradeLevelFromClassName(current.className)),
+        className: normalizeClassCode(current.className),
+        studentName: clampStr(current.studentName, 170),
+        examId: current.examId,
+        examTitle: clampStr(current.examTitle, 380),
+        status: 'awaiting_confirmation',
+        progressStep: 4,
+        progressMessage: clampStr(progressMessage, 500),
+        submittedAt: clampStr(current.submittedAt || nowIso, 64),
+        durationUsedSec: Math.max(0, Math.min(86400, Number(current.durationUsedSec) || 0)),
+        typedAnswers: sanitizeTypedAnswers(current.typedAnswers),
+        images: Array.isArray(current.images) ? current.images : [],
+        ocrResult: nextOcrResult,
+        aiResult,
+        teacherAdjustedResult: null,
+        aiScores,
+        officialScores: { reading: 0, paragraph: 0, essay: 0, total: 0 },
+        confirmedBy: null,
+        confirmedAt: null,
+        adjustmentReason: null,
+        errorMessage: null,
+        aiRetryPending: false,
+        aiRetryCount: 0,
+        nextAiRetryAt: null,
+        lastAiRetryAt: null,
+        pendingImageCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      assertCleanFirestoreSubmissionPayload(`submissions/${submissionId}`, createPayload);
+      batch.set(subRef, createPayload);
+    }
+
+    if (lookupRef && lookupSnap?.exists() && lookupSnap.data()?.status !== 'confirmed') {
+      batch.update(lookupRef, {
+        submissionId,
+        status: 'awaiting_confirmation',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    savedToFirestore = true;
+  } catch (err) {
+    console.warn('Could not save AI draft to Firestore:', err);
+  }
+
+  invalidateAdminSubmissionsCache();
+
+  if (!savedToDrive && !savedToFirestore) {
+    throw new Error('Không thể lưu điểm AI tạm vào Google Drive hoặc Firebase.');
+  }
+
+  return {
+    ok: true,
+    savedTo: savedToDrive && savedToFirestore ? 'both' : savedToDrive ? 'google_drive' : 'firestore',
+  };
 }
 
 export interface ExamImageStorageSummary {

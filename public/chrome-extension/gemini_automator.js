@@ -830,18 +830,23 @@
       let autoFollowUpSent = false;
       let noJsonWarningShown = false;
       const waitReplyStartMs = Date.now();
-      const MAX_GEMINI_REPLY_WAIT_MS = 90000;
+      const BASE_GEMINI_REPLY_WAIT_MS = 240000; // 4 phút chờ cơ bản cho bài viết tay nhiều trang
+      const HARD_MAX_GEMINI_WAIT_MS = 330000; // Tối đa 5,5 phút nếu Gemini vẫn đang trả lời / xuất JSON
+      const FOLLOW_UP_GRACE_MS = 90000; // Gia hạn thêm 90 giây sau khi nhắc xuất JSON
+      let activeDeadlineMs = waitReplyStartMs + BASE_GEMINI_REPLY_WAIT_MS;
+      let lastGrowthExtendMs = 0;
 
       while (!cancelled) {
-        if (Date.now() - waitReplyStartMs >= MAX_GEMINI_REPLY_WAIT_MS) {
+        const nowMs = Date.now();
+        if (nowMs >= activeDeadlineMs) {
           await safeSendMessage({
             type: 'GEMINI_JOB_ERROR',
             jobId: job.jobId,
             error:
-              'Quá 90 giây nhưng chưa nhận được JSON điểm từ Google Gemini. Cô/thầy bấm "Thử chấm lại" bên trang web nhé!',
+              'Quá thời gian chờ (tối đa ~5 phút) nhưng chưa nhận được JSON điểm từ Google Gemini. Cô/thầy bấm "Thử chấm lại" bên trang web nhé!',
           });
           showOverlay(
-            'Quá 90 giây chờ phản hồi từ Gemini. Đã báo lỗi về trang chấm bài để cô/thầy thử lại.',
+            'Quá thời gian chờ phản hồi từ Gemini. Đã báo lỗi về trang chấm bài để cô/thầy thử lại.',
             { title: 'Hết thời gian chờ', cancelLabel: 'Đóng', onCancel: () => removeOverlay() }
           );
           return;
@@ -855,10 +860,31 @@
         const latestText = (collectTextDeep(latestEl) || latestEl?.innerText || '').trim();
         const streaming = isGeminiStreaming();
 
-        if (latestText && latestText === lastSnapshot) stableTextTicks += 1;
-        else {
+        if (latestText && latestText === lastSnapshot) {
+          stableTextTicks += 1;
+        } else {
           lastSnapshot = latestText;
           stableTextTicks = 0;
+          // Gemini is still actively producing output: extend deadline slightly while below hard cap
+          const tickNow = Date.now();
+          if (
+            latestText.length > 0 &&
+            activeDeadlineMs - tickNow < 45000 &&
+            tickNow - lastGrowthExtendMs > 10000
+          ) {
+            activeDeadlineMs = Math.min(
+              waitReplyStartMs + HARD_MAX_GEMINI_WAIT_MS,
+              activeDeadlineMs + 30000
+            );
+            lastGrowthExtendMs = tickNow;
+          }
+        }
+
+        if (streaming && activeDeadlineMs - Date.now() < 30000) {
+          activeDeadlineMs = Math.min(
+            waitReplyStartMs + HARD_MAX_GEMINI_WAIT_MS,
+            Date.now() + 30000
+          );
         }
 
         if (latestText.length > 30 && !streaming && stableTextTicks >= 3) {
@@ -871,6 +897,10 @@
           if (!autoFollowUpSent && stableTextTicks >= 5) {
             autoFollowUpSent = true;
             stableTextTicks = 0;
+            activeDeadlineMs = Math.min(
+              waitReplyStartMs + HARD_MAX_GEMINI_WAIT_MS,
+              Math.max(activeDeadlineMs, Date.now() + FOLLOW_UP_GRACE_MS)
+            );
             showOverlay('Gemini đã chấm xong, đang tự động yêu cầu xuất khối JSON về sổ điểm...', {
               onCancel,
             });
@@ -938,7 +968,7 @@
       if (res?.ok && res.job) {
         clearInterval(probeTimer);
         void runAutomation(res.job);
-      } else if (res?.alreadyClaimed || attempts >= 60) {
+      } else if (res?.alreadyClaimed || attempts >= 80) {
         clearInterval(probeTimer);
       }
     });

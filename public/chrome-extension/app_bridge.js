@@ -2,7 +2,7 @@
   if (window.__NGUVAN_APP_BRIDGE_INSTALLED__) return;
   window.__NGUVAN_APP_BRIDGE_INSTALLED__ = true;
 
-  const EXT_VERSION = '2.3.0';
+  const EXT_VERSION = '2.3.1';
   const OWNER_EXT_ATTR = 'data-nguvan-owner-ext-id';
   const JOB_CLAIM_ATTR = 'data-nguvan-job-claim';
   const DEFAULT_SKILL = '@cham-ngu-van-thcs';

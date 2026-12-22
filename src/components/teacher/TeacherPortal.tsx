@@ -28,15 +28,19 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { AnalyticsSummary, ClassInfo, IntegrityReport, TeacherExam } from '../../types.ts';
-import { GRADE_LEVELS } from '../../types.ts';
+import type { AnalyticsSummary, ClassInfo, IntegrityReport, SubmissionDetail, TeacherExam } from '../../types.ts';
+import { GRADE_LEVELS, QUESTION_DEFINITIONS } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
 import {
   auditEmptyImageSubmissionsAdminFirestore,
   autoPurgeExpiredPendingImagesFirestore,
   checkLocalSeedAvailable,
+  confirmSubmissionAdminFirestore,
   getExamImageStorageStatsFirestore,
+  getSubmissionDetailAdminFirestore,
   purgeExamPendingImagesAdminFirestore,
+  saveAiDraftAdminFirestore,
+  saveGradingPdfMetaAdminFirestore,
   syncDriveGradesToFirestoreAdminFirestore,
   syncLocalSqliteSeedToFirestore,
   syncSheetsFallbackToFirestoreAdminFirestore,
@@ -46,25 +50,45 @@ import {
 import {
   DEFAULT_DRIVE_SCRIPT_URL,
   DRIVE_ROOT_FOLDER_NAME,
+  fetchFileFromDriveViaAppsScript,
   getEffectiveDriveScriptUrl,
   GOOGLE_APPS_SCRIPT_CODE,
+  isDriveStorageConfigured,
   pingGoogleDriveAppsScript,
   sanitizeDriveScriptUrl,
   saveLocalDriveScriptUrlOverride,
+  uploadGradingPdfToDriveViaAppsScript,
 } from '../../lib/driveStorage.ts';
-import { deleteCachedGradingPdf, formatVnDateTime, formatVnScore } from '../../lib/draftDb.ts';
 import {
+  deleteCachedGradingPdf,
+  formatVnDateTime,
+  formatVnScore,
+  getCachedGradingPdf,
+  saveCachedGradingPdf,
+} from '../../lib/draftDb.ts';
+import {
+  blobToDataUrl,
+  buildSubmissionGradingPdf,
   copyTextToClipboard,
   DEFAULT_GEMINI_GEM_URL,
   DEFAULT_GEMINI_SKILL_COMMAND,
   downloadChromeExtensionZip,
+  extractIntegrityAlert,
   GEMINI_CUSTOM_GEM_SKILL,
   getSavedGeminiGemUrl,
   getSavedGeminiSkillCommand,
+  parseGeminiManualResultJson,
   probeGeminiExtension,
   saveGeminiGemUrl,
   saveGeminiSkillCommand,
+  type SubmissionPdfPackageResult,
 } from '../../lib/geminiManualBridge.ts';
+import {
+  BatchQueuePanel,
+  BulkConfirmModal,
+  type BatchQueueItem,
+  type BulkConfirmCandidate,
+} from './BatchGradingPanel.tsx';
 import { TeacherDataImportTab } from './TeacherDataImportTab.tsx';
 import { TeacherGradebookTab } from './TeacherGradebookTab.tsx';
 import { TeacherSubmissionReviewModal } from './TeacherSubmissionReviewModal.tsx';
@@ -277,6 +301,34 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [cleanupDeleting, setCleanupDeleting] = useState(false);
   const [cleanupProgress, setCleanupProgress] = useState<{ done: number; total: number } | null>(null);
   const [cleanupErr, setCleanupErr] = useState<string | null>(null);
+
+  // Sequential AI grading queue & bulk confirm state
+  const [selectedSubIds, setSelectedSubIds] = useState<Set<string>>(new Set());
+  const [queueItems, setQueueItems] = useState<BatchQueueItem[]>([]);
+  const [queueRunning, setQueueRunning] = useState(false);
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [queueExpanded, setQueueExpanded] = useState(true);
+  const queuePausedRef = useRef(false);
+  const queueStoppedRef = useRef(false);
+  const queueSkipResolverRef = useRef<(() => void) | null>(null);
+  const preferredExtIdRef = useRef<string | null>(null);
+  const extVersionRef = useRef<string | null>(null);
+  const hasV2ExtRef = useRef(false);
+  const pendingExtJobRef = useRef<{
+    jobId: string;
+    submissionId: string;
+    resolve: (rawText: string) => void;
+    reject: (err: Error) => void;
+    startTimer: number | null;
+    totalTimer: number | null;
+  } | null>(null);
+
+  const [showBulkConfirmModal, setShowBulkConfirmModal] = useState(false);
+  const [bulkConfirmCandidates, setBulkConfirmCandidates] = useState<BulkConfirmCandidate[]>([]);
+  const [bulkConfirmSelectedIds, setBulkConfirmSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkConfirming, setBulkConfirming] = useState(false);
+  const [bulkConfirmProgress, setBulkConfirmProgress] = useState<{ done: number; total: number } | null>(null);
+  const [quickConfirmingId, setQuickConfirmingId] = useState<string | null>(null);
 
   const unmountedRef = useRef(false);
 
@@ -642,6 +694,509 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
 
   const classes = dashboard?.integrity.classes || [];
 
+  // Listen to single Chrome extension responses for the sequential AI grading queue
+  useEffect(() => {
+    const clearPendingTimers = () => {
+      const pending = pendingExtJobRef.current;
+      if (!pending) return;
+      if (pending.startTimer !== null) window.clearTimeout(pending.startTimer);
+      if (pending.totalTimer !== null) window.clearTimeout(pending.totalTimer);
+      pending.startTimer = null;
+      pending.totalTimer = null;
+    };
+
+    const onExtMsg = (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const d = event.data;
+      if (!d || typeof d !== 'object' || d.source !== 'NGU_VAN_EXT') return;
+
+      if (d.type === 'EXTENSION_READY') {
+        setExtensionReady(true);
+        const ver = typeof d.version === 'string' && d.version ? d.version : null;
+        const extId = typeof d.extId === 'string' && d.extId ? d.extId : null;
+        if (d.protocol === 'v2' && extId) {
+          hasV2ExtRef.current = true;
+          if (!preferredExtIdRef.current) preferredExtIdRef.current = extId;
+        }
+        if (ver) {
+          const cur = extVersionRef.current;
+          if (!cur || cur.localeCompare(ver, undefined, { numeric: true }) < 0) {
+            extVersionRef.current = ver;
+            if (d.protocol === 'v2' && extId) preferredExtIdRef.current = extId;
+          }
+        }
+        return;
+      }
+
+      if (d.type === 'EXTENSION_STALE') {
+        setExtensionReady(false);
+        return;
+      }
+
+      const pending = pendingExtJobRef.current;
+      if (!pending) return;
+
+      if (d.type === 'JOB_STARTED' && (!d.jobId || d.jobId === pending.jobId)) {
+        if (pending.startTimer !== null) {
+          window.clearTimeout(pending.startTimer);
+          pending.startTimer = null;
+        }
+        return;
+      }
+
+      if (
+        d.type === 'JOB_START_FAILED' &&
+        (!d.jobId || d.jobId === pending.jobId)
+      ) {
+        clearPendingTimers();
+        pendingExtJobRef.current = null;
+        pending.reject(new Error(d.error || 'Tiện ích Chrome không khởi động được.'));
+        return;
+      }
+
+      if (
+        (d.type === 'GEMINI_SKILL_ERROR' || d.type === 'GEMINI_JOB_ERROR') &&
+        (d.submissionId === pending.submissionId || d.jobId === pending.jobId)
+      ) {
+        clearPendingTimers();
+        pendingExtJobRef.current = null;
+        pending.reject(new Error(d.error || 'Tác vụ chấm trên Gemini đã dừng hoặc quá thời gian.'));
+        return;
+      }
+
+      if (
+        (d.type === 'GEMINI_SKILL_RESULT' || d.type === 'GEMINI_RESULT_READY') &&
+        (d.submissionId === pending.submissionId || d.jobId === pending.jobId)
+      ) {
+        clearPendingTimers();
+        pendingExtJobRef.current = null;
+        pending.resolve(String(d.rawText || ''));
+      }
+    };
+
+    window.addEventListener('message', onExtMsg);
+    return () => {
+      window.removeEventListener('message', onExtMsg);
+      clearPendingTimers();
+    };
+  }, []);
+
+  // Keep selectedSubIds trimmed to visible submission rows when filters change
+  useEffect(() => {
+    setSelectedSubIds((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(submissions.map((s) => s.id));
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [submissions]);
+
+  const ungradedListForDashboard = dashboard?.ungradedSubmissions || [];
+  const dashPendingAiRows = useMemo(
+    () =>
+      ungradedListForDashboard.filter(
+        (s) => s.status !== 'confirmed' && s.ai_score_total === null
+      ),
+    [ungradedListForDashboard]
+  );
+  const dashReadyToConfirmRows = useMemo(
+    () =>
+      ungradedListForDashboard.filter(
+        (s) => s.status !== 'confirmed' && s.ai_score_total !== null
+      ),
+    [ungradedListForDashboard]
+  );
+
+  const subPendingAiRows = useMemo(() => {
+    const base =
+      selectedSubIds.size > 0
+        ? submissions.filter((s) => selectedSubIds.has(s.id))
+        : submissions;
+    return base.filter((s) => s.status !== 'confirmed' && s.ai_score_total === null);
+  }, [submissions, selectedSubIds]);
+
+  const subReadyToConfirmRows = useMemo(() => {
+    const base =
+      selectedSubIds.size > 0
+        ? submissions.filter((s) => selectedSubIds.has(s.id))
+        : submissions;
+    return base.filter((s) => s.status !== 'confirmed' && s.ai_score_total !== null);
+  }, [submissions, selectedSubIds]);
+
+  const subSelectableIds = useMemo(
+    () => submissions.filter((s) => s.status !== 'confirmed').map((s) => s.id),
+    [submissions]
+  );
+
+  async function prepareGradingPdfForQueue(
+    subDetail: SubmissionDetail
+  ): Promise<SubmissionPdfPackageResult> {
+    const imgKey = (subDetail.images || [])
+      .map((img) => `${img.id}:${img.driveFileId || img.url || 'missing'}`)
+      .join('|');
+    const cacheSig = `${subDetail.submittedAt || ''}:${subDetail.images.length}:${subDetail.pdfFileId || ''}:${imgKey}`;
+
+    const cached = await getCachedGradingPdf(subDetail.id, cacheSig);
+    if (cached) {
+      return {
+        blob: cached.blob,
+        dataUrl: cached.dataUrl,
+        fileName: cached.fileName,
+        totalPages: cached.totalPages,
+        photoPageCount: cached.photoPageCount,
+        studentPdfPageCount: cached.studentPdfPageCount,
+        rotatedCount: cached.rotatedCount,
+        croppedBlankPercent: cached.croppedBlankPercent,
+        byteSize: cached.byteSize,
+      };
+    }
+
+    const existingDrivePdfId = subDetail.gradingPdf?.fileId || subDetail.pdfFileId || null;
+    if (existingDrivePdfId && isDriveStorageConfigured()) {
+      try {
+        const fetched = await fetchFileFromDriveViaAppsScript(existingDrivePdfId);
+        const dataUrl = await blobToDataUrl(fetched.blob);
+        const fallbackName =
+          subDetail.gradingPdf?.fileName ||
+          `${subDetail.className}_${subDetail.studentName.replace(/\s+/g, '_')}_tron_bo_bai_lam.pdf`;
+        const drivePkg: SubmissionPdfPackageResult = {
+          blob: fetched.blob,
+          dataUrl,
+          fileName: fetched.fileName || fallbackName,
+          totalPages: subDetail.images.length + 1,
+          photoPageCount: subDetail.images.length,
+          studentPdfPageCount: 0,
+          rotatedCount: 0,
+          croppedBlankPercent: 0,
+          byteSize: fetched.blob.size,
+        };
+        void saveCachedGradingPdf({ submissionId: subDetail.id, signature: cacheSig, ...drivePkg, cachedAt: Date.now() });
+        return drivePkg;
+      } catch {
+        // Fallback to building fresh PDF
+      }
+    }
+
+    const freshPkg = await buildSubmissionGradingPdf(subDetail, token);
+    void saveCachedGradingPdf({ submissionId: subDetail.id, signature: cacheSig, ...freshPkg, cachedAt: Date.now() });
+    if (isDriveStorageConfigured()) {
+      void uploadGradingPdfToDriveViaAppsScript({
+        blob: freshPkg.blob,
+        fileName: freshPkg.fileName,
+        className: subDetail.className,
+        examId: subDetail.examId,
+        examName: subDetail.examTitle,
+        studentName: subDetail.studentName,
+        submissionId: subDetail.id,
+      })
+        .then((meta) => saveGradingPdfMetaAdminFirestore(subDetail.id, meta))
+        .catch(() => {});
+    }
+    return freshPkg;
+  }
+
+  function dispatchQueueJobToExtension(
+    subDetail: SubmissionDetail,
+    pdfPkg: SubmissionPdfPackageResult,
+    expectedMaxScore: number,
+    skillCmd: string
+  ): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const jobId = `batch_${subDetail.id}_${Date.now()}`;
+      const startTimer = window.setTimeout(() => {
+        const cur = pendingExtJobRef.current;
+        if (cur && cur.jobId === jobId) {
+          if (cur.totalTimer !== null) window.clearTimeout(cur.totalTimer);
+          pendingExtJobRef.current = null;
+          reject(new Error('Tiện ích Chrome không phản hồi mở tab Gemini (thử bấm F5 lại trang web).'));
+        }
+      }, 25000);
+      const totalTimer = window.setTimeout(() => {
+        const cur = pendingExtJobRef.current;
+        if (cur && cur.jobId === jobId) {
+          if (cur.startTimer !== null) window.clearTimeout(cur.startTimer);
+          pendingExtJobRef.current = null;
+          reject(new Error('Quá 6 phút chờ phản hồi JSON từ Google Gemini.'));
+        }
+      }, 360000);
+
+      pendingExtJobRef.current = {
+        jobId,
+        submissionId: subDetail.id,
+        resolve,
+        reject,
+        startTimer,
+        totalTimer,
+      };
+      queueSkipResolverRef.current = () => {
+        const cur = pendingExtJobRef.current;
+        if (cur && cur.jobId === jobId) {
+          if (cur.startTimer !== null) window.clearTimeout(cur.startTimer);
+          if (cur.totalTimer !== null) window.clearTimeout(cur.totalTimer);
+          pendingExtJobRef.current = null;
+          reject(new Error('__SKIPPED_BY_TEACHER__'));
+        }
+      };
+
+      const useV2 = hasV2ExtRef.current && Boolean(preferredExtIdRef.current);
+      window.postMessage(
+        {
+          source: 'NGU_VAN_APP',
+          type: useV2 ? 'START_GEMINI_SKILL_GRADE_V2' : 'START_GEMINI_SKILL_GRADE',
+          targetExtId: useV2 ? preferredExtIdRef.current || undefined : undefined,
+          jobId,
+          submissionId: subDetail.id,
+          studentName: subDetail.studentName,
+          className: subDetail.className,
+          examTitle: subDetail.examTitle,
+          expectedMaxScore,
+          pdfUrl: subDetail.gradingPdf?.viewUrl || subDetail.gradingPdf?.url || subDetail.pdfUrl || '',
+          geminiUrl: getSavedGeminiGemUrl(),
+          skillCommand: skillCmd,
+          fileDataUrl: pdfPkg.dataUrl,
+          fileName: pdfPkg.fileName,
+          fileMimeType: 'application/pdf',
+        },
+        '*'
+      );
+    });
+  }
+
+  async function runBatchQueue(seedItems: BatchQueueItem[]) {
+    if (queueRunning || seedItems.length === 0) return;
+
+    const extOk = extensionReady ? true : await probeGeminiExtension(1200);
+    setExtensionReady(extOk);
+    if (!extOk) {
+      setPortalNotice(
+        'Chưa phát hiện Tiện ích Chrome v2.3.1 để chạy hàng đợi AI chấm tự động. Cô/thầy cài tiện ích (hoặc bấm F5 nếu vừa cài) rồi bấm lại "AI chấm tất cả".'
+      );
+      return;
+    }
+
+    const skillCmd = getSavedGeminiSkillCommand();
+    queueStoppedRef.current = false;
+    queuePausedRef.current = false;
+    setQueuePaused(false);
+    setQueueExpanded(true);
+    setQueueItems(seedItems);
+    setQueueRunning(true);
+
+    const patchItem = (id: string, patch: Partial<BatchQueueItem>) => {
+      setQueueItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+    };
+
+    try {
+      for (let i = 0; i < seedItems.length; i++) {
+        if (queueStoppedRef.current || unmountedRef.current) break;
+
+        while (queuePausedRef.current && !queueStoppedRef.current && !unmountedRef.current) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        if (queueStoppedRef.current || unmountedRef.current) break;
+
+        const target = seedItems[i];
+        patchItem(target.id, { state: 'preparing_pdf', note: undefined });
+
+        try {
+          const detailRes = await getSubmissionDetailAdminFirestore(target.id);
+          const subDetail = detailRes.submission;
+
+          if (subDetail.status === 'confirmed') {
+            patchItem(target.id, { state: 'skipped', note: 'Bài này đã được xác nhận điểm chính thức.' });
+            continue;
+          }
+
+          const usableAttachments = (subDetail.images || []).filter(
+            (img) =>
+              (img.mimeType.startsWith('image/') || img.mimeType === 'application/pdf') &&
+              (Boolean(img.url) || Boolean(img.driveFileId))
+          );
+          if (subDetail.images.length > 0 && usableAttachments.length === 0) {
+            patchItem(target.id, {
+              state: 'skipped',
+              note: `Thiếu ảnh thật (${subDetail.images.length} khung ảnh rỗng) — nên yêu cầu HS nộp lại.`,
+            });
+            continue;
+          }
+
+          const pdfPkg = await prepareGradingPdfForQueue(subDetail);
+          if (queueStoppedRef.current || unmountedRef.current) break;
+
+          const expectedMax =
+            QUESTION_DEFINITIONS.reduce((sum, q) => sum + (Number(q.defaultMaxScore) || 0), 0) || 10;
+
+          patchItem(target.id, { state: 'grading', note: `Đang gửi PDF ${pdfPkg.totalPages} trang sang ${skillCmd}...` });
+
+          const rawReply = await dispatchQueueJobToExtension(subDetail, pdfPkg, expectedMax, skillCmd);
+
+          patchItem(target.id, { state: 'saving', note: 'Đang kiểm tra JSON và lưu nháp điểm...' });
+
+          const parsed = parseGeminiManualResultJson(rawReply, expectedMax);
+          const alertInfo = extractIntegrityAlert({
+            ocrWarnings: parsed.ocrWarnings,
+            mistakes: parsed.summary.mistakes,
+            questionImprovements: parsed.questions.map((q) => q.improvements),
+          });
+
+          await saveAiDraftAdminFirestore(subDetail.id, {
+            questions: parsed.questions,
+            summary: parsed.summary,
+            scores: parsed.scores,
+            ocrWarnings: parsed.ocrWarnings,
+            skillCommand: skillCmd,
+          });
+
+          patchItem(target.id, {
+            state: 'done',
+            scoreTotal: parsed.scores.total,
+            maxTotal: parsed.maxScores.total,
+            hasAlert: alertInfo.hasAlert,
+            note: alertInfo.hasAlert
+              ? alertInfo.shortLabel
+              : parsed.ocrWarnings.length > 0
+                ? parsed.ocrWarnings.join(' | ')
+                : 'Đã lưu nháp điểm, sẵn sàng xác nhận.',
+          });
+
+          // Refresh live tables so teachers can confirm individually even while queue continues
+          void refreshCore();
+          if (activeTab === 'submissions') void loadSubmissions();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Lỗi không xác định khi chấm bài.';
+          if (msg === '__SKIPPED_BY_TEACHER__') {
+            patchItem(target.id, { state: 'skipped', note: 'Giáo viên đã bỏ qua bài này.' });
+          } else {
+            patchItem(target.id, { state: 'error', note: msg });
+          }
+        } finally {
+          queueSkipResolverRef.current = null;
+        }
+
+        // Cooldown between submissions so Gemini resets cleanly before opening the next paper
+        if (i < seedItems.length - 1 && !queueStoppedRef.current && !unmountedRef.current) {
+          patchItem(seedItems[i + 1].id, {
+            note: 'Chờ vài giây để Gemini ổn định rồi tự chuyển sang chấm...',
+          });
+          for (let step = 0; step < 8; step++) {
+            if (queueStoppedRef.current || unmountedRef.current) break;
+            await new Promise((r) => setTimeout(r, 500));
+          }
+        }
+      }
+    } finally {
+      queueSkipResolverRef.current = null;
+      setQueueRunning(false);
+      setQueuePaused(false);
+      queuePausedRef.current = false;
+      void refreshCore();
+      void loadSubmissions();
+      setGradebookRefreshNonce((p) => p + 1);
+    }
+  }
+
+  function handleStartBatchAiFromRows(
+    rows: Array<{ id: string; student_name: string; class_name: string; exam_title: string }>
+  ) {
+    if (rows.length === 0) return;
+    const seed: BatchQueueItem[] = rows.map((r) => ({
+      id: r.id,
+      studentName: r.student_name,
+      className: r.class_name,
+      examTitle: r.exam_title,
+      state: 'queued',
+    }));
+    void runBatchQueue(seed);
+  }
+
+  function handleRetryFailedQueueItems() {
+    const failed = queueItems.filter((it) => it.state === 'error');
+    if (failed.length === 0) return;
+    void runBatchQueue(failed.map((it) => ({ ...it, state: 'queued', note: undefined })));
+  }
+
+  function openBulkConfirmModal(
+    rows: Array<{
+      id: string;
+      student_name: string;
+      class_name: string;
+      exam_title: string;
+      ai_score_total: number | null;
+      has_ai_alert?: boolean;
+      integrity_alert_label?: string | null;
+    }>
+  ) {
+    const candidates: BulkConfirmCandidate[] = rows
+      .filter((r) => r.ai_score_total !== null)
+      .map((r) => ({
+        id: r.id,
+        studentName: r.student_name,
+        className: r.class_name,
+        examTitle: r.exam_title,
+        aiScoreTotal: r.ai_score_total as number,
+        hasAiAlert: Boolean(r.has_ai_alert),
+        alertLabel: r.integrity_alert_label,
+      }));
+    if (candidates.length === 0) return;
+    setBulkConfirmCandidates(candidates);
+    // Pre-uncheck flagged AI/violation submissions so teachers manually review them first
+    setBulkConfirmSelectedIds(
+      new Set(candidates.filter((c) => !c.hasAiAlert).map((c) => c.id))
+    );
+    setBulkConfirmProgress(null);
+    setShowBulkConfirmModal(true);
+  }
+
+  async function handleExecuteBulkConfirm() {
+    const ids = Array.from(bulkConfirmSelectedIds);
+    if (ids.length === 0) return;
+    setBulkConfirming(true);
+    setBulkConfirmProgress({ done: 0, total: ids.length });
+    let okCount = 0;
+    let errCount = 0;
+    for (let i = 0; i < ids.length; i++) {
+      try {
+        await confirmSubmissionAdminFirestore(ids[i], {
+          adjustmentReason: 'Giáo viên xác nhận đồng loạt từ điểm AI tạm',
+        });
+        okCount++;
+      } catch {
+        errCount++;
+      }
+      setBulkConfirmProgress({ done: i + 1, total: ids.length });
+    }
+    setBulkConfirming(false);
+    setShowBulkConfirmModal(false);
+    setBulkConfirmProgress(null);
+    setSelectedSubIds(new Set());
+    setPortalNotice(
+      errCount === 0
+        ? `Đã xác nhận đồng loạt thành công ${okCount} bài điểm chính thức (đồng bộ cả Google Drive và Firebase).`
+        : `Đã xác nhận ${okCount} bài (${errCount} bài lỗi). Cô/thầy kiểm tra lại các bài còn chờ.`
+    );
+    setGradebookRefreshNonce((p) => p + 1);
+    await Promise.all([refreshCore(), loadSubmissions(), loadExamImageStats()]);
+  }
+
+  async function handleQuickConfirmSingle(submissionId: string) {
+    setQuickConfirmingId(submissionId);
+    try {
+      await confirmSubmissionAdminFirestore(submissionId, {
+        adjustmentReason: 'Giáo viên xác nhận nhanh từ điểm AI tạm',
+      });
+      setPortalNotice('Đã xác nhận điểm chính thức và đồng bộ lên Google Drive & Firebase.');
+      setGradebookRefreshNonce((p) => p + 1);
+      await Promise.all([refreshCore(), loadSubmissions()]);
+    } catch (err) {
+      setPortalNotice(err instanceof Error ? err.message : 'Không thể xác nhận điểm.');
+    } finally {
+      setQuickConfirmingId(null);
+    }
+  }
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
       {/* Teacher Sub-Header & Navigation */}
@@ -733,6 +1288,33 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
+
+      {queueItems.length > 0 && (
+        <BatchQueuePanel
+          items={queueItems}
+          running={queueRunning}
+          paused={queuePaused}
+          expanded={queueExpanded}
+          onToggleExpand={() => setQueueExpanded((p) => !p)}
+          onTogglePause={() => {
+            const next = !queuePausedRef.current;
+            queuePausedRef.current = next;
+            setQueuePaused(next);
+          }}
+          onSkipCurrent={() => {
+            queueSkipResolverRef.current?.();
+          }}
+          onStop={() => {
+            queueStoppedRef.current = true;
+            queuePausedRef.current = false;
+            setQueuePaused(false);
+            queueSkipResolverRef.current?.();
+          }}
+          onRetryFailed={handleRetryFailedQueueItems}
+          onOpenSubmission={(id) => setReviewingSubmissionId(id)}
+          onClose={() => setQueueItems([])}
+        />
       )}
 
       {/* TAB 1: DASHBOARD (Section L1) */}
@@ -861,6 +1443,32 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {dashPendingAiRows.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={queueRunning}
+                      onClick={() => handleStartBatchAiFromRows(dashPendingAiRows)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                    >
+                      {queueRunning ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-4 h-4" />
+                      )}
+                      <span>AI chấm tất cả ({dashPendingAiRows.length})</span>
+                    </button>
+                  )}
+                  {dashReadyToConfirmRows.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={bulkConfirming}
+                      onClick={() => openBulkConfirmModal(dashReadyToConfirmRows)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>Xác nhận đồng loạt ({dashReadyToConfirmRows.length})</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -870,7 +1478,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs sm:text-sm font-bold whitespace-nowrap cursor-pointer"
                   >
                     <BookOpenCheck className="w-4 h-4" />
-                    <span>Xem tất cả bài chưa chấm ({ungradedCount})</span>
+                    <span>Xem tất cả ({ungradedCount})</span>
                   </button>
                 </div>
               </div>
@@ -922,14 +1530,36 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                           </div>
                         </td>
                         <td className="py-3 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => setReviewingSubmissionId(item.id)}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
-                          >
-                            <BookOpenCheck className="w-3.5 h-3.5" />
-                            <span>Chấm bài ngay</span>
-                          </button>
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            {item.ai_score_total !== null && (
+                              <span className="px-2 py-1 rounded-lg bg-blue-50 border border-blue-200 text-blue-900 font-mono text-xs font-bold tabular-nums">
+                                AI: {formatVnScore(item.ai_score_total)}
+                              </span>
+                            )}
+                            {item.ai_score_total !== null && !item.has_ai_alert && (
+                              <button
+                                type="button"
+                                disabled={quickConfirmingId === item.id}
+                                onClick={() => void handleQuickConfirmSingle(item.id)}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                              >
+                                {quickConfirmingId === item.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Check className="w-3.5 h-3.5" />
+                                )}
+                                <span>Xác nhận</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setReviewingSubmissionId(item.id)}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                            >
+                              <BookOpenCheck className="w-3.5 h-3.5" />
+                              <span>{item.ai_score_total !== null ? 'Xem & sửa' : 'Chấm bài ngay'}</span>
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1151,6 +1781,40 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {subPendingAiRows.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={queueRunning}
+                    onClick={() => handleStartBatchAiFromRows(subPendingAiRows)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    {queueRunning ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {selectedSubIds.size > 0
+                        ? `AI chấm đã chọn (${subPendingAiRows.length})`
+                        : `AI chấm tất cả (${subPendingAiRows.length})`}
+                    </span>
+                  </button>
+                )}
+                {subReadyToConfirmRows.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={bulkConfirming}
+                    onClick={() => openBulkConfirmModal(subReadyToConfirmRows)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>
+                      {selectedSubIds.size > 0
+                        ? `Xác nhận đã chọn (${subReadyToConfirmRows.length})`
+                        : `Xác nhận đồng loạt (${subReadyToConfirmRows.length})`}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
@@ -1232,6 +1896,28 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 Nếu học sinh nộp vào giờ cao điểm khi Firestore quá tải, bài được ghi an toàn vào Google Sheets dự phòng.
               </p>
               <div className="flex flex-wrap items-center gap-2">
+                {subPendingAiRows.length > 0 && ungradedCount === 0 && (
+                  <button
+                    type="button"
+                    disabled={queueRunning}
+                    onClick={() => handleStartBatchAiFromRows(subPendingAiRows)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>AI chấm tất cả ({subPendingAiRows.length})</span>
+                  </button>
+                )}
+                {subReadyToConfirmRows.length > 0 && ungradedCount === 0 && (
+                  <button
+                    type="button"
+                    disabled={bulkConfirming}
+                    onClick={() => openBulkConfirmModal(subReadyToConfirmRows)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Xác nhận đồng loạt ({subReadyToConfirmRows.length})</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void openCleanupModal()}
@@ -1316,7 +2002,22 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
               <table className="w-full text-sm border-collapse">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                    <th className="py-3 px-4 text-center w-14 font-semibold">STT</th>
+                    <th className="py-3 px-3 text-center w-10">
+                      <input
+                        type="checkbox"
+                        aria-label="Chọn tất cả bài chưa xác nhận"
+                        checked={
+                          subSelectableIds.length > 0 &&
+                          subSelectableIds.every((id) => selectedSubIds.has(id))
+                        }
+                        onChange={(e) => {
+                          if (e.target.checked) setSelectedSubIds(new Set(subSelectableIds));
+                          else setSelectedSubIds(new Set());
+                        }}
+                        className="w-4 h-4 rounded border-slate-300"
+                      />
+                    </th>
+                    <th className="py-3 px-3 text-center w-12 font-semibold">STT</th>
                     <th className="py-3 px-4 text-left font-semibold">Họ tên</th>
                     <th className="py-3 px-4 text-left font-semibold">Lớp</th>
                     <th className="py-3 px-4 text-left font-semibold">Đề</th>
@@ -1329,7 +2030,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                 <tbody className="divide-y divide-slate-100">
                   {submissions.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-10 text-center text-slate-500">
+                      <td colSpan={9} className="py-10 text-center text-slate-500">
                         Không có bài nộp nào khớp bộ lọc.
                       </td>
                     </tr>
@@ -1347,7 +2048,25 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                                 : 'hover:bg-slate-50/70'
                           }
                         >
-                          <td className="py-3 px-4 text-center font-mono tabular-nums text-slate-500">
+                          <td className="py-3 px-3 text-center">
+                            {isUngraded && (
+                              <input
+                                type="checkbox"
+                                aria-label={`Chọn bài của ${s.student_name}`}
+                                checked={selectedSubIds.has(s.id)}
+                                onChange={(e) => {
+                                  setSelectedSubIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (e.target.checked) next.add(s.id);
+                                    else next.delete(s.id);
+                                    return next;
+                                  });
+                                }}
+                                className="w-4 h-4 rounded border-slate-300"
+                              />
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-center font-mono tabular-nums text-slate-500">
                             {idx + 1}
                           </td>
                           <td className="py-3 px-4 font-medium text-slate-900">{s.student_name}</td>
@@ -1379,6 +2098,21 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                           </td>
                           <td className="py-3 px-4 text-right">
                             <div className="inline-flex items-center justify-end gap-1.5">
+                              {isUngraded && s.ai_score_total !== null && !s.has_ai_alert && (
+                                <button
+                                  type="button"
+                                  disabled={quickConfirmingId === s.id}
+                                  onClick={() => void handleQuickConfirmSingle(s.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                                >
+                                  {quickConfirmingId === s.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Check className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Xác nhận</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => setReviewingSubmissionId(s.id)}
@@ -1389,7 +2123,11 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                                 }`}
                               >
                                 <BookOpenCheck className="w-3.5 h-3.5" />
-                                {isUngraded ? 'Chấm bài' : 'Xem lại'}
+                                {isUngraded
+                                  ? s.ai_score_total !== null
+                                    ? 'Xem & sửa'
+                                    : 'Chấm bài'
+                                  : 'Xem lại'}
                               </button>
                             </div>
                           </td>
@@ -1946,7 +2684,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                     void downloadChromeExtensionZip()
                       .then(() =>
                         setPortalNotice(
-                          'Đã tải gói nguvan_gemini_skill_extension.zip (v2.3.0). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa), xóa hết bản cũ trong chrome://extensions và chỉ giữ duy nhất v2.3.0.'
+                          'Đã tải gói nguvan_gemini_skill_extension.zip (v2.3.1). Hãy giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa), xóa hết bản cũ trong chrome://extensions và chỉ giữ duy nhất v2.3.1.'
                         )
                       )
                       .finally(() => setDownloadingExtZip(false));
@@ -2239,7 +2977,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
                       void downloadChromeExtensionZip()
                         .then(() =>
                           setGemSetupFeedback(
-                            'Đã tải nguvan_gemini_skill_extension.zip (v2.3.0)! Giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions xóa hết bản cũ -> chỉ giữ duy nhất v2.3.0 -> F5 trang này.'
+                            'Đã tải nguvan_gemini_skill_extension.zip (v2.3.1)! Giải nén vào thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions xóa hết bản cũ -> chỉ giữ duy nhất v2.3.1 -> F5 trang này.'
                           )
                         )
                         .catch((err) =>
@@ -2743,6 +3481,30 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
           </div>
         </div>
       )}
+
+      {/* Bulk Confirm Modal */}
+      <BulkConfirmModal
+        open={showBulkConfirmModal}
+        candidates={bulkConfirmCandidates}
+        selectedIds={bulkConfirmSelectedIds}
+        confirming={bulkConfirming}
+        progress={bulkConfirmProgress}
+        onToggleId={(id) => {
+          setBulkConfirmSelectedIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(id)) next.delete(id);
+            else next.add(id);
+            return next;
+          });
+        }}
+        onToggleAll={(checked) => {
+          setBulkConfirmSelectedIds(
+            checked ? new Set(bulkConfirmCandidates.map((c) => c.id)) : new Set()
+          );
+        }}
+        onExecute={() => void handleExecuteBulkConfirm()}
+        onClose={() => setShowBulkConfirmModal(false)}
+      />
 
       {/* Submission Review Modal */}
       {reviewingSubmissionId && (

@@ -1,4 +1,4 @@
-HƯỚNG DẪN CÀI ĐẶT TIỆN ÍCH CHROME v2.3.0 (CHỈ LÀM 1 LẦN, DÙNG LÂU DÀI)
+HƯỚNG DẪN CÀI ĐẶT TIỆN ÍCH CHROME v2.3.1 (CHỈ LÀM 1 LẦN, DÙNG LÂU DÀI)
 ==========================================================================
 
 NGUYÊN TẮC HOẠT ĐỘNG:
@@ -24,7 +24,7 @@ CÁC BƯỚC CÀI ĐẶT TRÊN GOOGLE CHROME:
 
 4. Bấm nút "Tải tiện ích đã giải nén" (Load unpacked) ở góc trên bên trái,
    chọn đúng thư mục đã giải nén ở Bước 1 (thư mục có chứa file manifest.json).
-   (QUAN TRỌNG: Xóa hết các bản cũ trước đó, chỉ giữ DUY NHẤT 1 tiện ích v2.3.0).
+   (QUAN TRỌNG: Xóa hết các bản cũ trước đó, chỉ giữ DUY NHẤT 1 tiện ích v2.3.1).
 
 5. Quay lại trang web Luyện tập Ngữ văn và bấm F5 tải lại trang.
    Khi chấm bài và bấm nút "AI chấm", hệ thống sẽ tự đóng gói 1 tệp PDF trọn bộ
@@ -33,4 +33,4 @@ CÁC BƯỚC CÀI ĐẶT TRÊN GOOGLE CHROME:
 
 Lưu ý khi dùng trên máy khác:
 - Đăng nhập sẵn Chrome vào https://gemini.google.com/app.
-- Chỉ cài duy nhất 1 bản tiện ích v2.3.0 trên mỗi hồ sơ Chrome.
+- Chỉ cài duy nhất 1 bản tiện ích v2.3.1 trên mỗi hồ sơ Chrome.

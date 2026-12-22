@@ -710,7 +710,7 @@ export function TeacherSubmissionReviewModal({
       const isOutdatedExt =
         isExtReady &&
         detectedVersion !== null &&
-        detectedVersion.localeCompare('2.3.0', undefined, { numeric: true }) < 0;
+        detectedVersion.localeCompare('2.3.1', undefined, { numeric: true }) < 0;
 
       const promptText = `${skillCommand} Hãy chấm bài làm trong tệp PDF đính kèm theo đúng Đề bài, Biểu điểm và trả về DUY NHẤT 1 khối \`\`\`json ... \`\`\`.`;
 
@@ -750,7 +750,7 @@ export function TeacherSubmissionReviewModal({
           canRetryAutoGrade: true,
           text: 'Tiện ích chưa phản hồi để mở tab Gemini (thường do vừa cập nhật/tải lại tiện ích). Cô/thầy bấm F5 tải lại trang web này rồi bấm lại "AI chấm" nhé!',
         });
-      }, 12000);
+      }, 25000);
 
       completionTimeoutRef.current = window.setTimeout(() => {
         completionTimeoutRef.current = null;
@@ -758,9 +758,9 @@ export function TeacherSubmissionReviewModal({
         setBridgeFeedback({
           tone: 'warning',
           canRetryAutoGrade: true,
-          text: 'Quá 90 giây nhưng chưa nhận được JSON điểm tự động từ Gemini (có thể Gemini đang trả lời chậm hoặc mất kết nối). Cô/thầy có thể bấm "Thử chấm lại" hoặc dán thủ công kết quả vào ô bên phải.',
+          text: 'Quá 6 phút nhưng chưa nhận được JSON điểm tự động từ Gemini (có thể Gemini đang trả lời chậm hoặc mất kết nối). Cô/thầy có thể bấm "Thử chấm lại" hoặc dán thủ công kết quả vào ô bên phải.',
         });
-      }, 90000);
+      }, 360000);
 
       lastDispatchAtRef.current = Date.now();
       const useV2Protocol = v2ResponderIdsRef.current.size > 0;
@@ -790,9 +790,9 @@ export function TeacherSubmissionReviewModal({
       );
 
       const outdatedNote = hasDuplicateLegacyExts
-        ? ' (Lưu ý: Đang bật nhiều bản Tiện ích cũ cùng lúc trong chrome://extensions — hãy xóa hết bản cũ và chỉ giữ duy nhất v2.3.0).'
+        ? ' (Lưu ý: Đang bật nhiều bản Tiện ích cũ cùng lúc trong chrome://extensions — hãy xóa hết bản cũ và chỉ giữ duy nhất v2.3.1).'
         : isOutdatedExt
-          ? ` (Gợi ý: Tiện ích đang ở bản ${detectedVersion}, có thể cập nhật lên v2.3.0 để đảm bảo chỉ dùng duy nhất 1 tiện ích và 1 skill).`
+          ? ` (Gợi ý: Tiện ích đang ở bản ${detectedVersion}, hãy cập nhật lên v2.3.1 để tăng thời gian chờ chấm bài dài và giữ duy nhất 1 tiện ích/1 skill).`
           : '';
 
       setBridgeFeedback({
@@ -821,7 +821,7 @@ export function TeacherSubmissionReviewModal({
       await downloadChromeExtensionZip();
       setBridgeFeedback({
         tone: 'info',
-        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.3.0). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa hết bản cũ -> chỉ giữ duy nhất v2.3.0 -> F5 lại trang này.',
+        text: 'Đã tải nguvan_gemini_skill_extension.zip (v2.3.1). Giải nén ra thư mục cố định (ví dụ D:\\NguVanExtension, KHÔNG xóa) -> mở chrome://extensions -> xóa hết bản cũ -> chỉ giữ duy nhất v2.3.1 -> F5 lại trang này.',
       });
     } catch (err) {
       setBridgeFeedback({
