@@ -8,6 +8,7 @@ import {
   type StudentDraft,
   type StudentReceiptRecord,
 } from './lib/draftDb.ts';
+import { startDriveSyncQueueAutoResume } from './lib/driveSyncQueue.ts';
 import { ExamWorkspace } from './components/student/ExamWorkspace.tsx';
 import { StudentHome } from './components/student/StudentHome.tsx';
 import { StudentResultView } from './components/student/StudentResultView.tsx';
@@ -69,6 +70,10 @@ export default function App() {
   useEffect(() => {
     void refreshLocalStudentStore();
   }, [refreshLocalStudentStore]);
+
+  useEffect(() => {
+    return startDriveSyncQueueAutoResume();
+  }, []);
 
   async function handleTeacherLogout() {
     try {

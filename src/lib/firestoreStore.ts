@@ -71,16 +71,34 @@ import {
   uploadImagesSequentiallyWithRetry,
   type DriveSubmissionRecord,
 } from './driveStorage.ts';
+import { enqueueDriveBackup, removeDriveBackupItem } from './driveSyncQueue.ts';
 
 const SCHOOL_NAME = 'Trường THCS Nam Cửa Việt';
 const SCHOOL_YEAR = '2026–2027';
 const LOOKUP_SYNC_THROTTLE_KEY = 'nguvan_last_lookup_sync_v1';
 const LOOKUP_SYNC_THROTTLE_MS = 6 * 60 * 60 * 1000; // 6 hours
-const ADMIN_SUBMISSIONS_CACHE_TTL_MS = 20 * 1000; // short 20s burst cache
+const ADMIN_SUBMISSIONS_CACHE_TTL_MS = 2 * 60 * 1000; // 2 min burst cache (updated in place on mutations)
 
 let adminSubmissionsMemCache: { expiresAt: number; rows: Array<FirestoreSubmissionDoc & { storageRepo?: 'google_drive' | 'firestore' | 'mixed' | 'none' }> } | null = null;
 function invalidateAdminSubmissionsCache() {
   adminSubmissionsMemCache = null;
+}
+function patchAdminSubmissionsCacheRow(
+  submissionId: string,
+  patch: Partial<FirestoreSubmissionDoc & { storageRepo?: 'google_drive' | 'firestore' | 'mixed' | 'none' }>
+) {
+  if (!adminSubmissionsMemCache) return;
+  const idx = adminSubmissionsMemCache.rows.findIndex((r) => r.id === submissionId);
+  if (idx >= 0) {
+    adminSubmissionsMemCache.rows[idx] = { ...adminSubmissionsMemCache.rows[idx], ...patch };
+    adminSubmissionsMemCache.expiresAt = Date.now() + ADMIN_SUBMISSIONS_CACHE_TTL_MS;
+  } else {
+    invalidateAdminSubmissionsCache();
+  }
+}
+function removeAdminSubmissionsCacheRow(submissionId: string) {
+  if (!adminSubmissionsMemCache) return;
+  adminSubmissionsMemCache.rows = adminSubmissionsMemCache.rows.filter((r) => r.id !== submissionId);
 }
 
 function resolveSubmissionStorageRepo(
@@ -1295,47 +1313,53 @@ export async function submitStudentSubmissionResilientFirestore(params: {
   // Validate strict no-base64 & < 200KB guard BEFORE touching Firestore
   assertCleanFirestoreSubmissionPayload(`submissions/${submissionId}`, docPayload);
 
-  // Mirror lightweight submission metadata onto Drive index as well (non-fatal)
-  let savedToDriveRepo = false;
-  if (driveEnabled) {
-    try {
-      savedToDriveRepo = await saveSubmissionToDriveViaAppsScript({
-        id: submissionId,
-        studentDocId,
-        studentId: safeStudentNumericId,
-        gradeLevel: gradeLevelVal,
-        className,
-        studentName: clampStr(studentData.fullName, 170),
-        examId: examData.id,
-        examTitle: clampStr(examData.title, 380),
-        status: 'needs_teacher_review',
-        progressStep: 5,
-        progressMessage: 'Đã nộp bài thành công, đang chờ giáo viên chấm điểm.',
-        submittedAt: nowIso,
-        durationUsedSec,
-        typedAnswers,
-        images: imagesMeta,
-        ocrResult: null,
-        aiResult: null,
-        teacherAdjustedResult: null,
-        aiScores: { reading: null, paragraph: null, essay: null, total: null },
-        officialScores: { reading: null, paragraph: null, essay: null, total: null },
-        confirmedBy: null,
-        confirmedAt: null,
-        adjustmentReason: null,
-        errorMessage: null,
-        storageRepo: 'google_drive',
-      });
-    } catch (driveMetaErr) {
-      console.warn('Could not save submission index to Google Drive:', driveMetaErr);
-    }
-  }
+  // 1. Write lightweight submission metadata to Firestore FIRST for fast student feedback
+  const driveBackupRecord: DriveSubmissionRecord = {
+    id: submissionId,
+    studentDocId,
+    studentId: safeStudentNumericId,
+    gradeLevel: gradeLevelVal,
+    className,
+    studentName: clampStr(studentData.fullName, 170),
+    examId: examData.id,
+    examTitle: clampStr(examData.title, 380),
+    status: 'needs_teacher_review',
+    progressStep: 5,
+    progressMessage: 'Đã nộp bài thành công, đang chờ giáo viên chấm điểm.',
+    submittedAt: nowIso,
+    durationUsedSec,
+    typedAnswers,
+    images: imagesMeta,
+    ocrResult: null,
+    aiResult: null,
+    teacherAdjustedResult: null,
+    aiScores: { reading: null, paragraph: null, essay: null, total: null },
+    officialScores: { reading: null, paragraph: null, essay: null, total: null },
+    confirmedBy: null,
+    confirmedAt: null,
+    adjustmentReason: null,
+    errorMessage: null,
+    storageRepo: 'google_drive',
+  };
 
   let savedToFirestore = false;
+  let savedToDriveRepo = false;
   try {
     await setDoc(doc(db, 'submissions', submissionId), docPayload);
     savedToFirestore = true;
+    // Queue lightweight JSON backup silently to Google Drive (non-blocking, auto-retries)
+    if (driveEnabled) {
+      enqueueDriveBackup({ kind: 'submission', submission: driveBackupRecord });
+    }
   } catch (err) {
+    // Rescue directly to Google Drive ONLY if Firestore write fails (quota / network)
+    if (driveEnabled) {
+      try {
+        savedToDriveRepo = await saveSubmissionToDriveViaAppsScript(driveBackupRecord);
+      } catch (driveMetaErr) {
+        console.warn('Could not save submission rescue index to Google Drive:', driveMetaErr);
+      }
+    }
     const backupExists = savedToSheetsFallback || savedToDriveRepo;
     if (!backupExists) {
       handleFirestoreError(err, OperationType.CREATE, `submissions/${submissionId}`);
@@ -1417,38 +1441,42 @@ export async function submitStudentExamFirestore(
 export async function getPublicSubmissionFirestore(
   submissionId: string
 ): Promise<{ submission: SubmissionDetail }> {
-  const [fsResult, driveResult] = await Promise.allSettled([
-    getDoc(doc(db, 'submissions', submissionId)),
-    isDriveStorageConfigured()
-      ? getSubmissionFromDriveViaAppsScript(submissionId)
-      : Promise.resolve(null),
-  ]);
-
+  // Firebase-first: return immediately when present on Firestore (images stream from Drive URLs in browser)
   let fsDoc: FirestoreSubmissionDoc | null = null;
-  if (fsResult.status === 'fulfilled' && fsResult.value.exists()) {
-    fsDoc = fsResult.value.data() as FirestoreSubmissionDoc;
-  } else if (fsResult.status === 'rejected' && !isDriveStorageConfigured()) {
-    handleFirestoreError(fsResult.reason, OperationType.GET, `submissions/${submissionId}`);
+  let fsError: unknown = null;
+  try {
+    const fsSnap = await getDoc(doc(db, 'submissions', submissionId));
+    if (fsSnap.exists()) {
+      fsDoc = fsSnap.data() as FirestoreSubmissionDoc;
+      return {
+        submission: mapSubmissionDetail({
+          ...fsDoc,
+          images: mergeSubmissionImages(
+            fsDoc.images,
+            undefined,
+            fsDoc.imageUrls,
+            fsDoc.imageFileIds
+          ),
+        }),
+      };
+    }
+  } catch (err) {
+    fsError = err;
+    if (!isDriveStorageConfigured()) {
+      handleFirestoreError(err, OperationType.GET, `submissions/${submissionId}`);
+    }
   }
 
-  const driveDoc = driveResult.status === 'fulfilled' ? driveResult.value : null;
+  // Fallback to Google Drive ONLY when this submission does not exist on Firestore
+  const driveDoc = isDriveStorageConfigured()
+    ? await getSubmissionFromDriveViaAppsScript(submissionId)
+    : null;
 
-  if (!fsDoc && !driveDoc) {
+  if (!driveDoc) {
+    if (fsError && !isDriveStorageConfigured()) {
+      handleFirestoreError(fsError, OperationType.GET, `submissions/${submissionId}`);
+    }
     throw new Error('Không tìm thấy bài nộp này.');
-  }
-
-  if (!driveDoc && fsDoc) {
-    return {
-      submission: mapSubmissionDetail({
-        ...fsDoc,
-        images: mergeSubmissionImages(
-          fsDoc.images,
-          undefined,
-          fsDoc.imageUrls,
-          fsDoc.imageFileIds
-        ),
-      }),
-    };
   }
 
   const base = fsDoc || ({} as FirestoreSubmissionDoc);
@@ -1560,30 +1588,46 @@ export async function lookupStudentSubmissionFirestore(params: {
   const lookupId =
     safeStudentId >= 1 ? makeSubmissionLookupId(cleanClass, safeStudentId, cleanExamId) : '';
 
-  const drivePromise =
-    isDriveStorageConfigured() && safeStudentId >= 1
-      ? lookupStudentGradeFromDriveViaAppsScript({
+  // 1. Firebase-first fast lookup (never waits for Google Drive when record exists in Firestore)
+  const fsSnap =
+    lookupId && /^[a-zA-Z0-9_-]{1,128}$/.test(lookupId)
+      ? await getDoc(doc(db, 'submissionLookups', lookupId)).catch(() => null)
+      : null;
+  const fsData = fsSnap && fsSnap.exists() ? (fsSnap.data() as FirestoreSubmissionLookupDoc) : null;
+
+  if (fsData) {
+    return {
+      found: true,
+      status: fsData.status,
+      officialTotal: fsData.officialTotal ?? null,
+      confirmedAt: fsData.confirmedAt ?? null,
+      receipt: {
+        submissionId: fsData.submissionId,
+        accessToken: fsData.submissionId,
+        className: fsData.className,
+        studentName: fsData.studentName,
+        examId: fsData.examId,
+        examTitle: fsData.examTitle,
+        submittedAt: fsData.submittedAt,
+      },
+    };
+  }
+
+  // 2. Only fall back to Google Drive if this student/exam record is missing from Firestore
+  if (!isDriveStorageConfigured()) {
+    return { found: false, status: null, officialTotal: null, confirmedAt: null, receipt: null };
+  }
+
+  let driveRec =
+    safeStudentId >= 1
+      ? await lookupStudentGradeFromDriveViaAppsScript({
           className: cleanClass,
           studentId: safeStudentId,
           examId: cleanExamId,
-        })
-      : Promise.resolve(null);
+        }).catch(() => null)
+      : null;
 
-  const fsPromise =
-    lookupId && /^[a-zA-Z0-9_-]{1,128}$/.test(lookupId)
-      ? getDoc(doc(db, 'submissionLookups', lookupId)).catch(() => null)
-      : Promise.resolve(null);
-
-  const [fsSnap, initialDriveRec] = await Promise.all([fsPromise, drivePromise]);
-  const fsData = fsSnap && fsSnap.exists() ? (fsSnap.data() as FirestoreSubmissionLookupDoc) : null;
-  let driveRec = initialDriveRec;
-
-  if (
-    isDriveStorageConfigured() &&
-    cleanStudentName &&
-    (!driveRec || driveRec.status !== 'confirmed') &&
-    (!fsData || fsData.status !== 'confirmed')
-  ) {
+  if (!driveRec && cleanStudentName) {
     try {
       const targetName = normalizeVietnameseLookup(cleanStudentName);
       const allDrive = await listSubmissionsFromDriveViaAppsScript();
@@ -1600,22 +1644,14 @@ export async function lookupStudentSubmissionFirestore(params: {
           if (bConf !== aConf) return bConf - aConf;
           return String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''));
         });
-        const bestMatch = matching[0];
-        if (!driveRec || (bestMatch.status === 'confirmed' && driveRec.status !== 'confirmed')) {
-          driveRec = bestMatch;
-        }
+        driveRec = matching[0];
       }
     } catch {
       // Non-fatal fallback error
     }
   }
 
-  if (
-    driveRec &&
-    (!fsData ||
-      (driveRec.status === 'confirmed' && fsData.status !== 'confirmed') ||
-      (driveRec.confirmedAt && (!fsData.confirmedAt || driveRec.confirmedAt > fsData.confirmedAt)))
-  ) {
+  if (driveRec) {
     return {
       found: true,
       status: driveRec.status,
@@ -1629,24 +1665,6 @@ export async function lookupStudentSubmissionFirestore(params: {
         examId: driveRec.examId,
         examTitle: driveRec.examTitle,
         submittedAt: driveRec.submittedAt,
-      },
-    };
-  }
-
-  if (fsData) {
-    return {
-      found: true,
-      status: fsData.status,
-      officialTotal: fsData.officialTotal ?? null,
-      confirmedAt: fsData.confirmedAt ?? null,
-      receipt: {
-        submissionId: fsData.submissionId,
-        accessToken: fsData.submissionId,
-        className: fsData.className,
-        studentName: fsData.studentName,
-        examId: fsData.examId,
-        examTitle: fsData.examTitle,
-        submittedAt: fsData.submittedAt,
       },
     };
   }
@@ -1728,104 +1746,26 @@ async function fetchAllAdminSubmissions(forceRefresh = false): Promise<MergedAdm
     return adminSubmissionsMemCache.rows;
   }
 
-  const [fsResult, driveResult] = await Promise.allSettled([
-    getDocs(query(collection(db, 'submissions'), limit(1500))),
-    isDriveStorageConfigured() ? listSubmissionsFromDriveViaAppsScript() : Promise.resolve([]),
-  ]);
-
-  const mergedMap = new Map<string, MergedAdminSubmission>();
-
-  if (fsResult.status === 'fulfilled') {
-    for (const snapDoc of fsResult.value.docs) {
+  // Firebase-first: never block dashboard/list/gradebook loads on Google Apps Script Drive scans.
+  // Older Drive-only records remain accessible individually on demand and via manual sync in Settings.
+  let fsDocs: MergedAdminSubmission[] = [];
+  try {
+    const fsSnap = await getDocs(query(collection(db, 'submissions'), limit(1500)));
+    fsDocs = fsSnap.docs.map((snapDoc) => {
       const d = snapDoc.data() as FirestoreSubmissionDoc;
-      mergedMap.set(d.id, {
+      return {
         ...d,
         storageRepo: resolveSubmissionStorageRepo(d.images, d.pendingImageCount),
-      });
+      };
+    });
+  } catch (err) {
+    if (adminSubmissionsMemCache?.rows?.length) {
+      return adminSubmissionsMemCache.rows;
     }
+    handleFirestoreError(err, OperationType.LIST, 'submissions');
   }
 
-  if (driveResult.status === 'fulfilled') {
-    for (const dr of driveResult.value) {
-      const existing = mergedMap.get(dr.id);
-      if (!existing) {
-        mergedMap.set(dr.id, {
-          id: dr.id,
-          studentDocId: dr.studentDocId || '',
-          studentId: Number(dr.studentId) || 1,
-          gradeLevel: Number(dr.gradeLevel) || 7,
-          className: dr.className,
-          studentName: dr.studentName,
-          examId: dr.examId,
-          examTitle: dr.examTitle,
-          status: dr.status,
-          progressStep: dr.progressStep ?? 5,
-          progressMessage: dr.progressMessage || 'Đã nộp trên Google Drive.',
-          submittedAt: dr.submittedAt,
-          durationUsedSec: Number(dr.durationUsedSec) || 0,
-          typedAnswers: sanitizeTypedAnswers(dr.typedAnswers || {}),
-          images: Array.isArray(dr.images) ? dr.images : [],
-          ocrResult: dr.ocrResult ?? null,
-          aiResult: dr.aiResult ?? null,
-          teacherAdjustedResult: dr.teacherAdjustedResult ?? null,
-          aiScores: sanitizeScoreSummary(dr.aiScores),
-          officialScores: sanitizeScoreSummary(dr.officialScores),
-          confirmedBy: dr.confirmedBy ?? null,
-          confirmedAt: dr.confirmedAt ?? null,
-          adjustmentReason: dr.adjustmentReason ?? null,
-          errorMessage: dr.errorMessage ?? null,
-          pendingImageCount: 0,
-          storageRepo: 'google_drive',
-        });
-      } else {
-        // Merge Kho 1 (Firestore) + Kho 2 (Google Drive): prefer confirmed / newer grades from either side!
-        const driveIsConfirmed = dr.status === 'confirmed';
-        const fsIsConfirmed = existing.status === 'confirmed';
-        const driveNewer =
-          (driveIsConfirmed && !fsIsConfirmed) ||
-          Boolean(dr.confirmedAt && (!existing.confirmedAt || dr.confirmedAt > existing.confirmedAt));
-
-        const mergedImages = mergeSubmissionImages(
-          existing.images,
-          dr.images,
-          existing.imageUrls,
-          existing.imageFileIds
-        );
-
-        mergedMap.set(dr.id, {
-          ...existing,
-          images: mergedImages,
-          typedAnswers:
-            existing.typedAnswers && Object.values(existing.typedAnswers).some((v) => Boolean(v?.trim()))
-              ? existing.typedAnswers
-              : sanitizeTypedAnswers(dr.typedAnswers || {}),
-          status: driveNewer ? dr.status : existing.status,
-          officialScores: driveNewer
-            ? sanitizeScoreSummary(dr.officialScores)
-            : existing.officialScores,
-          teacherAdjustedResult: driveNewer
-            ? dr.teacherAdjustedResult ?? existing.teacherAdjustedResult
-            : existing.teacherAdjustedResult,
-          confirmedBy: driveNewer ? dr.confirmedBy ?? existing.confirmedBy : existing.confirmedBy,
-          confirmedAt: driveNewer ? dr.confirmedAt ?? existing.confirmedAt : existing.confirmedAt,
-          adjustmentReason: driveNewer
-            ? dr.adjustmentReason ?? existing.adjustmentReason
-            : existing.adjustmentReason,
-          storageRepo: resolveSubmissionStorageRepo(
-            mergedImages,
-            existing.pendingImageCount,
-            'google_drive'
-          ),
-        });
-      }
-    }
-  }
-
-  if (fsResult.status === 'rejected' && driveResult.status === 'rejected') {
-    handleFirestoreError(fsResult.reason, OperationType.LIST, 'submissions');
-  }
-
-  const sorted = Array.from(mergedMap.values()).sort((a, b) =>
+  const sorted = fsDocs.sort((a, b) =>
     (b.submittedAt || '').localeCompare(a.submittedAt || '')
   );
   adminSubmissionsMemCache = {
@@ -2675,60 +2615,37 @@ export async function getSubmissionDetailAdminFirestore(
   submission: SubmissionDetail & { storageRepo?: 'google_drive' | 'firestore' | 'mixed' | 'none' };
   history: GradeHistoryEntry[];
 }> {
-  const [fsSnapResult, driveDocResult] = await Promise.allSettled([
-    getDoc(doc(db, 'submissions', submissionId)),
-    isDriveStorageConfigured() ? getSubmissionFromDriveViaAppsScript(submissionId) : Promise.resolve(null),
-  ]);
-
+  // Firebase-first: open submission text/scores immediately without waiting for Google Apps Script.
   let fsDoc: FirestoreSubmissionDoc | null = null;
-  if (fsSnapResult.status === 'fulfilled' && fsSnapResult.value.exists()) {
-    fsDoc = fsSnapResult.value.data() as FirestoreSubmissionDoc;
+  let fsError: unknown = null;
+  try {
+    const fsSnap = await getDoc(doc(db, 'submissions', submissionId));
+    if (fsSnap.exists()) {
+      fsDoc = fsSnap.data() as FirestoreSubmissionDoc;
+    }
+  } catch (err) {
+    fsError = err;
   }
-  const driveDoc = driveDocResult.status === 'fulfilled' ? driveDocResult.value : null;
+
+  // Only fetch from Google Drive when this submission does NOT exist on Firestore
+  let driveDoc: DriveSubmissionRecord | null = null;
+  if (!fsDoc && isDriveStorageConfigured()) {
+    driveDoc = await getSubmissionFromDriveViaAppsScript(submissionId);
+  }
 
   if (!fsDoc && !driveDoc) {
-    if (fsSnapResult.status === 'rejected') {
-      handleFirestoreError(fsSnapResult.reason, OperationType.GET, `submissions/${submissionId}`);
+    if (fsError) {
+      handleFirestoreError(fsError, OperationType.GET, `submissions/${submissionId}`);
     }
     throw new Error('Không tìm thấy bài làm.');
   }
 
-  let subDoc: FirestoreSubmissionDoc = fsDoc
-    ? { ...fsDoc }
+  const subDoc: FirestoreSubmissionDoc = fsDoc
+    ? {
+        ...fsDoc,
+        images: mergeSubmissionImages(fsDoc.images, undefined, fsDoc.imageUrls, fsDoc.imageFileIds),
+      }
     : driveRecordToFirestoreSubmissionDoc(driveDoc!);
-
-  if (driveDoc) {
-    const driveIsConfirmed = driveDoc.status === 'confirmed';
-    const fsIsConfirmed = fsDoc?.status === 'confirmed';
-    const driveNewer =
-      !fsDoc ||
-      (driveIsConfirmed && !fsIsConfirmed) ||
-      Boolean(driveDoc.confirmedAt && (!fsDoc.confirmedAt || driveDoc.confirmedAt > fsDoc.confirmedAt)) ||
-      Boolean(driveDoc.updatedAtIso && !fsDoc.confirmedAt && driveDoc.status === 'confirmed');
-
-    if (driveNewer) {
-      subDoc = {
-        ...subDoc,
-        status: driveDoc.status,
-        ocrResult: driveDoc.ocrResult ?? subDoc.ocrResult ?? null,
-        aiResult: driveDoc.aiResult ?? subDoc.aiResult ?? null,
-        teacherAdjustedResult: driveDoc.teacherAdjustedResult ?? subDoc.teacherAdjustedResult ?? null,
-        aiScores: driveDoc.aiScores ? sanitizeScoreSummary(driveDoc.aiScores) : subDoc.aiScores,
-        officialScores: driveDoc.officialScores
-          ? sanitizeScoreSummary(driveDoc.officialScores)
-          : subDoc.officialScores,
-        confirmedBy: driveDoc.confirmedBy ?? subDoc.confirmedBy ?? null,
-        confirmedAt: driveDoc.confirmedAt ?? subDoc.confirmedAt ?? null,
-        adjustmentReason: driveDoc.adjustmentReason ?? subDoc.adjustmentReason ?? null,
-      };
-    }
-    subDoc.images = mergeSubmissionImages(
-      subDoc.images,
-      driveDoc.images,
-      subDoc.imageUrls,
-      subDoc.imageFileIds
-    );
-  }
 
   let teacherPrivateNote = driveDoc?.teacherPrivateNote || '';
   let rubricText =
@@ -3204,29 +3121,36 @@ export async function confirmSubmissionAdminFirestore(
   message?: string;
 }> {
   const subRef = doc(db, 'submissions', submissionId);
-  const [subSnapRes, driveDocRes] = await Promise.allSettled([
-    getDoc(subRef),
-    isDriveStorageConfigured() ? getSubmissionFromDriveViaAppsScript(submissionId) : Promise.resolve(null),
-  ]);
+  let fsCurrent: FirestoreSubmissionDoc | null = null;
+  let fsExists = false;
+  try {
+    const subSnap = await getDoc(subRef);
+    if (subSnap.exists()) {
+      fsExists = true;
+      fsCurrent = subSnap.data() as FirestoreSubmissionDoc;
+    }
+  } catch {
+    // Will try cache or Drive fallback below
+  }
 
-  const fsExists = subSnapRes.status === 'fulfilled' && subSnapRes.value.exists();
-  let fsCurrent = fsExists ? (subSnapRes.value.data() as FirestoreSubmissionDoc) : null;
-  let driveCurrent = driveDocRes.status === 'fulfilled' ? driveDocRes.value : null;
-
-  if (!fsCurrent && !driveCurrent && adminSubmissionsMemCache) {
+  let driveCurrent: DriveSubmissionRecord | null = null;
+  if (!fsCurrent && adminSubmissionsMemCache) {
     const cachedRow = adminSubmissionsMemCache.rows.find((r) => r.id === submissionId);
     if (cachedRow) {
       fsCurrent = cachedRow;
     }
   }
 
-  if (!fsCurrent && !driveCurrent && isDriveStorageConfigured()) {
-    try {
-      const allDrive = await listSubmissionsFromDriveViaAppsScript();
-      const match = allDrive.find((d) => d.id === submissionId);
-      if (match) driveCurrent = match;
-    } catch {
-      // Ignore
+  // Only consult Google Drive if this submission is missing from Firestore and memory cache
+  if (!fsCurrent && isDriveStorageConfigured()) {
+    driveCurrent = await getSubmissionFromDriveViaAppsScript(submissionId);
+    if (!driveCurrent) {
+      try {
+        const allDrive = await listSubmissionsFromDriveViaAppsScript();
+        driveCurrent = allDrive.find((d) => d.id === submissionId) || null;
+      } catch {
+        // Ignore
+      }
     }
   }
 
@@ -3366,58 +3290,45 @@ export async function confirmSubmissionAdminFirestore(
         }
       : current.ocrResult;
 
-  // 1. Always try saving confirmed grade directly to Google Drive (Kho 2) first so it NEVER fails on Firestore quota!
+  const driveConfigured = isDriveStorageConfigured();
+  const driveBackupSubmission: DriveSubmissionRecord = {
+    id: current.id,
+    studentDocId: current.studentDocId,
+    studentId: current.studentId,
+    gradeLevel: current.gradeLevel,
+    className: current.className,
+    studentName: current.studentName,
+    examId: current.examId,
+    examTitle: current.examTitle,
+    status: 'confirmed',
+    progressStep: 5,
+    progressMessage: 'Đã giáo viên chấm và xác nhận điểm chính thức.',
+    submittedAt: current.submittedAt,
+    durationUsedSec: current.durationUsedSec,
+    typedAnswers: current.typedAnswers,
+    images: Array.isArray(current.images) ? current.images : [],
+    ocrResult: nextOcrResult ?? null,
+    aiResult: current.aiResult ?? null,
+    teacherAdjustedResult,
+    aiScores: sanitizeScoreSummary(current.aiScores),
+    officialScores,
+    confirmedBy: actor,
+    confirmedAt: nowIso,
+    adjustmentReason: reason,
+    teacherPrivateNote: privateNote,
+    errorMessage: null,
+    updatedAtIso: nowIso,
+    history: [
+      histEntry,
+      ...(Array.isArray(driveCurrent?.history) ? driveCurrent.history : []),
+    ].slice(0, 30),
+    gradingPdf: driveCurrent?.gradingPdf ?? current.gradingPdf ?? null,
+    storageRepo: 'google_drive',
+  };
+
+  // 1. Save to Firestore FIRST for instant teacher confirmation & fast student lookup
   let savedToDrive = false;
   let driveSaveErr: unknown = null;
-  const driveConfigured = isDriveStorageConfigured();
-  if (driveConfigured) {
-    try {
-      const mergedDriveHistory = [
-        histEntry,
-        ...(Array.isArray(driveCurrent?.history) ? driveCurrent.history : []),
-      ].slice(0, 30);
-
-      savedToDrive = await saveGradeToDriveViaAppsScript({
-        submission: {
-          id: current.id,
-          studentDocId: current.studentDocId,
-          studentId: current.studentId,
-          gradeLevel: current.gradeLevel,
-          className: current.className,
-          studentName: current.studentName,
-          examId: current.examId,
-          examTitle: current.examTitle,
-          status: 'confirmed',
-          progressStep: 5,
-          progressMessage: 'Đã giáo viên chấm và xác nhận điểm chính thức.',
-          submittedAt: current.submittedAt,
-          durationUsedSec: current.durationUsedSec,
-          typedAnswers: current.typedAnswers,
-          images: Array.isArray(current.images) ? current.images : [],
-          ocrResult: nextOcrResult ?? null,
-          aiResult: current.aiResult ?? null,
-          teacherAdjustedResult,
-          aiScores: sanitizeScoreSummary(current.aiScores),
-          officialScores,
-          confirmedBy: actor,
-          confirmedAt: nowIso,
-          adjustmentReason: reason,
-          teacherPrivateNote: privateNote,
-          errorMessage: null,
-          updatedAtIso: nowIso,
-          history: mergedDriveHistory,
-          gradingPdf: driveCurrent?.gradingPdf ?? null,
-          storageRepo: 'google_drive',
-        },
-        historyEntry: histEntry,
-      });
-    } catch (err) {
-      driveSaveErr = err;
-      console.warn('Could not save confirmed grade to Google Drive:', err);
-    }
-  }
-
-  // 2. Save to Firestore (Kho 1) in parallel/sequence; if Firestore hits quota AND Drive succeeded, DO NOT throw!
   let savedToFirestore = false;
   let firestoreSaveErr: unknown = null;
   try {
@@ -3535,22 +3446,57 @@ export async function confirmSubmissionAdminFirestore(
     console.warn('Firestore grade confirmation write failed:', err);
   }
 
-  invalidateAdminSubmissionsCache();
-
   if (savedToFirestore) {
+    // Update in-memory list cache immediately so Dashboard/Submissions/Gradebook reflect the new score instantaneously
+    patchAdminSubmissionsCacheRow(submissionId, {
+      status: 'confirmed',
+      teacherAdjustedResult,
+      ...(incomingOcrWarnings !== null ? { ocrResult: nextOcrResult } : {}),
+      officialScores,
+      confirmedBy: actor,
+      confirmedAt: nowIso,
+      adjustmentReason: reason,
+      aiRetryPending: false,
+      nextAiRetryAt: null,
+    });
+
+    // Queue backup JSON sync to Google Drive silently in background (non-blocking, auto-retries on error)
+    if (driveConfigured) {
+      enqueueDriveBackup({
+        kind: 'grade',
+        submission: driveBackupSubmission,
+        historyEntry: histEntry,
+      });
+    }
+
     void writeAuditLog('teacher', actor, 'submission_confirmed', 'submission', submissionId, {
       officialTotal: officialScores.total,
       keptPendingImages: Number(current.pendingImageCount) || 0,
-      savedToDrive,
+      queuedDriveBackup: driveConfigured,
     });
     return {
       ok: true,
-      savedTo: savedToDrive ? 'both' : 'firestore',
-      message: savedToDrive
-        ? 'Đã lưu & đồng bộ điểm chính thức vào CẢ 2 KHO (Firebase Firestore + Google Drive).'
+      savedTo: 'firestore',
+      message: driveConfigured
+        ? 'Đã xác nhận điểm chính thức ngay trên Firebase (đang đồng bộ dự phòng ngầm sang Google Drive).'
         : 'Đã lưu và xác nhận điểm chính thức vào sổ điểm lớp.',
     };
   }
+
+  // 2. Rescue synchronously to Google Drive ONLY if Firestore failed (e.g. quota exceeded)
+  if (driveConfigured) {
+    try {
+      savedToDrive = await saveGradeToDriveViaAppsScript({
+        submission: driveBackupSubmission,
+        historyEntry: histEntry,
+      });
+    } catch (err) {
+      driveSaveErr = err;
+      console.warn('Could not rescue confirmed grade to Google Drive:', err);
+    }
+  }
+
+  invalidateAdminSubmissionsCache();
 
   if (savedToDrive) {
     return {
@@ -3589,14 +3535,22 @@ export async function saveAiDraftAdminFirestore(
   }
 ): Promise<{ ok: boolean; skippedConfirmed?: boolean; savedTo?: 'both' | 'google_drive' | 'firestore' }> {
   const subRef = doc(db, 'submissions', submissionId);
-  const [subSnapRes, driveDocRes] = await Promise.allSettled([
-    getDoc(subRef),
-    isDriveStorageConfigured() ? getSubmissionFromDriveViaAppsScript(submissionId) : Promise.resolve(null),
-  ]);
+  let fsExists = false;
+  let fsCurrent: FirestoreSubmissionDoc | null = null;
+  try {
+    const subSnap = await getDoc(subRef);
+    if (subSnap.exists()) {
+      fsExists = true;
+      fsCurrent = subSnap.data() as FirestoreSubmissionDoc;
+    }
+  } catch {
+    // Will fall back to Drive below if needed
+  }
 
-  const fsExists = subSnapRes.status === 'fulfilled' && subSnapRes.value.exists();
-  const fsCurrent = fsExists ? (subSnapRes.value.data() as FirestoreSubmissionDoc) : null;
-  const driveCurrent = driveDocRes.status === 'fulfilled' ? driveDocRes.value : null;
+  const driveCurrent =
+    !fsCurrent && isDriveStorageConfigured()
+      ? await getSubmissionFromDriveViaAppsScript(submissionId)
+      : null;
 
   if (fsCurrent?.status === 'confirmed' || driveCurrent?.status === 'confirmed') {
     return { ok: true, skippedConfirmed: true };
@@ -3656,43 +3610,36 @@ export async function saveAiDraftAdminFirestore(
 
   const progressMessage = `Đã có điểm AI tạm thời (${body.skillCommand || '@cham-ngu-van-thcs'}) — chờ giáo viên xác nhận.`;
 
-  let savedToDrive = false;
-  if (isDriveStorageConfigured()) {
-    try {
-      savedToDrive = await saveSubmissionToDriveViaAppsScript({
-        id: current.id,
-        studentDocId: current.studentDocId,
-        studentId: current.studentId,
-        gradeLevel: current.gradeLevel,
-        className: current.className,
-        studentName: current.studentName,
-        examId: current.examId,
-        examTitle: current.examTitle,
-        status: 'awaiting_confirmation',
-        progressStep: 4,
-        progressMessage,
-        submittedAt: current.submittedAt,
-        durationUsedSec: current.durationUsedSec,
-        typedAnswers: current.typedAnswers,
-        images: Array.isArray(current.images) ? current.images : [],
-        ocrResult: nextOcrResult,
-        aiResult,
-        teacherAdjustedResult: null,
-        aiScores,
-        officialScores: sanitizeScoreSummary(current.officialScores),
-        confirmedBy: null,
-        confirmedAt: null,
-        adjustmentReason: null,
-        errorMessage: null,
-        updatedAtIso: nowIso,
-        history: Array.isArray(driveCurrent?.history) ? driveCurrent.history : [],
-        gradingPdf: driveCurrent?.gradingPdf ?? current.gradingPdf ?? null,
-        storageRepo: 'google_drive',
-      });
-    } catch (err) {
-      console.warn('Could not save AI draft to Google Drive:', err);
-    }
-  }
+  const driveDraftBackup: DriveSubmissionRecord = {
+    id: current.id,
+    studentDocId: current.studentDocId,
+    studentId: current.studentId,
+    gradeLevel: current.gradeLevel,
+    className: current.className,
+    studentName: current.studentName,
+    examId: current.examId,
+    examTitle: current.examTitle,
+    status: 'awaiting_confirmation',
+    progressStep: 4,
+    progressMessage,
+    submittedAt: current.submittedAt,
+    durationUsedSec: current.durationUsedSec,
+    typedAnswers: current.typedAnswers,
+    images: Array.isArray(current.images) ? current.images : [],
+    ocrResult: nextOcrResult,
+    aiResult,
+    teacherAdjustedResult: null,
+    aiScores,
+    officialScores: sanitizeScoreSummary(current.officialScores),
+    confirmedBy: null,
+    confirmedAt: null,
+    adjustmentReason: null,
+    errorMessage: null,
+    updatedAtIso: nowIso,
+    history: Array.isArray(driveCurrent?.history) ? driveCurrent.history : [],
+    gradingPdf: driveCurrent?.gradingPdf ?? current.gradingPdf ?? null,
+    storageRepo: 'google_drive',
+  };
 
   let savedToFirestore = false;
   try {
@@ -3768,16 +3715,41 @@ export async function saveAiDraftAdminFirestore(
     console.warn('Could not save AI draft to Firestore:', err);
   }
 
+  let savedToDrive = false;
+  if (savedToFirestore) {
+    patchAdminSubmissionsCacheRow(submissionId, {
+      status: 'awaiting_confirmation',
+      progressStep: 4,
+      progressMessage,
+      ocrResult: nextOcrResult,
+      aiResult,
+      aiScores,
+      errorMessage: null,
+      aiRetryPending: false,
+      nextAiRetryAt: null,
+    });
+    if (isDriveStorageConfigured()) {
+      enqueueDriveBackup({ kind: 'submission', submission: driveDraftBackup });
+    }
+    return { ok: true, savedTo: 'firestore' };
+  }
+
   invalidateAdminSubmissionsCache();
 
-  if (!savedToDrive && !savedToFirestore) {
+  // Rescue synchronously to Google Drive ONLY if Firestore failed
+  if (isDriveStorageConfigured()) {
+    try {
+      savedToDrive = await saveSubmissionToDriveViaAppsScript(driveDraftBackup);
+    } catch (err) {
+      console.warn('Could not rescue AI draft to Google Drive:', err);
+    }
+  }
+
+  if (!savedToDrive) {
     throw new Error('Không thể lưu điểm AI tạm vào Google Drive hoặc Firebase.');
   }
 
-  return {
-    ok: true,
-    savedTo: savedToDrive && savedToFirestore ? 'both' : savedToDrive ? 'google_drive' : 'firestore',
-  };
+  return { ok: true, savedTo: 'google_drive' };
 }
 
 export interface ExamImageStorageSummary {
@@ -4022,7 +3994,7 @@ export async function autoPurgeExpiredPendingImagesFirestore(
 
   let expiredSubs: MergedAdminSubmission[] = [];
   try {
-    const allSubs = await fetchAllAdminSubmissions(true);
+    const allSubs = await fetchAllAdminSubmissions(false);
     expiredSubs = allSubs.filter((item) => {
       const { totalActualImages } = collectSubmissionImageStats(item);
       return totalActualImages > 0 && isOlderThanDays(item.submittedAt, item.createdAt, maxAgeDays);
@@ -4304,43 +4276,37 @@ export async function regradeSubmissionAdminFirestore(
   }
 
   const sanitizedAiScores = sanitizeScoreSummary(aiOutcome.aiScores);
-  let savedRegradeToDrive = false;
-  if (isDriveStorageConfigured()) {
-    try {
-      savedRegradeToDrive = await saveSubmissionToDriveViaAppsScript({
-        id: sub.id,
-        studentDocId: sub.studentDocId,
-        studentId: sub.studentId,
-        gradeLevel: sub.gradeLevel,
-        className: sub.className,
-        studentName: sub.studentName,
-        examId: sub.examId,
-        examTitle: sub.examTitle,
-        status: aiOutcome.status,
-        progressStep: 5,
-        progressMessage: clampStr(aiOutcome.progressMessage || 'Đã chấm lại bằng AI gemini-4-hydrogen.', 300),
-        submittedAt: sub.submittedAt,
-        durationUsedSec: sub.durationUsedSec,
-        typedAnswers: sub.typedAnswers,
-        images: Array.isArray(sub.images) ? sub.images : [],
-        ocrResult: aiOutcome.ocrResult ?? sub.ocrResult ?? null,
-        aiResult: aiOutcome.aiResult ?? null,
-        teacherAdjustedResult: sub.teacherAdjustedResult ?? null,
-        aiScores: sanitizedAiScores,
-        officialScores: sanitizeScoreSummary(sub.officialScores),
-        confirmedBy: sub.confirmedBy ?? null,
-        confirmedAt: sub.confirmedAt ?? null,
-        adjustmentReason: sub.adjustmentReason ?? null,
-        errorMessage: clampOptStr(aiOutcome.errorMessage, 1000),
-        updatedAtIso: nowIso,
-        gradingPdf: driveDoc?.gradingPdf ?? null,
-        storageRepo: 'google_drive',
-      });
-    } catch {
-      // Non-fatal
-    }
-  }
+  const regradeBackupRecord: DriveSubmissionRecord = {
+    id: sub.id,
+    studentDocId: sub.studentDocId,
+    studentId: sub.studentId,
+    gradeLevel: sub.gradeLevel,
+    className: sub.className,
+    studentName: sub.studentName,
+    examId: sub.examId,
+    examTitle: sub.examTitle,
+    status: aiOutcome.status,
+    progressStep: 5,
+    progressMessage: clampStr(aiOutcome.progressMessage || 'Đã chấm lại bằng AI gemini-4-hydrogen.', 300),
+    submittedAt: sub.submittedAt,
+    durationUsedSec: sub.durationUsedSec,
+    typedAnswers: sub.typedAnswers,
+    images: Array.isArray(sub.images) ? sub.images : [],
+    ocrResult: aiOutcome.ocrResult ?? sub.ocrResult ?? null,
+    aiResult: aiOutcome.aiResult ?? null,
+    teacherAdjustedResult: sub.teacherAdjustedResult ?? null,
+    aiScores: sanitizedAiScores,
+    officialScores: sanitizeScoreSummary(sub.officialScores),
+    confirmedBy: sub.confirmedBy ?? null,
+    confirmedAt: sub.confirmedAt ?? null,
+    adjustmentReason: sub.adjustmentReason ?? null,
+    errorMessage: clampOptStr(aiOutcome.errorMessage, 1000),
+    updatedAtIso: nowIso,
+    gradingPdf: driveDoc?.gradingPdf ?? sub.gradingPdf ?? null,
+    storageRepo: 'google_drive',
+  };
 
+  let savedRegradeToFirestore = false;
   if (fsExists) {
     try {
       await updateDoc(subRef, {
@@ -4357,14 +4323,45 @@ export async function regradeSubmissionAdminFirestore(
         lastAiRetryAt: nowIso,
         updatedAt: serverTimestamp(),
       });
+      savedRegradeToFirestore = true;
+      patchAdminSubmissionsCacheRow(submissionId, {
+        status: aiOutcome.status,
+        progressStep: 5,
+        ocrResult: aiOutcome.ocrResult ?? sub.ocrResult ?? null,
+        aiResult: aiOutcome.aiResult ?? null,
+        aiScores: sanitizedAiScores,
+        errorMessage: clampOptStr(aiOutcome.errorMessage, 1000),
+        aiRetryPending: false,
+        nextAiRetryAt: null,
+        lastAiRetryAt: nowIso,
+      });
+      if (isDriveStorageConfigured()) {
+        enqueueDriveBackup({ kind: 'submission', submission: regradeBackupRecord });
+      }
     } catch (err) {
-      if (!savedRegradeToDrive) {
+      let rescued = false;
+      if (isDriveStorageConfigured()) {
+        try {
+          rescued = await saveSubmissionToDriveViaAppsScript(regradeBackupRecord);
+        } catch {
+          // Non-fatal
+        }
+      }
+      if (!rescued) {
         handleFirestoreError(err, OperationType.UPDATE, `submissions/${submissionId}`);
       }
     }
+  } else if (isDriveStorageConfigured()) {
+    try {
+      await saveSubmissionToDriveViaAppsScript(regradeBackupRecord);
+    } catch {
+      // Non-fatal
+    }
   }
 
-  invalidateAdminSubmissionsCache();
+  if (!savedRegradeToFirestore) {
+    invalidateAdminSubmissionsCache();
+  }
   void writeAuditLog(
     'teacher',
     getCurrentTeacherLabel(),
@@ -4380,17 +4377,25 @@ export async function regradeSubmissionAdminFirestore(
 }
 
 export async function deleteSubmissionAdminFirestore(submissionId: string): Promise<{ ok: boolean }> {
-  const [subSnapRes, pendingSnapRes, driveDocRes] = await Promise.allSettled([
+  // Cancel any pending background backup for this submission so it isn't resurrected later
+  removeDriveBackupItem(submissionId);
+  removeAdminSubmissionsCacheRow(submissionId);
+
+  const [subSnapRes, pendingSnapRes] = await Promise.allSettled([
     getDoc(doc(db, 'submissions', submissionId)),
     getDocs(query(collection(db, 'submissions', submissionId, 'pendingImages'), limit(25))),
-    isDriveStorageConfigured() ? getSubmissionFromDriveViaAppsScript(submissionId) : Promise.resolve(null),
   ]);
 
   const fsSubData =
     subSnapRes.status === 'fulfilled' && subSnapRes.value.exists()
       ? (subSnapRes.value.data() as FirestoreSubmissionDoc)
       : null;
-  const driveDoc = driveDocRes.status === 'fulfilled' ? driveDocRes.value : null;
+
+  // Only inspect Drive JSON when record was not present on Firestore
+  const driveDoc =
+    !fsSubData && isDriveStorageConfigured()
+      ? await getSubmissionFromDriveViaAppsScript(submissionId)
+      : null;
 
   // Collect any Google Drive File IDs associated with this submission so we clean Drive storage too
   const driveFileIds = new Set<string>();
@@ -4398,18 +4403,20 @@ export async function deleteSubmissionAdminFirestore(submissionId: string): Prom
     const id = img.driveFileId || extractDriveFileIdFromUrl(img.url);
     if (id) driveFileIds.add(id);
   }
+  if (fsSubData?.pdfFileId) {
+    driveFileIds.add(fsSubData.pdfFileId);
+  }
   if (driveDoc?.gradingPdf?.fileId) {
     driveFileIds.add(driveDoc.gradingPdf.fileId);
   }
 
   let deletedDrive = false;
-  if (isDriveStorageConfigured() && (driveFileIds.size > 0 || Boolean(driveDoc))) {
-    try {
-      await deleteSubmissionFromDriveViaAppsScript(submissionId, Array.from(driveFileIds));
-      deletedDrive = true;
-    } catch (driveErr) {
-      console.warn('Could not delete submission files from Google Drive:', driveErr);
-    }
+  if (isDriveStorageConfigured() && (driveFileIds.size > 0 || Boolean(driveDoc) || Boolean(fsSubData))) {
+    // Delete Drive copy asynchronously without blocking teacher UI
+    void deleteSubmissionFromDriveViaAppsScript(submissionId, Array.from(driveFileIds)).catch(
+      (driveErr) => console.warn('Could not delete submission files from Google Drive:', driveErr)
+    );
+    deletedDrive = true;
   }
 
   let deletedFirestore = false;

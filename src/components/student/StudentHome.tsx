@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { ClassInfo, PublicExam, StudentRecord } from '../../types.ts';
 import { apiJson } from '../../lib/api.ts';
+import { CACHE_KEYS, getCachedValue, getStaleCachedValue } from '../../lib/firestoreCache.ts';
 import {
   clearStudentDraft,
   formatVnDateTime,
@@ -95,22 +96,36 @@ export function StudentHome({
 
   useEffect(() => {
     let active = true;
-    setLoadingStatus(true);
+    const cachedStatus =
+      getCachedValue<PublicStatusResponse>(CACHE_KEYS.PUBLIC_STATUS) ||
+      getStaleCachedValue<PublicStatusResponse>(CACHE_KEYS.PUBLIC_STATUS);
+
+    const applyStatus = (res: PublicStatusResponse) => {
+      setStatus(res);
+      if (res.classes.length > 0) {
+        const firstWithStudents = res.classes.find((c) => c.studentCount > 0) || res.classes[0];
+        const initGrade = firstWithStudents.gradeLevel ?? 7;
+        setSelectedGrade((prev) => prev || initGrade);
+        setSelectedClass((prev) => prev || firstWithStudents.name);
+        const gradeExams = res.exams.filter((e) => (e.gradeLevel ?? 7) === initGrade);
+        setSelectedExamId((prev) => prev || gradeExams[0]?.id || '');
+      }
+    };
+
+    if (cachedStatus) {
+      applyStatus(cachedStatus);
+      setLoadingStatus(false);
+    } else {
+      setLoadingStatus(true);
+    }
+
     apiJson<PublicStatusResponse>('/api/public/status')
       .then((res) => {
         if (!active) return;
-        setStatus(res);
-        if (res.classes.length > 0) {
-          const firstWithStudents = res.classes.find((c) => c.studentCount > 0) || res.classes[0];
-          const initGrade = firstWithStudents.gradeLevel ?? 7;
-          setSelectedGrade(initGrade);
-          setSelectedClass(firstWithStudents.name);
-          const gradeExams = res.exams.filter((e) => (e.gradeLevel ?? 7) === initGrade);
-          setSelectedExamId(gradeExams[0]?.id || '');
-        }
+        applyStatus(res);
       })
       .catch((err) => {
-        if (!active) return;
+        if (!active || cachedStatus) return;
         setStatusError(err instanceof Error ? err.message : 'Không thể kết nối máy chủ.');
       })
       .finally(() => {
@@ -171,10 +186,22 @@ export function StudentHome({
       return;
     }
     let active = true;
-    setLoadingStudents(true);
+    const studentCacheKey = `${CACHE_KEYS.STUDENT_PREFIX}${selectedClass}`;
+    const cachedStudents =
+      getCachedValue<{ students: StudentRecord[] }>(studentCacheKey) ||
+      getStaleCachedValue<{ students: StudentRecord[] }>(studentCacheKey);
+
     setSelectedStudent(null);
     setStudentQuery('');
     setFormError(null);
+
+    if (cachedStudents?.students?.length) {
+      setStudents(cachedStudents.students);
+      setLoadingStudents(false);
+    } else {
+      setLoadingStudents(true);
+    }
+
     apiJson<{ className: string; students: StudentRecord[] }>(
       `/api/public/classes/${encodeURIComponent(selectedClass)}/students`
     )
@@ -183,7 +210,7 @@ export function StudentHome({
         setStudents(res.students);
       })
       .catch(() => {
-        if (active) setStudents([]);
+        if (active && !cachedStudents) setStudents([]);
       })
       .finally(() => {
         if (active) setLoadingStudents(false);

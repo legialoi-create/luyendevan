@@ -60,6 +60,12 @@ import {
   uploadGradingPdfToDriveViaAppsScript,
 } from '../../lib/driveStorage.ts';
 import {
+  flushDriveSyncQueue,
+  getDriveSyncQueueSnapshot,
+  subscribeDriveSyncQueue,
+  type DriveSyncQueueSnapshot,
+} from '../../lib/driveSyncQueue.ts';
+import {
   deleteCachedGradingPdf,
   formatVnDateTime,
   formatVnScore,
@@ -329,13 +335,18 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
   const [bulkConfirming, setBulkConfirming] = useState(false);
   const [bulkConfirmProgress, setBulkConfirmProgress] = useState<{ done: number; total: number } | null>(null);
   const [quickConfirmingId, setQuickConfirmingId] = useState<string | null>(null);
+  const [driveSyncSnap, setDriveSyncSnap] = useState<DriveSyncQueueSnapshot>(() =>
+    getDriveSyncQueueSnapshot()
+  );
 
   const unmountedRef = useRef(false);
 
   useEffect(() => {
     unmountedRef.current = false;
+    const unsubSync = subscribeDriveSyncQueue(setDriveSyncSnap);
     return () => {
       unmountedRef.current = true;
+      unsubSync();
     };
   }, []);
 
@@ -387,18 +398,24 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       .then((info) => setLocalSeedInfo(info))
       .catch(() => setLocalSeedInfo(null));
     void probeGeminiExtension(800).then((ok) => setExtensionReady(ok));
-    void autoPurgeExpiredPendingImagesFirestore(30)
-      .then((res) => {
-        if (res.clearedImages > 0 && !unmountedRef.current) {
-          setPortalNotice(
-            `Hệ thống đã tự động xóa ${res.clearedImages} ảnh bài làm quá hạn 1 tháng / 30 ngày (${res.clearedSubmissions} bài) trên Google Drive & Firebase. Điểm số, bài gõ và nhận xét vẫn được giữ nguyên.`
-          );
-          void loadExamImageStats();
-        }
-      })
-      .catch(() => {
-        // Non-fatal
-      });
+    const purgeTimer = window.setTimeout(() => {
+      if (unmountedRef.current) return;
+      void autoPurgeExpiredPendingImagesFirestore(30)
+        .then((res) => {
+          if (res.clearedImages > 0 && !unmountedRef.current) {
+            setPortalNotice(
+              `Hệ thống đã tự động xóa ${res.clearedImages} ảnh bài làm quá hạn 1 tháng / 30 ngày (${res.clearedSubmissions} bài) trên Google Drive & Firebase. Điểm số, bài gõ và nhận xét vẫn được giữ nguyên.`
+            );
+            void loadExamImageStats();
+          }
+        })
+        .catch(() => {
+          // Non-fatal
+        });
+    }, 4000);
+    return () => {
+      window.clearTimeout(purgeTimer);
+    };
   }, [refreshCore, loadExamImageStats]);
 
   useEffect(() => {
@@ -1174,7 +1191,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
     setSelectedSubIds(new Set());
     setPortalNotice(
       errCount === 0
-        ? `Đã xác nhận đồng loạt thành công ${okCount} bài điểm chính thức (đồng bộ cả Google Drive và Firebase).`
+        ? `Đã xác nhận đồng loạt thành công ${okCount} bài điểm chính thức trên Firebase (đang sao lưu dự phòng ngầm sang Google Drive).`
         : `Đã xác nhận ${okCount} bài (${errCount} bài lỗi). Cô/thầy kiểm tra lại các bài còn chờ.`
     );
     setGradebookRefreshNonce((p) => p + 1);
@@ -1187,7 +1204,7 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
       await confirmSubmissionAdminFirestore(submissionId, {
         adjustmentReason: 'Giáo viên xác nhận nhanh từ điểm AI tạm',
       });
-      setPortalNotice('Đã xác nhận điểm chính thức và đồng bộ lên Google Drive & Firebase.');
+      setPortalNotice('Đã xác nhận điểm chính thức ngay trên Firebase (đang sao lưu dự phòng ngầm sang Google Drive).');
       setGradebookRefreshNonce((p) => p + 1);
       await Promise.all([refreshCore(), loadSubmissions()]);
     } catch (err) {
@@ -1287,6 +1304,34 @@ export function TeacherPortal({ token, username, onLogout }: TeacherPortalProps)
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {driveSyncSnap.pendingCount > 0 && (
+        <div className="px-4 py-2.5 rounded-xl bg-blue-50/80 border border-blue-200 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm text-blue-900">
+          <div className="flex items-center gap-2">
+            {driveSyncSnap.syncing ? (
+              <Loader2 className="w-4 h-4 animate-spin text-blue-700 shrink-0" />
+            ) : (
+              <HardDrive className="w-4 h-4 text-blue-700 shrink-0" />
+            )}
+            <span>
+              {driveSyncSnap.syncing
+                ? `Đang sao lưu ngầm ${driveSyncSnap.pendingCount} bản ghi sang Google Drive...`
+                : `Còn ${driveSyncSnap.pendingCount} bản sao dự phòng đang chờ đồng bộ ngầm sang Google Drive${
+                    driveSyncSnap.retryingCount > 0 ? ' (sẽ tự thử lại)' : ''
+                  }.`}
+            </span>
+          </div>
+          {!driveSyncSnap.syncing && (
+            <button
+              type="button"
+              onClick={() => void flushDriveSyncQueue({ forceRetryAll: true })}
+              className="px-2.5 py-1 rounded-lg bg-white border border-blue-200 hover:bg-blue-100 text-blue-800 text-xs font-semibold cursor-pointer"
+            >
+              Đồng bộ ngay
+            </button>
+          )}
         </div>
       )}
 
