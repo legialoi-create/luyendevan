@@ -139,6 +139,20 @@ export function ExamWorkspace({
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const docInputRef = useRef<HTMLInputElement | null>(null);
+  const wakeLockSentinelRef = useRef<{ release: () => Promise<void>; released?: boolean } | null>(null);
+  const submittedRef = useRef(false);
+
+  const releaseScreenWakeLock = useCallback(async () => {
+    const sentinel = wakeLockSentinelRef.current;
+    wakeLockSentinelRef.current = null;
+    if (sentinel && !sentinel.released) {
+      try {
+        await sentinel.release();
+      } catch {
+        // Ignore release errors when browser already released the lock
+      }
+    }
+  }, []);
 
   const structuredExam = useMemo(() => parseExamStructure(exam), [exam]);
 
@@ -176,6 +190,73 @@ export function ExamWorkspace({
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Keep mobile screen awake while taking the exam until submitted or exited
+  useEffect(() => {
+    let active = true;
+    const nav = navigator as Navigator & {
+      wakeLock?: {
+        request: (type: 'screen') => Promise<{
+          release: () => Promise<void>;
+          released?: boolean;
+          addEventListener?: (event: string, listener: () => void) => void;
+        }>;
+      };
+    };
+
+    if (!nav.wakeLock || typeof nav.wakeLock.request !== 'function') {
+      return;
+    }
+
+    const requestWakeLock = async () => {
+      if (!active || submittedRef.current) return;
+      if (document.visibilityState !== 'visible') return;
+      if (wakeLockSentinelRef.current && !wakeLockSentinelRef.current.released) return;
+
+      try {
+        const sentinel = await nav.wakeLock!.request('screen');
+        if (!active || submittedRef.current) {
+          await sentinel.release().catch(() => {});
+          return;
+        }
+        wakeLockSentinelRef.current = sentinel;
+        sentinel.addEventListener?.('release', () => {
+          if (wakeLockSentinelRef.current === sentinel) {
+            wakeLockSentinelRef.current = null;
+          }
+        });
+      } catch {
+        // Silently ignore (e.g. battery saver / browser requires gesture / unsupported in iframe)
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void requestWakeLock();
+      }
+    };
+
+    const handleUserGesture = () => {
+      if (!wakeLockSentinelRef.current || wakeLockSentinelRef.current.released) {
+        void requestWakeLock();
+      }
+    };
+
+    void requestWakeLock();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleVisibilityChange);
+    document.addEventListener('pointerdown', handleUserGesture, { passive: true });
+    document.addEventListener('keydown', handleUserGesture, { passive: true });
+
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleVisibilityChange);
+      document.removeEventListener('pointerdown', handleUserGesture);
+      document.removeEventListener('keydown', handleUserGesture);
+      void releaseScreenWakeLock();
+    };
+  }, [releaseScreenWakeLock]);
 
   const getQuestionStats = useCallback(
     (qId: QuestionId) => {
@@ -682,6 +763,8 @@ export function ExamWorkspace({
 
       await saveSubmissionReceipt(receipt);
       await clearStudentDraft();
+      submittedRef.current = true;
+      await releaseScreenWakeLock();
       setShowConfirmModal(false);
       setActiveSheetScope(null);
       onSubmitted(receipt);
@@ -896,6 +979,7 @@ export function ExamWorkspace({
               aria-label="Quay lại chọn đề"
               onClick={() => {
                 void persistDraft(false);
+                void releaseScreenWakeLock();
                 onExit();
               }}
               className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 shrink-0 cursor-pointer"
